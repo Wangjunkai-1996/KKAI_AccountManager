@@ -8,12 +8,76 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/login"
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
 )
+
+func TestImageSupplyLoginFallsBackBeforeOneBrowserAttempt(t *testing.T) {
+	ctx := context.Background()
+	history, err := store.Open(filepath.Join(t.TempDir(), "accounts.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	if err = history.ConfigureImageSupply(ctx, "auth-test", "image-test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = history.SetImageSupplyEnabled(ctx, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	const saved = "http://stale.example:8080"
+	var account store.Account
+	for _, plan := range []string{"team", "free"} {
+		var attempt store.Attempt
+		account, attempt, err = history.BeginAttempt(ctx, store.Credentials{Email: "fixture@example.test", Password: "fixture", Proxy: saved})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = history.FinishAttempt(ctx, attempt.ID, true, &store.Result{PlanType: plan, AccessToken: "codex-at", RefreshToken: "codex-rt"}, nil)
+		attempt.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	task, err := history.ClaimImageTask(ctx, "login")
+	if err != nil || task == nil {
+		t.Fatalf("claim login task=%+v err=%v", task, err)
+	}
+	var events []string
+	service := &imageSupplyService{store: history, ctx: ctx,
+		checkProxy: func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
+			events = append(events, "probe:"+proxy)
+			if proxy == saved {
+				return login.ProxyCheckResult{HTTPStatus: http.StatusProxyAuthRequired}, nil
+			}
+			return login.ProxyCheckResult{Reachable: true, HTTPStatus: http.StatusForbidden}, nil
+		},
+		login: func(ctx context.Context, _, _, _, proxy, _ string) (*login.WebImageCredentials, error) {
+			events = append(events, "login:"+proxy)
+			if !login.IsSingleAttempt(ctx) {
+				t.Error("image OAuth did not use the one-browser-attempt context")
+			}
+			return nil, &recoveryOperationError{Code: "invalid_totp", RequiresAction: true}
+		},
+	}
+	service.executeLogin(*task)
+	if !slices.Equal(events, []string{"probe:" + saved, "probe:direct", "login:direct"}) {
+		t.Fatalf("unexpected proxy and OAuth order: %v", events)
+	}
+	rows, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{View: "bindings"})
+	if err != nil || len(rows.Rows) != 1 || rows.Rows[0].ImageSupply.State != "review_required" || rows.Rows[0].ImageSupply.Reason != "invalid_totp" {
+		t.Fatalf("unexpected deterministic failure outcome: %+v err=%v", rows, err)
+	}
+	credentials, err := history.GetCredentialsByID(ctx, account.ID)
+	if err != nil || credentials.Proxy != saved {
+		t.Fatalf("fallback did not preserve stored proxy: %v", err)
+	}
+}
 
 func TestImageSupplyRecoversLostReceiptAfterRestart(t *testing.T) {
 	ctx := context.Background()

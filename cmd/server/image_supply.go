@@ -19,6 +19,8 @@ import (
 type imageSupplyService struct {
 	store         *store.Store
 	client        *imageSupplyClient
+	sub2          *sub2ImportService
+	checkProxy    func(context.Context, string) (login.ProxyCheckResult, error)
 	login         func(context.Context, string, string, string, string, string) (*login.WebImageCredentials, error)
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -26,10 +28,10 @@ type imageSupplyService struct {
 	storageFailed atomic.Bool
 }
 
-func newImageSupplyService(history *store.Store, service *login.Service) (*imageSupplyService, error) {
+func newImageSupplyService(history *store.Store, service *login.Service, sub2 *sub2ImportService) (*imageSupplyService, error) {
 	client, configErr := loadImageSupplyClient()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &imageSupplyService{store: history, client: client, ctx: ctx, cancel: cancel, login: service.LoginWebImageWithProxiesContext}
+	s := &imageSupplyService{store: history, client: client, sub2: sub2, checkProxy: service.CheckProxy, ctx: ctx, cancel: cancel, login: service.LoginWebImageWithProxiesContext}
 	source, target := "", ""
 	if client != nil {
 		source, target = client.source, client.target
@@ -155,34 +157,30 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 		s.settle(task, "review_required", "credentials_missing", 0)
 		return
 	}
-	if login.ValidateLoginProxy(credentials.Proxy) != nil {
-		s.settle(task, "review_required", "egress_unavailable", 0)
+	account, err := s.store.GetAccountByID(ctx, task.AccountID)
+	if err != nil {
+		s.taskError(task, err)
 		return
 	}
 	if err = s.store.MarkImageLoginStarted(ctx, task); err != nil {
 		s.taskError(task, err)
 		return
 	}
-	result, loginErr := s.login(login.WithSingleAttempt(ctx), credentials.Email, credentials.Password, credentials.TOTPSecret, credentials.Proxy, "")
+	proxy, err := s.sub2.imageLoginProxy(ctx, account, credentials.Proxy, s.checkProxy)
+	if err != nil {
+		s.loginFailure(task, err, classifyRecoveryLoginError(err).Code)
+		return
+	}
+	if err = s.store.CheckImageTask(ctx, task); err != nil {
+		s.taskError(task, err)
+		return
+	}
+	result, loginErr := s.login(login.WithSingleAttempt(ctx), credentials.Email, credentials.Password, credentials.TOTPSecret, proxy, "")
 	// Hold the account lease through persistence, release the shared browser slot now.
 	release()
 	release = func() {}
 	if loginErr != nil {
-		state, reason, next := confirmationFailure(loginErr, task.Attempts)
-		finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := s.store.RecordImageLoginFailure(finishCtx, task, login.DescribeError(loginErr).Code); err != nil {
-			s.storageError(err)
-		}
-		finishCancel()
-		if state == store.PlanRequiresAction || task.Attempts >= 2 {
-			s.settle(task, "review_required", reason, 0)
-		} else {
-			delay := time.Minute
-			if next != nil {
-				delay = time.Until(*next)
-			}
-			s.settle(task, "retry_wait", reason, delay)
-		}
+		s.loginFailure(task, loginErr, login.DescribeError(loginErr).Code)
 		return
 	}
 	if result == nil || result.AccessToken == "" || result.RefreshToken == "" {
@@ -195,6 +193,22 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	if err != nil {
 		s.taskError(task, err)
 	}
+}
+
+func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, code string) {
+	state, reason, next := confirmationFailure(failure, task.Attempts)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	s.storageError(s.store.RecordImageLoginFailure(ctx, task, code))
+	cancel()
+	if state == store.PlanRequiresAction || task.Attempts >= 2 {
+		s.settle(task, "review_required", reason, 0)
+		return
+	}
+	delay := time.Minute
+	if next != nil {
+		delay = time.Until(*next)
+	}
+	s.settle(task, "retry_wait", reason, delay)
 }
 func (s *imageSupplyService) executeControl(task store.ImageTask) {
 	ctx, cancel := context.WithTimeout(s.ctx, 40*time.Second)

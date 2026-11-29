@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"syscall"
 	"time"
 )
 
 const proxyCheckURL = "https://auth.openai.com/log-in"
+
+var errProxyConnectAuth = errors.New("proxy authentication required")
 
 // ProxyCheckResult describes a connectivity check without exposing proxy
 // credentials or response bodies.
@@ -108,9 +111,22 @@ func doProxyCheck(ctx context.Context, target string, result ProxyCheckResult, t
 		return result, err
 	}
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	if transport.Proxy != nil {
+		transport.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, response *http.Response) error {
+			if response.StatusCode == http.StatusProxyAuthRequired {
+				return errProxyConnectAuth
+			}
+			return nil
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		result.Message = proxyCheckErrorMessage(err)
+		if errors.Is(err, errProxyConnectAuth) {
+			result.HTTPStatus = http.StatusProxyAuthRequired
+			result.Message = "代理认证失败（HTTP 407）"
+		} else {
+			result.Message = proxyCheckErrorMessage(err)
+		}
 		return result, err
 	}
 	defer resp.Body.Close()

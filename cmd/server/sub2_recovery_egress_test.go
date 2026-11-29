@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -132,6 +133,61 @@ func TestBoundAccountLoginProxyPrefersCurrentPool(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestImageSupplyLoginProxyUsesOnlyAuthorizedRoutes(t *testing.T) {
+	f := newRecoveryEgressFixture(t)
+	ctx := context.Background()
+	history, accountID := testOAuthStore(t)
+	f.service.store = history
+	account, err := history.GetAccountByID(ctx, accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.detail["credentials"] = map[string]any{"email": account.Email}
+	f.detail["extra"] = map[string]any{"kkai_auth_import": map[string]any{"source_account_id": accountID}}
+	if err = history.SaveDeliveryDefaults(ctx, f.service.destinationKey, store.DeliveryOptions{Priority: 1, Concurrency: 3, EgressRouteIDs: []int64{30}}); err != nil {
+		t.Fatal(err)
+	}
+	var checked []string
+	check := func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
+		checked = append(checked, proxy)
+		if proxy == "http://proxy20.example:8080" {
+			return login.ProxyCheckResult{HTTPStatus: http.StatusProxyAuthRequired}, nil
+		}
+		return login.ProxyCheckResult{Reachable: true, HTTPStatus: http.StatusForbidden}, nil
+	}
+	const savedProxy = "http://saved.example:8080"
+	proxy, err := f.service.imageLoginProxy(ctx, account, savedProxy, check)
+	if err != nil || proxy != "http://proxy30.example:8080" || !reflect.DeepEqual(checked, []string{"http://proxy30.example:8080"}) {
+		t.Fatalf("unbound account ignored configured defaults: proxy=%q checked=%v err=%v", proxy, checked, err)
+	}
+	if _, err = history.LinkSub2Account(ctx, f.service.destinationKey, accountID, 42, "linked-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	checked = nil
+	proxy, err = f.service.imageLoginProxy(ctx, account, savedProxy, check)
+	if err != nil || proxy != "http://proxy10.example:8080" || !reflect.DeepEqual(checked, []string{"http://proxy20.example:8080", "http://proxy10.example:8080"}) {
+		t.Fatalf("bound pool was not tried in order: proxy=%q checked=%v err=%v", proxy, checked, err)
+	}
+	if slices.Contains(f.requests, "GET /admin/proxies/990") {
+		t.Fatalf("unexpected unconfigured route request: %v", f.requests)
+	}
+}
+
+func TestImageSupplyLoginProxyFallsBackFromEmptySavedDefault(t *testing.T) {
+	account := store.Account{ID: 7}
+	var checked []string
+	proxy, err := (*sub2ImportService)(nil).imageLoginProxy(context.Background(), account, "", func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
+		checked = append(checked, proxy)
+		if proxy == "" {
+			return login.ProxyCheckResult{Mode: "proxy", HTTPStatus: http.StatusProxyAuthRequired}, nil
+		}
+		return login.ProxyCheckResult{Mode: "direct", Reachable: true}, nil
+	})
+	if err != nil || proxy != "direct" || !reflect.DeepEqual(checked, []string{"", "direct"}) {
+		t.Fatalf("expected fallback from inherited service default: proxy=%q checked=%v err=%v", proxy, checked, err)
 	}
 }
 

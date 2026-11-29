@@ -190,13 +190,12 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 	}
 	if work.Trigger != "image" {
 		credentials.Proxy, err = s.recovery.sub2.accountLoginProxy(ctx, account, nil, credentials.Proxy, s.recovery.checkLoginProxy)
-		if err != nil {
-			state, reason, next := confirmationFailure(err, work.RetryCount)
-			s.settle(work, state, reason, next)
-			return
-		}
-	} else if err = login.ValidateLoginProxy(credentials.Proxy); err != nil {
-		s.settle(work, store.PlanRequiresAction, "egress_unavailable", nil)
+	} else {
+		credentials.Proxy, err = s.recovery.sub2.imageLoginProxy(ctx, account, credentials.Proxy, s.recovery.checkLoginProxy)
+	}
+	if err != nil {
+		state, reason, next := confirmationFailure(err, work.RetryCount)
+		s.settle(work, state, reason, next)
 		return
 	}
 	// Proxy checks can take time; Begin also checks batch stop and source version.

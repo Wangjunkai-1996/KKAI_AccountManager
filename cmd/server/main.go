@@ -197,7 +197,7 @@ func runServer() error {
 	accountRecoveryService = recoveryService
 	recoveryService.Start()
 	defer recoveryService.Stop()
-	imageService, err := newImageSupplyService(loginHistory, service)
+	imageService, err := newImageSupplyService(loginHistory, service, sub2Importer)
 	if err != nil {
 		return err
 	}

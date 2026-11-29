@@ -18,6 +18,10 @@ import (
 // Prefer Sub2's current proxies, then IPv4 direct after connectivity failures.
 // This selects the AUTH login exit only; Sub2's egress configuration is unchanged.
 func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account store.Account, binding store.Sub2Import, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error)) (string, error) {
+	return s.boundLoginProxy(ctx, account, binding, savedProxy, check, false)
+}
+
+func (s *sub2ImportService) boundLoginProxy(ctx context.Context, account store.Account, binding store.Sub2Import, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error), allowStaleProxyAuth bool) (string, error) {
 	if binding.State != "imported" || binding.Sub2AccountID <= 0 || binding.AccountID != account.ID {
 		return "", &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
 	}
@@ -37,12 +41,16 @@ func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account 
 	_, hasPool := detail["egress_pool"]
 	proxyID, hasProxy := detail["proxy_id"]
 	if !hasMode && !hasPool && !hasProxy {
+		if allowStaleProxyAuth {
+			return savedLoginProxy(parent, account.ID, savedProxy, check, true)
+		}
 		return savedProxy, nil // Older Sub2 responses did not expose an egress contract.
 	}
 	if hasMode && !validMode {
 		return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
 	}
 	var routeIDs []int64
+	var legacyProxyID int64
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "pool":
 		var pool struct {
@@ -55,13 +63,17 @@ func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account 
 		}
 		routeIDs = append([]int64{pool.PrimaryRouteID}, pool.RouteIDs...)
 	case "", "legacy":
-		id := int64(toFloat(proxyID))
-		if id <= 0 || !hasProxy || detail["egress_pool"] != nil {
+		legacyProxyID = int64(toFloat(proxyID))
+		if legacyProxyID <= 0 || !hasProxy || detail["egress_pool"] != nil {
 			return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
 		}
 	default:
 		return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
 	}
+	return s.poolLoginProxy(parent, ctx, account.ID, binding.Sub2AccountID, routeIDs, legacyProxyID, check, allowStaleProxyAuth)
+}
+
+func (s *sub2ImportService) poolLoginProxy(parent, ctx context.Context, accountID, sub2ID int64, routeIDs []int64, legacyProxyID int64, check func(context.Context, string) (login.ProxyCheckResult, error), allowStaleProxyAuth bool) (string, error) {
 	routes, err := s.egressRoutes(ctx)
 	if err != nil {
 		return "", err
@@ -69,7 +81,7 @@ func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account 
 	byID := make(map[int64]sub2EgressRoute, len(routes))
 	for _, route := range routes {
 		byID[route.ID] = route
-		if len(routeIDs) == 0 && route.ProxyID != nil && *route.ProxyID == int64(toFloat(proxyID)) {
+		if len(routeIDs) == 0 && legacyProxyID > 0 && route.ProxyID != nil && *route.ProxyID == legacyProxyID {
 			routeIDs = []int64{route.ID}
 		}
 	}
@@ -100,12 +112,12 @@ func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account 
 			continue
 		}
 		result, err := check(ctx, route.ProxyURL)
-		if err == nil && result.Reachable {
+		if err == nil && result.Reachable && result.HTTPStatus != http.StatusProxyAuthRequired && ctx.Err() == nil {
 			return route.ProxyURL, nil
 		}
 		// Proxy authentication is a configuration failure; a connection failure
 		// is temporary even when CheckProxy reports it without an error value.
-		if result.HTTPStatus == http.StatusProxyAuthRequired {
+		if result.HTTPStatus == http.StatusProxyAuthRequired && !allowStaleProxyAuth {
 			continue
 		}
 		connectivityFailed = true
@@ -126,7 +138,7 @@ func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account 
 			return "", classifyRecoveryError(fallbackCtx.Err())
 		}
 		if err == nil && result.Reachable {
-			log.Printf("AUTH 登录出口回退到本机 IPv4: account_id=%d sub2_account_id=%d", account.ID, binding.Sub2AccountID)
+			log.Printf("AUTH 登录出口回退到本机 IPv4: account_id=%d sub2_account_id=%d", accountID, sub2ID)
 			return "direct", nil
 		}
 	}
@@ -183,9 +195,16 @@ func (s *sub2ImportService) accountLoginProxy(ctx context.Context, account store
 	// proxy. Probe it before login; if only that exit is broken, use the
 	// server's direct IPv4 path when it is reachable. Explicit Sub2 egress
 	// choices have already returned above and never take this fallback.
-	if strings.TrimSpace(savedProxy) != "" && check != nil {
+	return savedLoginProxy(ctx, account.ID, savedProxy, check, false)
+}
+
+func savedLoginProxy(ctx context.Context, accountID int64, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error), allowStaleProxyAuth bool) (string, error) {
+	if allowStaleProxyAuth || (strings.TrimSpace(savedProxy) != "" && check != nil) {
 		if login.ValidateLoginProxy(savedProxy) != nil {
 			return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
+		}
+		if check == nil {
+			return "", &recoveryOperationError{Code: "configuration", RequiresAction: true}
 		}
 		probeCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 		result, probeErr := check(probeCtx, savedProxy)
@@ -194,13 +213,13 @@ func (s *sub2ImportService) accountLoginProxy(ctx context.Context, account store
 		if ctx.Err() != nil {
 			return "", classifyRecoveryError(ctx.Err())
 		}
-		if probeContextErr == nil && probeErr == nil && result.Reachable {
+		if probeContextErr == nil && probeErr == nil && result.Reachable && result.HTTPStatus != http.StatusProxyAuthRequired {
 			return savedProxy, nil
 		}
-		if result.HTTPStatus == http.StatusProxyAuthRequired {
+		if result.HTTPStatus == http.StatusProxyAuthRequired && !allowStaleProxyAuth {
 			return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
 		}
-		if strings.EqualFold(strings.TrimSpace(savedProxy), "direct") {
+		if strings.EqualFold(strings.TrimSpace(savedProxy), "direct") || allowStaleProxyAuth && result.Mode == "direct" {
 			return "", classifyRecoveryError(errors.Join(probeContextErr, probeErr))
 		}
 		directCtx, directStop := context.WithTimeout(ctx, 10*time.Second)
@@ -211,10 +230,37 @@ func (s *sub2ImportService) accountLoginProxy(ctx context.Context, account store
 			return "", classifyRecoveryError(ctx.Err())
 		}
 		if directContextErr == nil && directErr == nil && direct.Reachable {
-			log.Printf("AUTH 登录出口回退到本机 IPv4: account_id=%d", account.ID)
+			log.Printf("AUTH 登录出口回退到本机 IPv4: account_id=%d", accountID)
 			return "direct", nil
 		}
 		return "", classifyRecoveryError(errors.Join(directContextErr, directErr))
 	}
 	return savedProxy, nil
+}
+
+// Image login can reuse an applicable account pool or configured delivery routes.
+// Free accounts may have no Sub2 association, so retain their saved AUTH exit.
+func (s *sub2ImportService) imageLoginProxy(ctx context.Context, account store.Account, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error)) (string, error) {
+	if s != nil && s.configured() {
+		binding, err := s.store.GetSub2Import(ctx, s.destinationKey, account.ID)
+		if err == nil && binding.State == "imported" {
+			proxy, err := s.boundLoginProxy(ctx, account, binding, savedProxy, check, true)
+			var failure *recoveryOperationError
+			if !errors.As(err, &failure) || failure.HTTPStatus != http.StatusNotFound {
+				return proxy, err
+			}
+		} else if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
+			return "", err
+		}
+		options, err := s.loadOptions(ctx, nil)
+		if err != nil {
+			return "", err
+		}
+		if len(options.EgressRouteIDs) > 0 {
+			poolCtx, stop := context.WithTimeout(withSub2StatusFresh(ctx), 30*time.Second)
+			defer stop()
+			return s.poolLoginProxy(ctx, poolCtx, account.ID, 0, options.EgressRouteIDs, 0, check, true)
+		}
+	}
+	return savedLoginProxy(ctx, account.ID, savedProxy, check, true)
 }

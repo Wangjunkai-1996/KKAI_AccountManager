@@ -66,6 +66,20 @@ func TestCheckProxyURLProxyAuthFailure(t *testing.T) {
 	}
 }
 
+func TestCheckProxyURLHTTPSConnectAuthFailure(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			t.Errorf("method=%s, want CONNECT", r.Method)
+		}
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer proxy.Close()
+	result, err := checkProxyURL(context.Background(), "https://target.invalid/log-in", proxy.URL, "")
+	if err != nil || result.Reachable || result.HTTPStatus != http.StatusProxyAuthRequired {
+		t.Fatalf("CONNECT auth result=%+v err=%v", result, err)
+	}
+}
+
 func TestCheckProxyURLTimeoutIsSafe(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
