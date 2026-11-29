@@ -31,6 +31,9 @@ func (s *sub2ImportService) boundLoginProxy(ctx context.Context, account store.A
 	var detail map[string]any
 	err := s.apiJSON(ctx, http.MethodGet, "/admin/accounts/"+strconv.FormatInt(binding.Sub2AccountID, 10), nil, &detail)
 	if err != nil {
+		if allowStaleProxyAuth && isSub2NotFound(err) {
+			return "", err
+		}
 		return "", classifyRecoveryError(err)
 	}
 	if verifySub2RecoveryIdentity(detail, binding.Sub2AccountID, account.ID, account, binding) != nil {
@@ -245,8 +248,7 @@ func (s *sub2ImportService) imageLoginProxy(ctx context.Context, account store.A
 		binding, err := s.store.GetSub2Import(ctx, s.destinationKey, account.ID)
 		if err == nil && binding.State == "imported" {
 			proxy, err := s.boundLoginProxy(ctx, account, binding, savedProxy, check, true)
-			var failure *recoveryOperationError
-			if !errors.As(err, &failure) || failure.HTTPStatus != http.StatusNotFound {
+			if !isSub2NotFound(err) {
 				return proxy, err
 			}
 		} else if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
@@ -258,9 +260,18 @@ func (s *sub2ImportService) imageLoginProxy(ctx context.Context, account store.A
 		}
 		if len(options.EgressRouteIDs) > 0 {
 			poolCtx, stop := context.WithTimeout(withSub2StatusFresh(ctx), 30*time.Second)
-			defer stop()
-			return s.poolLoginProxy(ctx, poolCtx, account.ID, 0, options.EgressRouteIDs, 0, check, true)
+			proxy, err := s.poolLoginProxy(ctx, poolCtx, account.ID, 0, options.EgressRouteIDs, 0, check, true)
+			stop()
+			var failure *recoveryOperationError
+			if !errors.As(err, &failure) || failure.Code != "egress_unavailable" {
+				return proxy, err
+			}
+			// A default set can outlive its routes. Without a current account
+			// binding, use the normal AUTH exit when no default could be resolved.
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", classifyRecoveryError(err)
 	}
 	return savedLoginProxy(ctx, account.ID, savedProxy, check, true)
 }
