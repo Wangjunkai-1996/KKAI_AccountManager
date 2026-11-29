@@ -895,13 +895,39 @@ function renderRecoverySettings() {
         : !running ? '已开启 · 暂停运行' : recoverySettings.scanning ? '正在巡检…' : '已开启 · 后台运行';
     if (!autoRecoveryDetail) return;
     const parts = [running
-        ? `每 ${Number(recoverySettings.interval_seconds) || 60} 秒巡检 Sub2 异常账号，检测结果会说明需要重新授权或核对续期。关闭页面后仍继续，开关已保存。`
+        ? `每轮结束后等待 ${Number(recoverySettings.interval_seconds) || 60} 秒再次巡检。关闭页面后仍继续，开关已保存。`
         : enabled ? '自动恢复开关已保存，当前暂停运行。'
         : recoverySettings.blocked_reason ? '自动恢复已关闭，运行阻塞仍需处理。'
-        : '开启后立即巡检，此后每 60 秒检查 Sub2 异常账号。也可点击账号旁的“检测当前凭据”。'];
+        : '开启后立即巡检。也可点击账号旁的“检测当前凭据”。'];
+    parts.push('关闭开关后，已排队的普通恢复可能继续，手动任务和显式交付按原流程执行。');
     if (recoverySettings.blocked_reason) parts.push(`暂停原因：${recoverySettings.blocked_reason}`);
     if (recoverySettings.last_scan_at) parts.push(`上次巡检：${formatHistoryTime(recoverySettings.last_scan_at)}`);
     if (running && recoverySettings.next_scan_at) parts.push(`下次巡检：${formatHistoryTime(recoverySettings.next_scan_at)}`);
+    if (!Object.hasOwn(recoverySettings, 'last_scan')) {
+        parts.push('未提供覆盖数据');
+    } else {
+        parts.push(recoverySettings.last_effective_at
+            ? `最近有效巡检：${formatHistoryTime(recoverySettings.last_effective_at)}`
+            : '本次启动后尚无有效巡检');
+        const scan = recoverySettings.last_scan;
+        if (scan) {
+            const outcomes = { complete: '完成', empty: '没有合格绑定', partial: '部分覆盖', failed: '失败', interrupted: '已中断' };
+            parts.push(`上轮结果：${outcomes[scan.outcome] || '未知'}`);
+            if (scan.targets == null) {
+                parts.push('上轮目标数未确认');
+            } else {
+                parts.push(`上轮 ${scan.targets} 个目标，取得新鲜状态 ${scan.fresh} 个，未知 ${scan.unknown} 个，未检查 ${scan.unattempted} 个，绑定已变更 ${scan.changed} 个`);
+            }
+            if (scan.checks_submitted != null && scan.checks_deferred_busy != null) {
+                parts.push(`提交检测 ${scan.checks_submitted} 个，批次占用延期 ${scan.checks_deferred_busy} 个`);
+            }
+        }
+        if (recoverySettings.recheck_overdue_seconds !== undefined) {
+            parts.push(recoverySettings.recheck_overdue_seconds == null ? '复检等待时间暂不可用' : `最早到期复检已等待 ${recoverySettings.recheck_overdue_seconds} 秒`);
+        }
+        const cycle = recoverySettings.scan_cycle;
+        if (cycle) parts.push(`本周期共 ${cycle.targets} 个目标，已尝试 ${cycle.attempted} 个，取得新鲜状态 ${cycle.fresh} 个，绑定已变更 ${cycle.changed} 个。本周期按顺序继续巡检，异常账号进入正常检测与恢复流程。`);
+    }
     if (recoverySettings.summary) parts.push(recoverySettings.summary);
     if (recoverySettings.last_error) parts.push(`巡检提示：${recoverySettings.last_error}`);
     autoRecoveryDetail.textContent = parts.join(' · ');

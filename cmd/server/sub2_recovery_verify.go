@@ -38,13 +38,14 @@ func (e *recoveryOperationError) Error() string {
 		return "账号已在本地退役，操作已停止"
 	}
 	messages := map[string]string{
-		"workspace_issue":    "工作区或订阅待核实，付费操作已暂停",
-		"group_unavailable":  "所选 Sub2 分组已删除、停用或不支持 OpenAI，请重新选择",
-		"group_conflict":     "Sub2 当前分组与本批目标不一致，请选择保留当前分组或按目标分组修正",
-		"egress_mismatch":    "Sub2 出口配置与本批所选 IP 不一致，请人工核对",
-		"egress_unavailable": "账号在 Sub2 当前绑定的代理均不可用于登录，请检查代理后重试",
-		"import_unconfirmed": "尚未核对到 Sub2 创建结果；可重新核对，避免重复创建",
-		"network_error":      "网络暂不可用，稍后自动重试", "timeout": "请求超时，稍后自动重试",
+		"storage_read_deferred": "本地状态读取暂未完成，已保留本次任务的检查点",
+		"workspace_issue":       "工作区或订阅待核实，付费操作已暂停",
+		"group_unavailable":     "所选 Sub2 分组已删除、停用或不支持 OpenAI，请重新选择",
+		"group_conflict":        "Sub2 当前分组与本批目标不一致，请选择保留当前分组或按目标分组修正",
+		"egress_mismatch":       "Sub2 出口配置与本批所选 IP 不一致，请人工核对",
+		"egress_unavailable":    "账号在 Sub2 当前绑定的代理均不可用于登录，请检查代理后重试",
+		"import_unconfirmed":    "尚未核对到 Sub2 创建结果；可重新核对，避免重复创建",
+		"network_error":         "网络暂不可用，稍后自动重试", "timeout": "请求超时，稍后自动重试",
 		"interrupted": "任务被中断，稍后自动核对", "rate_limited": "请求受到限流，等待后自动重试",
 		"upstream_error": "上游服务暂不可用，稍后自动重试", "probe_failed": "Sub2 检测未通过，稍后自动复查",
 		"protocol_error": "Sub2 响应未能确认，稍后自动核对", "credential_invalid": "新凭据已被上游明确拒绝，将重新登录",
@@ -65,8 +66,9 @@ func (e *recoveryOperationError) Error() string {
 		"free_local":                  "当前账号仅保留在 AUTH 本地",
 		"verify_remote_refresh":       "请先核对原 Sub2 账号的正常续期状态，必要时再重新授权",
 		"manual_pause":                "Sub2 调度已关闭或账号已禁用，暂停来源未确认，保持原状态", "version_changed": "本地凭据版本已变化，请核对后继续",
-		"probe_unsupported":      "Sub2 尚不支持保留错误状态的探测，请先升级 Sub2 后重新复检",
-		"checkpoint_unconfirmed": "无法确认恢复检查点归属，请人工核对", "account_busy": "账号正在处理其他任务，稍后自动重试",
+		"probe_unsupported":        "Sub2 尚不支持保留错误状态的探测，请先升级 Sub2 后重新复检",
+		"binding_evidence_missing": "旧任务等待按当前绑定重新核对",
+		"checkpoint_unconfirmed":   "无法确认恢复检查点归属，请人工核对", "account_busy": "账号正在处理其他任务，稍后自动重试",
 	}
 	if message := messages[e.Code]; message != "" {
 		if e.RequiresAction {
@@ -87,6 +89,12 @@ func (e *recoveryOperationError) Error() string {
 }
 
 func classifyRecoveryError(err error) *recoveryOperationError {
+	if errors.Is(err, store.ErrRecoveryBindingChanged) {
+		return &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
+	}
+	if errors.Is(err, store.ErrRecoveryBindingUnconfirmed) {
+		return &recoveryOperationError{Code: "binding_evidence_missing", RequiresAction: true}
+	}
 	if errors.Is(err, store.ErrSub2PlanIneligible) {
 		return &recoveryOperationError{Code: store.RecoveryPlanUnconfirmed, RequiresAction: true}
 	}
@@ -409,7 +417,7 @@ func verifySub2RecoveryIdentity(detail map[string]any, expectedSub2ID, accountID
 		return nil // A present marker was checked by verifySub2AccountIdentity.
 	}
 	for _, binding := range bindings {
-		if binding.AccountID == accountID && binding.Sub2AccountID == expectedSub2ID && (binding.State == "imported" || binding.State == "cleanup_pending") && strings.HasPrefix(binding.OperationID, "linked-") {
+		if binding.AccountID == accountID && binding.Sub2AccountID == expectedSub2ID && (binding.State == "imported" || binding.State == "cleanup_pending") {
 			return nil
 		}
 	}
@@ -419,6 +427,10 @@ func verifySub2RecoveryIdentity(detail map[string]any, expectedSub2ID, accountID
 // A linked account may have no import marker. When present, the marker
 // must identify the exact import operation frozen for this delivery.
 func boundImportMarkerMatches(detail map[string]any, binding store.Sub2Import) bool {
+	if strings.HasPrefix(binding.OperationID, "linked-") {
+		observed, ok := observedImportOperation(detail, binding.AccountID)
+		return ok && (binding.LinkedRemoteOperation == nil || observed == *binding.LinkedRemoteOperation)
+	}
 	extra, _ := detail["extra"].(map[string]any)
 	if _, exists := extra["kkai_auth_import"]; exists {
 		return matchesImportMarker(detail, binding)

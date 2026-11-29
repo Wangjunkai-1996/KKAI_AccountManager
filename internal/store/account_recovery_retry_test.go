@@ -8,6 +8,32 @@ import (
 	"time"
 )
 
+func TestRecoveryQueuedCommitReadback(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	id := checkTestAccount(t, s, "commit-readback")
+	task, _, err := s.CreateOrGetAccountRecoveryTask(ctx, id, 0, 42, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.confirmQueuedRecovery(expired, task); err != nil {
+		t.Fatal("matching committed task was not visible to independent readback")
+	}
+	other := task
+	other.SourceCredentialAttemptID++
+	if _, err := s.confirmQueuedRecovery(ctx, other); !errors.Is(err, ErrAccountRecoveryStale) {
+		t.Fatal("same row with a different source version confirmed")
+	}
+	if _, err := s.ClaimAccountRecoveryTask(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.confirmQueuedRecovery(ctx, task); !errors.Is(err, ErrAccountRecoveryNotResumable) {
+		t.Fatalf("active round not protected from requeue: %v", err)
+	}
+}
+
 func TestRecoveryRetryPolicyPersistsAndClears(t *testing.T) {
 	s, dir := testStore(t)
 	ctx := context.Background()
@@ -60,6 +86,46 @@ func TestRecoveryRetryPolicyPersistsAndClears(t *testing.T) {
 	}
 	if _, err := s.RecordAccountRecoveryFailure(ctx, task.ID, failure); !errors.Is(err, ErrAccountRecoveryNotResumable) {
 		t.Fatalf("late failure overwrote completed task: %v", err)
+	}
+}
+
+func TestDueRecoveryRetryRejectsChangedIntent(t *testing.T) {
+	for _, change := range []string{"disabled", "manual", "delayed"} {
+		t.Run(change, func(t *testing.T) {
+			s, _ := testStore(t)
+			ctx := context.Background()
+			id := checkTestAccount(t, s, "due-intent-"+change)
+			task, _, err := s.CreateOrGetAccountRecoveryTask(ctx, id, 0, 42, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			due := time.Now().Add(-time.Minute)
+			task, err = s.RecordAccountRecoveryFailure(ctx, task.ID, RecoveryFailure{
+				State: RecoveryFailed, Stage: RecoveryValidating, Code: "timeout", RetryAction: "relogin", NextRetryAt: &due,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Keep the row timestamp fixed to exercise changes within the same millisecond.
+			switch change {
+			case "disabled":
+				err = s.SetAutoRecoveryEnabled(ctx, false)
+			case "manual":
+				_, err = s.db.Exec("UPDATE account_recovery_tasks SET retry_action='manual',manual_action='review' WHERE id=?", task.ID)
+			case "delayed":
+				_, err = s.db.Exec("UPDATE account_recovery_tasks SET next_retry_at=? WHERE id=?", time.Now().Add(time.Hour).UnixMilli(), task.ID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.RetryDueAccountRecoveryTask(ctx, task, true); !errors.Is(err, ErrAccountRecoveryStale) && !errors.Is(err, ErrAccountRecoveryNotResumable) {
+				t.Fatalf("changed intent accepted, err=%v", err)
+			}
+			got, err := s.GetAccountRecoveryTaskByID(ctx, task.ID)
+			if err != nil || got.State != RecoveryFailed || got.RetryCount != task.RetryCount {
+				t.Fatalf("rejected handoff changed task: %+v, %v", got, err)
+			}
+		})
 	}
 }
 

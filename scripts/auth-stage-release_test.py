@@ -97,3 +97,20 @@ with sqlite3.connect(":memory:") as db:
     else:
         raise AssertionError("invalid confirmation schema accepted")
 print("PASS: original migration rehearsal and receipt, isolated manual/automatic queues, partial schema rejection")
+
+idle_monitor = dict(auto_recovery_enabled=False, running=False, scanning=False, monitor_instance="fixture",
+                    scan_seq=0, last_effective_seq=0, last_effective_at=None, last_scan_at=None, last_scan=None)
+stage.require_idle_candidate_monitor(idle_monitor)
+for broken in (
+    {k: v for k, v in idle_monitor.items() if k != "last_scan"},
+    dict(idle_monitor, monitor_instance=""), dict(idle_monitor, scan_seq=False),
+    dict(idle_monitor, scan_seq=1), dict(idle_monitor, scanning=True),
+    dict(idle_monitor, auto_recovery_enabled=True),
+):
+    try:
+        stage.require_idle_candidate_monitor(broken)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("candidate accepted a missing contract or active monitor")
+print("PASS: candidate exposes idle monitor contract and has not performed any scans")

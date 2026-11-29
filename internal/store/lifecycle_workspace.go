@@ -275,7 +275,11 @@ func workspaceAutoEnabled(ctx context.Context, q interface {
 	return false, nil
 }
 
-func (s *Store) ResumePendingWorkspaceRecoveries(ctx context.Context) error {
+func (s *Store) ResumePendingWorkspaceRecoveries(ctx context.Context, positions ...*int64) error {
+	var after int64
+	if len(positions) > 0 && positions[0] != nil {
+		after = *positions[0]
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -290,7 +294,7 @@ func (s *Store) ResumePendingWorkspaceRecoveries(ctx context.Context) error {
        JOIN plan_confirmation_items owner ON owner.id=COALESCE(item.owner_item_id,item.id)
        JOIN accounts a ON a.id=owner.account_id AND a.sub2_policy='eligible'
        WHERE t.error_code='workspace_review_pending' AND t.state='unknown' AND owner.outcome='paid'
-         AND owner.account_id=t.account_id AND owner.attempt_id=(SELECT MAX(id) FROM login_attempts WHERE account_id=a.id AND status='success')`)
+         AND owner.account_id=t.account_id AND owner.attempt_id=(SELECT MAX(id) FROM login_attempts WHERE account_id=a.id AND status='success') ORDER BY (owner.id<=?),owner.id LIMIT 100`, after)
 	if err != nil {
 		return err
 	}
@@ -315,7 +319,13 @@ func (s *Store) ResumePendingWorkspaceRecoveries(ctx context.Context) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if len(candidates) > 0 && len(positions) > 0 && positions[0] != nil {
+		*positions[0] = candidates[len(candidates)-1][0]
+	}
+	return nil
 }
 
 // PauseWorkspaceRecoveryIfDisabled preserves the verified version so the normal

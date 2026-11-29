@@ -410,6 +410,12 @@ func TestAccountDeliveryFrozenBindingStopsBeforeRemoteWrites(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if scenario == "replaced_operation" {
+				if current.State != "requires_action" || current.RecoveryTaskID != 0 || current.ManualAction == "" || len(f.events) != 0 {
+					t.Fatalf("changed binding reached handoff: state=%s task=%d events=%v", current.State, current.RecoveryTaskID, f.events)
+				}
+				return
+			}
 			task, err := f.store.ClaimAccountRecoveryTask(ctx, current.RecoveryTaskID)
 			if err != nil {
 				t.Fatal(err)
@@ -448,7 +454,7 @@ func TestAccountDeliveryFrozenBindingDoesNotReplayUnconfirmedApply(t *testing.T)
 
 func TestAccountDeliveryResumesInterruptedApply(t *testing.T) {
 	f, service, delivery := newDeliveryFixture(t)
-	f.detailStatus, f.detailError, f.applyFailsOnce = "active", "", true
+	f.detailStatus, f.detailError, f.applyReplyLostOnce = "active", "", true
 	service.runOnce()
 	delivery, err := f.store.GetAccountDelivery(context.Background(), delivery.ID)
 	if err != nil {

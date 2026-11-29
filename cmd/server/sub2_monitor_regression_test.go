@@ -17,6 +17,7 @@ func TestSub2MonitorRotatesBeyondBatchLimit(t *testing.T) {
 	f := newMonitorFixture(t)
 	ctx := context.Background()
 	accounts := map[int64]store.Account{901: f.account}
+	operations := map[int64]string{901: "operation"}
 	lastID := f.account.ID
 	for i := 0; i < 100; i++ {
 		account, err := f.store.UpsertCredentials(ctx, store.Credentials{Email: fmt.Sprintf("rotate-%03d@example.test", i), Password: "password"})
@@ -44,6 +45,7 @@ func TestSub2MonitorRotatesBeyondBatchLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		accounts[remoteID], lastID = account, account.ID
+		operations[remoteID] = binding.OperationID
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/admin/accounts/"), 10, 64)
@@ -55,7 +57,7 @@ func TestSub2MonitorRotatesBeyondBatchLimit(t *testing.T) {
 		writeRecoveryEnvelope(w, map[string]any{
 			"id": id, "platform": "openai", "type": "oauth", "status": "error", "schedulable": false,
 			"credentials": map[string]any{"email": account.Email, "chatgpt_account_id": account.ChatGPTAccountID},
-			"extra":       map[string]any{"kkai_auth_import": map[string]any{"source_account_id": account.ID}},
+			"extra":       map[string]any{"kkai_auth_import": map[string]any{"source_account_id": account.ID, "operation_id": operations[id]}},
 		})
 	}))
 	defer server.Close()

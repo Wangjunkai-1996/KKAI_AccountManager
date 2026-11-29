@@ -56,11 +56,11 @@ func (s *sub2ImportService) bindingsForRemoteID(ctx context.Context, id int64) (
 	return s.store.ListSub2ImportsForRemoteID(ctx, s.destinationKey, id)
 }
 
-func (s *sub2ImportService) markBindingRemoteMissing(ctx context.Context, binding store.Sub2Import) error {
+func (s *sub2ImportService) markBindingRemoteMissing(ctx context.Context, binding store.Sub2Import, observedVersion ...int64) error {
 	if binding.DestinationKey != s.destinationKey {
 		return store.ErrAccountRecoveryStale
 	}
-	if err := s.store.MarkSub2AccountMissing(ctx, binding); err != nil {
+	if err := s.store.MarkSub2AccountMissing(ctx, binding, observedVersion...); err != nil {
 		return err
 	}
 	s.statusMu.Lock()

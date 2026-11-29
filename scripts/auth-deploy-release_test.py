@@ -174,3 +174,57 @@ for arguments in ({'statuses': (403, 200, 401)}, {'statuses': (303, 200, 200)}, 
     else:
         raise AssertionError('invalid public session boundary accepted')
 print('PASS: public session gate requires login redirect, native form and protected API without Basic challenge')
+
+stamp = "2026-11-30T02:03:04.123456789Z"
+baseline = dict(auto_recovery_enabled=True, running=True, blocked_reason="", monitor_instance="fixture",
+                scan_seq=0, last_scan=None, last_scan_at=None, last_effective_seq=0, last_effective_at=None)
+empty = dict(outcome="empty", targets=0, fresh=0, unknown=0, unattempted=0, changed=0,
+             checks_submitted=0, checks_deferred_busy=0)
+first = dict(baseline, scan_seq=1, last_scan=empty, last_scan_at=stamp, last_effective_seq=1, last_effective_at=stamp)
+partial = dict(first, scan_seq=2, last_effective_seq=2, last_scan=dict(empty, outcome="partial", targets=5, fresh=1,
+                                                                     unknown=1, unattempted=1, changed=2))
+failed = dict(first, scan_seq=2, last_scan=dict(empty, outcome="failed", targets=2, fresh=2))
+unknown = dict(first, scan_seq=2, last_scan=dict(empty, outcome="partial", targets=1, unknown=1))
+deploy.check_monitor_snapshot(baseline)
+assert deploy.monitor_advanced(first, baseline)
+assert deploy.monitor_advanced(partial, first)
+assert not deploy.monitor_advanced(first, first)
+assert not deploy.monitor_advanced(failed, baseline)
+assert not deploy.monitor_advanced(unknown, first)
+for invalid in (
+    dict(first, monitor_instance="replacement"), dict(first, blocked_reason="storage blocked"),
+    {k: v for k, v in first.items() if k != "last_effective_seq"}, dict(first, scan_seq=True),
+    dict(first, last_effective_at=None), dict(failed, last_effective_seq=2), dict(unknown, last_effective_seq=2),
+    dict(first, last_scan=dict(empty, targets=1)), dict(first, last_scan=dict(empty, outcome="complete")),
+):
+    try:
+        deploy.monitor_advanced(invalid, baseline)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError(f"invalid snapshot accepted: {invalid}")
+
+
+def poll_fixture(snapshots, expect_success):
+    now = 0
+    responses = iter(snapshots)
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+    def read(timeout):
+        assert 0 < timeout <= min(8, 135 - now)
+        advance(timeout / 2)
+        return next(responses, baseline)
+    with patch.object(deploy.time, "monotonic", side_effect=lambda: now), \
+            patch.object(deploy.time, "sleep", side_effect=advance), patch.object(deploy, "read_monitor_settings", side_effect=read):
+        try:
+            deploy.wait_monitor_progress(baseline)
+        except RuntimeError:
+            assert not expect_success and now == 135
+        else:
+            assert expect_success and now < 135
+
+
+poll_fixture([baseline, first], True)
+poll_fixture([baseline], False)
+print("PASS: fresh progress, valid empty and partial rounds, latest failures, restart, missing fields and polling deadline")

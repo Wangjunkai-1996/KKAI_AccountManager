@@ -47,6 +47,7 @@ type recoveryFixture struct {
 	applyKeepsError     bool
 	applyKeepsWorkspace bool
 	applyFailsOnce      bool
+	applyReplyLostOnce  bool
 	probeOK             bool
 	probeBody           string
 	probeStatus         int
@@ -252,6 +253,11 @@ func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
 			if marker, ok := extra["kkai_auth_recovery"].(map[string]any); ok {
 				f.recoveryMarker = marker
 			}
+		}
+		if f.applyReplyLostOnce {
+			f.applyReplyLostOnce = false
+			io.WriteString(w, "{")
+			return
 		}
 		writeRecoveryEnvelope(w, map[string]any{})
 	case "/admin/accounts/901/probe":

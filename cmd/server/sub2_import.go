@@ -560,6 +560,9 @@ type sub2ListResponse struct {
 // current remote account state. A failed lookup is marked stale/unknown so a
 // transient management API failure cannot be mistaken for a deleted account.
 type sub2AccountStatus struct {
+	confirmedMissing        bool // True only for a fresh trusted 404 saved for the observed binding.
+	bindingChanged          bool
+	storageFailed           bool
 	Name                    string     `json:"name,omitempty"`
 	NameSource              string     `json:"name_source,omitempty"`
 	NameStale               bool       `json:"name_stale"`
@@ -618,8 +621,9 @@ type sub2Quota struct {
 }
 
 var (
-	errSub2AmbiguousMatch   = errors.New("Sub2 存在多个同邮箱、同账号身份的记录，无法自动关联")
-	errSub2IdentityConflict = errors.New("Sub2 同邮箱账号身份不一致，无法自动关联")
+	errMonitorDiscoveryIncomplete = errors.New("Sub2 关联发现未完成")
+	errSub2AmbiguousMatch         = errors.New("Sub2 存在多个同邮箱、同账号身份的记录，无法自动关联")
+	errSub2IdentityConflict       = errors.New("Sub2 同邮箱账号身份不一致，无法自动关联")
 )
 
 // syncAccountStatuses shares the same persisted associations between history,
@@ -764,6 +768,9 @@ func (s *sub2ImportService) syncAccountStatuses(ctx context.Context) ([]store.Su
 	}
 send:
 	for _, account := range accounts {
+		if ctx.Err() != nil {
+			break send
+		}
 		select {
 		case jobs <- account:
 		case <-ctx.Done():
@@ -855,7 +862,11 @@ func (s *sub2ImportService) linkExistingAccount(ctx context.Context, account sto
 	if err != nil {
 		return store.Sub2Import{}, err
 	}
-	return s.store.LinkSub2Account(ctx, s.destinationKey, account.ID, id, "linked-"+operationID)
+	marker, ok := observedImportOperation(detail, account.ID)
+	if !ok {
+		return store.Sub2Import{}, errSub2IdentityConflict
+	}
+	return s.store.LinkSub2Account(ctx, s.destinationKey, account.ID, id, "linked-"+operationID, marker)
 }
 
 // listSub2AccountStatuses fetches the details for imported accounts in
@@ -953,11 +964,21 @@ send:
 }
 
 func (s *sub2ImportService) sub2AccountStatus(ctx context.Context, id int64, checkedAt time.Time, accounts ...store.Account) sub2AccountStatus {
+	return s.readSub2AccountStatus(ctx, id, checkedAt, nil, accounts...)
+}
+
+func (s *sub2ImportService) readSub2AccountStatus(ctx context.Context, id int64, checkedAt time.Time, expected *store.Sub2Import, accounts ...store.Account) sub2AccountStatus {
 	status := sub2AccountStatus{Sub2AccountID: id, CheckedAt: checkedAt}
 	var detail map[string]any
 	bindings, err := s.bindingsForRemoteID(ctx, id)
 	if err != nil {
+		status.storageFailed = ctx.Err() == nil
 		status.Unknown, status.Stale, status.Error = true, true, "Sub2 绑定读取失败"
+		return status
+	}
+	if expected != nil && (len(bindings) != 1 || !sameCleanupBinding(bindings[0], *expected)) {
+		status.bindingChanged = true
+		status.Unknown, status.Stale, status.Error = true, true, "Sub2 绑定已变化"
 		return status
 	}
 	for _, binding := range bindings {
@@ -975,12 +996,19 @@ func (s *sub2ImportService) sub2AccountStatus(ctx context.Context, id int64, che
 	}
 	if err != nil {
 		if isSub2NotFound(err) {
+			var observedVersion []int64
+			if expected != nil && len(accounts) == 1 {
+				observedVersion = []int64{accounts[0].CredentialVersion}
+			}
 			for _, binding := range bindings {
-				if missingErr := s.markBindingRemoteMissing(ctx, binding); missingErr != nil {
+				if missingErr := s.markBindingRemoteMissing(ctx, binding, observedVersion...); missingErr != nil {
+					status.bindingChanged = errors.Is(missingErr, store.ErrAccountRecoveryStale)
+					status.storageFailed = !status.bindingChanged
 					status.Unknown, status.Stale, status.Error = true, true, "Sub2 缺失状态保存失败"
 					return status
 				}
 			}
+			status.confirmedMissing = len(bindings) > 0
 			status.AssociationStatus = "missing"
 			status.Exists = false
 			status.Error = "Sub2 账号不存在"
@@ -999,6 +1027,34 @@ func (s *sub2ImportService) sub2AccountStatus(ctx context.Context, id int64, che
 	}
 	for _, account := range accounts {
 		binding, bindingErr := s.store.GetSub2Import(ctx, s.destinationKey, account.ID)
+		if expected != nil && (bindingErr != nil || !sameCleanupBinding(binding, *expected)) {
+			status.bindingChanged = bindingErr == nil || errors.Is(bindingErr, store.ErrSub2ImportNotFound)
+			status.storageFailed = !status.bindingChanged && ctx.Err() == nil
+			status.Unknown, status.Stale, status.Error = true, true, "Sub2 绑定无法核对"
+			return status
+		}
+		if expected != nil {
+			current, readErr := s.store.GetAccountByID(ctx, account.ID)
+			if readErr != nil || current.CredentialVersion != account.CredentialVersion || current.Email != account.Email || current.Sub2EligibilityError() != nil {
+				status.bindingChanged = readErr == nil || errors.Is(readErr, store.ErrAccountNotFound)
+				status.storageFailed = !status.bindingChanged && ctx.Err() == nil
+				status.Unknown, status.Stale, status.Error = true, true, "AUTH 账号或凭据版本已变化"
+				return status
+			}
+			currentBindings, readErr := s.bindingsForRemoteID(ctx, id)
+			if readErr != nil || len(currentBindings) != 1 || !sameCleanupBinding(currentBindings[0], *expected) {
+				status.bindingChanged = readErr == nil
+				status.storageFailed = readErr != nil && ctx.Err() == nil
+				status.Unknown, status.Stale, status.Error = true, true, "Sub2 绑定已变化"
+				return status
+			}
+			if proofErr := verifyBoundRecoveryIdentity(detail, account, binding); proofErr != nil {
+				status.bindingChanged = errors.Is(proofErr, store.ErrRecoveryBindingChanged)
+				status.Unknown, status.Stale, status.Error = true, true, "Sub2 账号身份或绑定已变更"
+				return status
+			}
+			continue
+		}
 		if bindingErr == nil && binding.State == store.Sub2RemoteMissing {
 			return missingSub2Status(binding, checkedAt)
 		}

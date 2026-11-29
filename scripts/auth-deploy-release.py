@@ -283,7 +283,7 @@ def migrate_workspace(script, folder, staged):
 def evidence(release, args, old, backup, before, started, ready, health, smoke, errors, phase):
     settings = {}
     try:
-        _, settings = json_get("http://127.0.0.1:18082/api/account-recovery/settings")
+        settings = read_monitor_settings()
     except Exception as exc:
         settings = {"error": type(exc).__name__}
     return {"release_id": args.release_id, "source_commit": args.source_commit, "binary_sha256": sha(release / "openai-login-web"),
@@ -297,12 +297,77 @@ def evidence(release, args, old, backup, before, started, ready, health, smoke, 
             "nrestarts": subprocess.check_output(["systemctl", "show", "-p", "NRestarts", "--value", SERVICE], text=True).strip()}
 
 
-def require_recovery_running(evidence, *, delayed=False):
-    settings = evidence.get("recovery_settings", {})
-    if settings.get("auto_recovery_enabled") is not True or settings.get("running") is not True:
-        raise RuntimeError(f"automatic recovery is not running: {settings}")
-    if delayed and not settings.get("last_scan_at"):
-        raise RuntimeError(f"automatic recovery has not completed a scan: {settings}")
+def read_monitor_settings(timeout=8):
+    status, settings = json_get("http://127.0.0.1:18082/api/account-recovery/settings", timeout=timeout)
+    if status != 200:
+        raise RuntimeError(f"recovery settings HTTP {status}")
+    return settings
+
+
+def check_monitor_snapshot(settings):
+    if (not isinstance(settings, dict) or settings.get("auto_recovery_enabled") is not True
+            or settings.get("running") is not True or settings.get("blocked_reason") != ""):
+        raise RuntimeError("automatic recovery is not running")
+    instance = settings.get("monitor_instance")
+    seq, effective = settings.get("scan_seq"), settings.get("last_effective_seq")
+    if (not isinstance(instance, str) or not instance.strip() or type(seq) is not int
+            or type(effective) is not int or not 0 <= effective <= seq):
+        raise RuntimeError("invalid recovery monitor instance or sequence")
+    for field, number in (("last_effective_at", effective), ("last_scan_at", seq)):
+        if field not in settings or (number == 0 and settings[field] is not None):
+            raise RuntimeError(f"invalid monitor {field}")
+        if number:
+            try:
+                # Go emits RFC3339Nano; older Python versions require microsecond precision.
+                raw = re.sub(r"\.(\d{1,9})(?=Z|[+-])", lambda m: "." + m[1][:6].ljust(6, "0"), settings[field])
+                stamp = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except (AttributeError, TypeError, ValueError):
+                raise RuntimeError(f"invalid monitor {field}") from None
+            if stamp.tzinfo is None:
+                raise RuntimeError(f"invalid monitor {field}")
+    if "last_scan" not in settings or (seq == 0 and settings["last_scan"] is not None):
+        raise RuntimeError("invalid recovery monitor last_scan")
+    if seq == 0:
+        return
+    scan = settings["last_scan"]
+    if not isinstance(scan, dict) or scan.get("outcome") not in ("complete", "empty", "partial", "failed", "interrupted"):
+        raise RuntimeError("invalid recovery scan outcome")
+    coverage = ("fresh", "unknown", "unattempted", "changed")
+    for key in ("targets", *coverage, "checks_submitted", "checks_deferred_busy"):
+        if key in scan and scan[key] is None and scan["outcome"] in ("failed", "interrupted"):
+            continue
+        if type(scan.get(key)) is not int or scan[key] < 0:
+            raise RuntimeError(f"invalid recovery scan {key}")
+    if scan["targets"] is not None and (any(scan[k] is None for k in coverage)
+                                         or scan["targets"] != sum(scan[k] for k in coverage)):
+        raise RuntimeError("recovery scan totals do not match")
+    outcome = scan["outcome"]
+    if ((outcome == "empty" and scan["targets"] != 0)
+            or (outcome == "complete" and not 0 < scan["fresh"] == scan["targets"])
+            or (outcome == "partial" and scan["fresh"] == scan["targets"])):
+        raise RuntimeError("recovery scan coverage contradicts outcome")
+    if ((outcome in ("complete", "empty") and effective != seq)
+            or (effective == seq and (outcome in ("failed", "interrupted") or (outcome == "partial" and not scan["fresh"])))):
+        raise RuntimeError("recovery scan effective sequence contradicts outcome")
+
+
+def monitor_advanced(settings, baseline):
+    check_monitor_snapshot(settings)
+    if settings["monitor_instance"] != baseline["monitor_instance"] or settings["scan_seq"] < baseline["scan_seq"]:
+        raise RuntimeError("recovery monitor instance or sequence changed unexpectedly")
+    return settings["last_effective_seq"] == settings["scan_seq"] > baseline["scan_seq"]
+
+
+def wait_monitor_progress(baseline):
+    deadline = time.monotonic() + 135
+    while (remaining := deadline - time.monotonic()) > 0:
+        settings = read_monitor_settings(timeout=min(8, remaining))
+        if time.monotonic() >= deadline:
+            break
+        if monitor_advanced(settings, baseline):
+            return
+        time.sleep(max(0, min(5, deadline - time.monotonic())))
+    raise RuntimeError("no new effective recovery scan within the delayed acceptance window")
 
 
 def main():
@@ -388,20 +453,23 @@ def main():
         immediate = evidence(release, args, old, backup, before, started, ready, health, smoke, errors, "immediate")
         if migration is not None:
             immediate["workspace_migration"] = migration
-        require_recovery_running(immediate)
+        baseline = immediate["recovery_settings"]
+        check_monitor_snapshot(baseline)
         if immediate["nrestarts"] != "0": raise RuntimeError(f"service restarted during deployment: {immediate['nrestarts']}")
         (release / "ACCEPTANCE.json").write_text(json.dumps(immediate, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         print("Immediate acceptance passed; waiting for delayed checks.", flush=True)
         if args.delay_seconds > 0:
             time.sleep(args.delay_seconds)
+        wait_monitor_progress(baseline)
         delayed_ready, delayed_health = wait_http(45)
         delayed_errors = journal(started)
         delayed = evidence(release, args, old, backup, before, started, delayed_ready, delayed_health, smoke, delayed_errors, "delayed")
         if migration is not None:
             delayed["workspace_migration"] = migration
         delayed["delay_seconds"] = args.delay_seconds
-        require_recovery_running(delayed, delayed=True)
+        if not monitor_advanced(delayed["recovery_settings"], baseline):
+            raise RuntimeError("final evidence has no new effective recovery scan")
         if delayed["nrestarts"] != "0" or any(delayed_errors.values()): raise RuntimeError(f"delayed acceptance failed: {delayed_errors}")
         (release / "DELAYED_ACCEPTANCE.json").write_text(json.dumps(delayed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         for path in (release / "ACCEPTANCE.json", release / "DELAYED_ACCEPTANCE.json"):

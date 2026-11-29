@@ -17,7 +17,63 @@ import (
 
 const sub2MonitorInterval = time.Minute
 
+// Counts are nullable until the local inventory has been enumerated successfully.
+type monitorScanResult struct {
+	cycle *monitorScanCycle
+
+	Outcome            string `json:"outcome"`
+	Targets            *int   `json:"targets"`
+	Fresh              *int   `json:"fresh"`
+	Unknown            *int   `json:"unknown"`
+	Unattempted        *int   `json:"unattempted"`
+	Changed            *int   `json:"changed"`
+	ChecksSubmitted    int    `json:"checks_submitted"`
+	ChecksDeferredBusy int    `json:"checks_deferred_busy"`
+	RecoveriesCreated  int    `json:"recoveries_created"`
+	RecoveriesReused   int    `json:"recoveries_reused"`
+	RecoveriesRequeued int    `json:"recoveries_requeued"`
+}
+
+func (r monitorScanResult) classify(interrupted, failed bool) (outcome string, effective bool) {
+	switch {
+	case interrupted:
+		return "interrupted", false
+	case failed || r.Targets == nil:
+		return "failed", false
+	case *r.Targets == 0:
+		return "empty", true
+	case *r.Fresh == *r.Targets:
+		return "complete", true
+	default:
+		return "partial", *r.Fresh > 0
+	}
+}
+
+func (s *sub2RecoveryService) enqueueForScan(ctx context.Context, accountID int64, result *monitorScanResult) error {
+	// Count a successful state transition separately from a reused task.
+	task, created, err := s.enqueue(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case created:
+		result.RecoveriesCreated++
+	case task.RequeuedByCaller:
+		result.RecoveriesRequeued++
+	default:
+		result.RecoveriesReused++
+	}
+	return nil
+}
+
 type sub2MonitorState struct {
+	ScanCycle        *monitorScanCycle  `json:"scan_cycle,omitempty"`
+	MonitorInstance  string             `json:"monitor_instance"`
+	ScanSeq          uint64             `json:"scan_seq"`
+	LastScan         *monitorScanResult `json:"last_scan"`
+	LastEffectiveSeq uint64             `json:"last_effective_seq"`
+	LastEffectiveAt  *time.Time         `json:"last_effective_at"`
+
 	LastScanAt       *time.Time `json:"last_scan_at"`
 	NextScanAt       *time.Time `json:"next_scan_at"`
 	Scanning         bool       `json:"scanning"`
@@ -27,6 +83,15 @@ type sub2MonitorState struct {
 }
 
 func (s *sub2RecoveryService) recoverySettings() any {
+	var overdue *int64
+	if s.configured() {
+		readCtx, cancel := context.WithTimeout(s.ctx, time.Second)
+		seconds, err := s.store.RecheckOverdueSeconds(readCtx, time.Now(), s.sub2.destinationKey)
+		cancel()
+		if err == nil {
+			overdue = &seconds
+		}
+	}
 	s.monitorMu.Lock()
 	defer s.monitorMu.Unlock()
 	state := s.monitorState
@@ -52,14 +117,15 @@ func (s *sub2RecoveryService) recoverySettings() any {
 		state.Scanning = false
 	}
 	return struct {
-		Success             bool   `json:"success"`
-		Enabled             bool   `json:"enabled"`
-		AutoRecoveryEnabled bool   `json:"auto_recovery_enabled"`
-		Running             bool   `json:"running"`
-		BlockedReason       string `json:"blocked_reason"`
-		IntervalSeconds     int    `json:"interval_seconds"`
+		Success               bool   `json:"success"`
+		Enabled               bool   `json:"enabled"`
+		AutoRecoveryEnabled   bool   `json:"auto_recovery_enabled"`
+		Running               bool   `json:"running"`
+		BlockedReason         string `json:"blocked_reason"`
+		IntervalSeconds       int    `json:"interval_seconds"`
+		RecheckOverdueSeconds *int64 `json:"recheck_overdue_seconds"`
 		sub2MonitorState
-	}{true, enabled, enabled, running, blockedReason, int(sub2MonitorInterval.Seconds()), state}
+	}{true, enabled, enabled, running, blockedReason, int(sub2MonitorInterval.Seconds()), overdue, state}
 }
 
 func (s *sub2RecoveryService) notifyMonitor() {
@@ -77,7 +143,9 @@ func (s *sub2RecoveryService) saveRecoverySetting(ctx context.Context, enabled b
 	if err := s.store.SetAutoRecoveryEnabled(ctx, enabled); err != nil {
 		return err
 	}
-	s.autoRecovery.Store(enabled)
+	if s.autoRecovery.Swap(enabled) != enabled {
+		s.monitorGeneration++
+	}
 	return nil
 }
 
@@ -148,21 +216,52 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 		return
 	}
 	s.monitorState.Scanning = true
-	s.monitorState.LastError = ""
+	generation := s.monitorGeneration
 	s.monitorMu.Unlock()
-	summary, lastError := "", ""
+	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+	defer cancel()
+	result := monitorScanResult{}
+	summary, lastError, batchID := "", "", ""
+	var discoveryIncomplete bool
 	defer func() {
-		now, next := time.Now().UTC(), time.Now().UTC().Add(sub2MonitorInterval)
+		now := time.Now().UTC()
+		next := now.Add(sub2MonitorInterval)
 		s.monitorMu.Lock()
+		defer s.monitorMu.Unlock()
+		interrupted := generation != s.monitorGeneration || !s.autoRecovery.Load() || s.ctx.Err() != nil
+		if discoveryIncomplete && lastError == "" {
+			lastError = errMonitorDiscoveryIncomplete.Error()
+		}
+		if !interrupted && ctx.Err() != nil && lastError == "" {
+			lastError = "本轮巡检已超时"
+		}
+		if s.paused.Load() && lastError == "" {
+			lastError = "恢复服务已暂停"
+		}
+		outcome, effective := result.classify(interrupted, lastError != "")
+		result.Outcome = outcome
+		s.monitorState.ScanSeq++
+		if effective {
+			s.monitorState.LastEffectiveSeq = s.monitorState.ScanSeq
+			s.monitorState.LastEffectiveAt = &now
+		}
+		if result.cycle != nil {
+			s.monitorState.ScanCycle = result.cycle
+		}
+		s.monitorState.LastScan = &result
 		s.monitorState.Scanning = false
 		s.monitorState.LastScanAt, s.monitorState.NextScanAt = &now, &next
 		s.monitorState.Summary, s.monitorState.LastError = summary, lastError
-		s.monitorMu.Unlock()
+		if batchID != "" {
+			s.monitorState.AutoCheckBatchID = batchID
+		}
 	}()
-	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-	defer cancel()
-	_, statuses, err := s.sub2.syncAccountStatuses(withSub2StatusFresh(ctx))
-	if err != nil {
+	statuses, err := s.readMonitorStatuses(ctx, &result)
+	if !s.scanGenerationCurrent(generation) {
+		return
+	}
+	discoveryIncomplete = errors.Is(err, errMonitorDiscoveryIncomplete)
+	if err != nil && !discoveryIncomplete {
 		lastError = "Sub2 状态同步失败，下次扫描重试"
 		return
 	}
@@ -173,11 +272,8 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 	}
 	ids := make([]int64, 0, len(statuses))
 	direct := make([]int64, 0)
-	unknown := 0
+	unknown := *result.Unknown
 	for id, status := range statuses {
-		if status.Unknown || status.Stale {
-			unknown++
-		}
 		if sub2RecoverySuspect(status) {
 			ids = append(ids, id)
 		} else if sub2RecoveryPoolCandidate(status) && accountCheckRecoveryCandidate(checks[id].LastResult) {
@@ -201,9 +297,9 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 		}
 	})
 	sort.Slice(direct, func(i, j int) bool { return direct[i] < direct[j] })
-	queued, waiting, submitted, toCheck := 0, 0, 0, make([]int64, 0)
+	waiting, submitted, toCheck := 0, 0, make([]int64, 0)
 	for _, id := range ids {
-		if !s.autoRecovery.Load() || ctx.Err() != nil {
+		if !s.scanGenerationCurrent(generation) || ctx.Err() != nil {
 			return
 		}
 		allowed, err := s.automaticRecoveryAllowed(ctx, id)
@@ -218,12 +314,13 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 		check := checks[id]
 		if check.LastResult != nil && check.LastResult.FinishedAt != nil && time.Since(time.UnixMilli(*check.LastResult.FinishedAt)) <= 5*time.Minute {
 			if _, err := s.validateCandidate(ctx, id); err == nil {
-				if _, _, err := s.enqueue(ctx, id); err == nil {
-					queued++
-				} else {
+				if err := s.enqueueForScan(ctx, id, &result); err != nil {
 					lastError = "部分账号恢复入队失败，请查看账号检测和恢复详情"
 				}
 				continue
+			} else if !errors.Is(err, errRecoveryNotCandidate) {
+				lastError = "读取检测记录失败"
+				return
 			}
 		}
 		if !check.Eligible || check.CooldownRemainingSeconds > 0 || (check.LatestTask != nil && (check.LatestTask.State == "queued" || check.LatestTask.State == "running")) {
@@ -236,7 +333,7 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 		}
 	}
 	for _, id := range direct {
-		if !s.autoRecovery.Load() || ctx.Err() != nil {
+		if !s.scanGenerationCurrent(generation) || ctx.Err() != nil {
 			return
 		}
 		allowed, err := s.automaticRecoveryAllowed(ctx, id)
@@ -248,18 +345,17 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 			waiting++
 			continue
 		}
-		if _, _, err := s.enqueue(ctx, id); err == nil {
-			queued++
-		} else {
+		if err := s.enqueueForScan(ctx, id, &result); err != nil {
 			waiting++
 			lastError = "部分账号恢复入队失败，请查看账号检测和恢复详情"
 		}
 	}
-	if len(toCheck) > 0 && s.autoRecovery.Load() {
+	if len(toCheck) > 0 && s.scanGenerationCurrent(generation) {
 		batch, err := s.queueRecoveryChecks(ctx, toCheck, false)
 		if err != nil {
 			var checkErr *store.AccountCheckError
 			if errors.As(err, &checkErr) && checkErr.Code == "batch_active" {
+				result.ChecksDeferredBusy = len(toCheck)
 				summary = "已有检测批次运行，下一轮继续检查 Sub2 异常账号"
 				return
 			}
@@ -270,15 +366,20 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 			}
 		} else {
 			submitted = len(toCheck)
-			s.monitorMu.Lock()
-			s.monitorState.AutoCheckBatchID = batch.ID
-			s.monitorMu.Unlock()
+			result.ChecksSubmitted = submitted
+			batchID = batch.ID
 		}
 	}
-	summary = fmt.Sprintf("待恢复账号 %d 个，提交检测 %d 个，直接提交恢复 %d 个，等待或冷却 %d 个", len(ids)+len(direct), submitted, queued, waiting)
+	summary = fmt.Sprintf("待恢复账号 %d 个，提交检测 %d 个，新建恢复 %d 个，重新入队 %d 个，复用 %d 个，等待或冷却 %d 个", len(ids)+len(direct), submitted, result.RecoveriesCreated, result.RecoveriesRequeued, result.RecoveriesReused, waiting)
 	if unknown > 0 {
 		summary += fmt.Sprintf("；%d 个状态暂时未知", unknown)
 	}
+}
+
+func (s *sub2RecoveryService) scanGenerationCurrent(generation uint64) bool {
+	s.monitorMu.Lock()
+	defer s.monitorMu.Unlock()
+	return s.monitorGeneration == generation && s.autoRecovery.Load() && !s.paused.Load() && s.ctx.Err() == nil
 }
 
 func (s *sub2RecoveryService) automaticRecoveryAllowed(ctx context.Context, id int64) (bool, error) {
@@ -316,87 +417,125 @@ func (s *sub2RecoveryService) retryDueRecoveries() {
 	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
 	if s.autoRecovery.Load() {
-		if err := s.store.ResumePendingWorkspaceRecoveries(ctx); err != nil {
-			return
+		workspaceCtx, workspaceCancel := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.ResumePendingWorkspaceRecoveries(workspaceCtx, &s.workspaceMaintenanceID)
+		workspaceCancel()
+		if err != nil {
+			s.stopRecoveryRead(0, err)
+			if s.paused.Load() {
+				return
+			}
 		}
 	}
-	tasks, err := s.store.ListLatestAccountRecoveryTasksForDestination(ctx, s.sub2.destinationKey)
+	s.maintainRecoveryRetries(ctx)
+	tasks, err := s.store.ListDueRecoveryWindow(ctx, time.Now(), 100, s.sub2.destinationKey, s.autoRecovery.Load(), s.retryDueTime, s.retryDueID)
 	if err != nil {
-		if s.ctx.Err() == nil && !retryStorageRead(s.ctx, err) {
-			s.pauseRecovery(0, err)
-		}
+		s.stopRecoveryRead(0, err)
 		return
 	}
 	for _, task := range tasks {
 		if ctx.Err() != nil || s.paused.Load() {
 			return
 		}
-		if task.ErrorCode == "workspace_review_pending" {
-			continue
-		}
 		if task.Purpose != "delivery" && !s.autoRecovery.Load() {
 			continue
 		}
-		if failure, readErr := s.recoveryAutomationFailure(ctx, task.AccountID, task.ID); readErr != nil {
-			if !errors.Is(readErr, store.ErrAccountNotFound) {
-				s.pauseRecovery(task.ID, readErr)
+		s.retryDueTime, s.retryDueID = task.NextRetryAt.UnixMilli(), task.ID
+		s.retryDueRecovery(ctx, task)
+	}
+}
+
+func (s *sub2RecoveryService) maintainRecoveryRetries(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	tasks, err := s.store.ListRecoveryMaintenanceTasks(ctx, s.sub2.destinationKey, s.retryMaintenanceID, s.autoRecovery.Load())
+	if err != nil {
+		s.stopRecoveryRead(0, err)
+		return
+	}
+	for _, task := range tasks {
+		if ctx.Err() != nil || s.paused.Load() {
+			return
+		}
+		s.retryMaintenanceID = task.ID
+		if task.Purpose != "delivery" && !s.autoRecovery.Load() {
+			continue
+		}
+		if failure, err := s.recoveryAutomationFailure(ctx, task.AccountID, task.ID); err != nil {
+			if !errors.Is(err, store.ErrAccountNotFound) {
+				s.stopRecoveryRead(task.ID, err)
 				return
 			}
 			continue
 		} else if failure != nil {
-			if task.NextRetryAt != nil || task.RetryAction == "relogin" || task.RetryAction == "resume" {
+			if task.NextRetryAt != nil || task.RetryAction == "relogin" || task.RetryAction == "resume" || task.ErrorCode == "binding_evidence_missing" {
 				s.recordRecoveryFailure(task, task.FailureStage, failure)
 			}
 			continue
 		}
-		if task.RetryAction == "" && (task.State == store.RecoveryFailed || task.State == store.RecoveryUnknown) {
+		if task.RetryAction == "" || task.ErrorCode == "binding_evidence_missing" {
 			s.classifyLegacyRecovery(ctx, task)
-			continue
 		}
-		if task.NextRetryAt == nil || task.NextRetryAt.After(time.Now()) || task.RequiresAction ||
-			(task.State != store.RecoveryFailed && task.State != store.RecoveryUnknown) ||
-			(task.RetryAction != "resume" && task.RetryAction != "relogin") {
-			continue
-		}
-		account, err := s.store.GetAccountByID(ctx, task.AccountID)
-		if err != nil {
-			if !errors.Is(err, store.ErrAccountNotFound) {
-				s.pauseRecovery(task.ID, err)
-				return
-			}
-			s.recordRecoveryFailure(task, task.FailureStage, &recoveryOperationError{Code: "account_missing", RequiresAction: true})
-			continue
-		}
-		binding, err := s.sub2.store.GetSub2Import(ctx, s.sub2.destinationKey, task.AccountID)
-		if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
-			s.pauseRecovery(task.ID, err)
-			return
-		}
-		if err != nil || binding.State != "imported" || binding.Sub2AccountID != task.Sub2AccountID {
-			s.recordRecoveryFailure(task, task.FailureStage, &recoveryOperationError{Code: "identity_changed", RequiresAction: true})
-			continue
-		}
-		detail, err := s.sub2Account(ctx, task.Sub2AccountID)
-		if err == nil {
-			err = s.verifyRecoveryRetry(ctx, task, detail, account, binding)
-		}
-		if err != nil {
-			s.recordRecoveryFailure(task, task.FailureStage, err)
-			continue
-		}
-		if _, err := s.store.RetryAccountRecoveryTask(ctx, task.ID, task.RetryAction == "relogin"); err != nil {
-			if errors.Is(err, store.ErrAccountBusy) || errors.Is(err, store.ErrAccountRecoveryNotResumable) {
-				continue
-			}
-			if errors.Is(err, store.ErrAccountRecoveryVersionChanged) {
-				s.recordRecoveryFailure(task, task.FailureStage, &recoveryOperationError{Code: "version_changed", RequiresAction: true})
-				continue
-			}
-			s.pauseRecovery(task.ID, err)
-			return
-		}
-		s.notify()
 	}
+}
+
+func (s *sub2RecoveryService) retryDueRecovery(parent context.Context, task store.AccountRecoveryTask) {
+	// One slow detail read cannot consume the entire retry round.
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	if failure, err := s.recoveryAutomationFailure(ctx, task.AccountID, task.ID); err != nil {
+		if !errors.Is(err, store.ErrAccountNotFound) {
+			s.stopRecoveryRead(task.ID, err)
+		}
+		return
+	} else if failure != nil {
+		s.recordRecoveryFailure(task, task.FailureStage, failure)
+		return
+	}
+	account, err := s.store.GetAccountByID(ctx, task.AccountID)
+	if err != nil {
+		if !errors.Is(err, store.ErrAccountNotFound) {
+			s.stopRecoveryRead(task.ID, err)
+			return
+		}
+		s.recordRecoveryFailure(task, task.FailureStage, &recoveryOperationError{Code: "account_missing", RequiresAction: true})
+		return
+	}
+	binding, err := s.sub2.store.GetSub2Import(ctx, s.sub2.destinationKey, task.AccountID)
+	if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
+		s.stopRecoveryRead(task.ID, err)
+		return
+	}
+	if err != nil || binding.State != "imported" || binding.Sub2AccountID != task.Sub2AccountID {
+		s.recordRecoveryFailure(task, task.FailureStage, &recoveryOperationError{Code: "identity_changed", RequiresAction: true})
+		return
+	}
+	detail, err := s.sub2Account(ctx, task.Sub2AccountID)
+	if err == nil {
+		err = s.verifyRecoveryRetry(ctx, task, detail, account, binding)
+	}
+	if err != nil {
+		if parent.Err() != nil {
+			return
+		}
+		s.recordRecoveryFailure(task, task.FailureStage, err)
+		return
+	}
+	if _, err := s.store.RetryDueAccountRecoveryTask(ctx, task, s.autoRecovery.Load()); err != nil {
+		if errors.Is(err, store.ErrQueueDeferred) && retryStorageRead(s.ctx, err) {
+			return
+		}
+		if errors.Is(err, store.ErrAccountBusy) || errors.Is(err, store.ErrAccountRecoveryNotResumable) || errors.Is(err, store.ErrAccountRecoveryStale) {
+			return
+		}
+		if errors.Is(err, store.ErrAccountRecoveryVersionChanged) {
+			s.recordRecoveryFailure(task, task.FailureStage, &recoveryOperationError{Code: "version_changed", RequiresAction: true})
+			return
+		}
+		s.pauseRecovery(task.ID, err)
+		return
+	}
+	s.notify()
 }
 
 func (s *sub2RecoveryService) enqueueAutomatic(accountID int64) {
@@ -530,23 +669,29 @@ func (s *sub2RecoveryService) handleRecoveryCheck(w http.ResponseWriter, r *http
 	respondJSONStatus(w, 202, map[string]any{"success": true, "batch_id": batch.ID})
 }
 
-// Older releases stored no retry policy. Only adopt a saved remote checkpoint
-// with matching ownership; login failures use structured local error codes.
+// Older releases stored no retry policy or binding snapshot. Adopt the current
+// verified binding; a potentially written credential still needs reconciliation.
 func (s *sub2RecoveryService) classifyLegacyRecovery(ctx context.Context, task store.AccountRecoveryTask) {
 	account, err := s.store.GetAccountByID(ctx, task.AccountID)
 	if err != nil {
 		return
 	}
-	if s.store.ValidateAccountRecoveryVersion(ctx, task.ID) != nil {
-		s.recordRecoveryFailure(task, store.RecoveryValidating, &recoveryOperationError{Code: "version_changed", RequiresAction: true})
+	if err := recoveryVersionError(s.store.ValidateAccountRecoveryVersion(ctx, task.ID)); err != nil {
+		s.recordRecoveryFailure(task, store.RecoveryValidating, err)
+		return
+	}
+	binding, err := s.store.GetSub2Import(ctx, s.sub2.destinationKey, task.AccountID)
+	if err != nil {
+		return
+	}
+	detail, err := s.checkedTaskDetail(ctx, task, account, binding)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.recordRecoveryFailure(task, store.RecoveryValidating, err)
+		}
 		return
 	}
 	if task.ResultCredentialAttemptID > 0 {
-		detail, err := s.sub2Account(ctx, task.Sub2AccountID)
-		if err != nil {
-			s.recordRecoveryFailure(task, store.RecoveryCredentialsApplied, err)
-			return
-		}
 		if !recoveryMarkerMatches(detail, task) {
 			s.recordRecoveryFailure(task, store.RecoveryCredentialsApplied, &recoveryOperationError{Code: "checkpoint_unconfirmed", RequiresAction: true})
 			return

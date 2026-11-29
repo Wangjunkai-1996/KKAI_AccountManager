@@ -45,27 +45,44 @@ func sub2AccountMissing(ctx context.Context, q sub2Queryer, destination string, 
 // MarkSub2AccountMissing atomically retires only work owned by this exact
 // destination/binding. Mutating callers hold the account lease. The operation fence
 // makes late 404s harmless after an explicit rebind.
-func (s *Store) MarkSub2AccountMissing(ctx context.Context, binding Sub2Import) error {
-	return s.markSub2AccountMissing(ctx, binding, false)
+func (s *Store) MarkSub2AccountMissing(ctx context.Context, binding Sub2Import, observedVersion ...int64) error {
+	return s.markSub2AccountMissing(ctx, binding, false, observedVersion...)
 }
 
 func (s *Store) MarkRetiredSub2AccountMissing(ctx context.Context, binding Sub2Import) error {
 	return s.markSub2AccountMissing(ctx, binding, true)
 }
 
-func (s *Store) markSub2AccountMissing(ctx context.Context, binding Sub2Import, retired bool) error {
+func (s *Store) markSub2AccountMissing(ctx context.Context, binding Sub2Import, retired bool, observedVersion ...int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if len(observedVersion) > 0 {
+		var version int64
+		var owners int
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT MAX(id) FROM login_attempts WHERE account_id=? AND status='success'),0),
+   (SELECT COUNT(*) FROM sub2_imports WHERE destination_key=? AND sub2_account_id=? AND state='imported')`, binding.AccountID, binding.DestinationKey, binding.Sub2AccountID).Scan(&version, &owners); err != nil {
+			return err
+		}
+		if version != observedVersion[0] || owners != 1 {
+			return ErrAccountRecoveryStale
+		}
+		if err := ensureSub2EligibleTx(ctx, tx, binding.AccountID); err != nil {
+			if errors.Is(err, ErrAccountNotFound) || errors.Is(err, ErrAccountOfficialUnavailable) || errors.Is(err, ErrAccountDiscarded) || errors.Is(err, ErrSub2PlanIneligible) {
+				return ErrAccountRecoveryStale
+			}
+			return err
+		}
+	}
 	query := `UPDATE sub2_imports SET state='remote_missing',payload_cipher=X'',last_error=?,updated_at=?
- WHERE id=? AND destination_key=? AND account_id=? AND sub2_account_id=? AND operation_id=?
+ WHERE id=? AND destination_key=? AND account_id=? AND sub2_account_id=? AND operation_id=? AND credential_version=?
  AND state IN ('imported','cleanup_pending','remote_missing')`
-	args := []any{Sub2MissingMessage, time.Now().Unix(), binding.ID, binding.DestinationKey, binding.AccountID, binding.Sub2AccountID, binding.OperationID}
+	args := []any{Sub2MissingMessage, time.Now().Unix(), binding.ID, binding.DestinationKey, binding.AccountID, binding.Sub2AccountID, binding.OperationID, binding.CredentialVersion}
 	if retired {
-		query += " AND credential_version=? AND state=?"
-		args = append(args, binding.CredentialVersion, binding.State)
+		query += " AND state=?"
+		args = append(args, binding.State)
 	}
 	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {

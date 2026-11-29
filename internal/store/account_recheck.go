@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -142,6 +143,33 @@ func (s *Store) ClaimAccountRecoveryRecheckForDestination(ctx context.Context, n
 	return s.claimAccountRecoveryRecheck(ctx, now, destination)
 }
 
+// RecheckOverdueSeconds reports the oldest pending follow-up that this
+// destination can claim. An empty queue has zero delay.
+func (s *Store) RecheckOverdueSeconds(ctx context.Context, now time.Time, destination string) (int64, error) {
+	destination = strings.TrimSpace(destination)
+	if destination == "" {
+		return 0, errors.New("recheck destination is required")
+	}
+	var due int64
+	err := s.db.QueryRowContext(ctx, `SELECT r.next_check_at
+		FROM account_recovery_rechecks r JOIN account_recovery_tasks t ON t.id=r.task_id
+		WHERE r.state='pending' AND r.next_check_at<=? AND t.state='completed'
+		AND t.id=(SELECT MAX(latest.id) FROM account_recovery_tasks latest
+			WHERE latest.account_id=t.account_id AND (latest.destination_key=? OR (latest.destination_key=''
+				AND (SELECT COUNT(DISTINCT i.destination_key) FROM sub2_imports i
+					WHERE i.account_id=latest.account_id AND i.sub2_account_id=latest.sub2_account_id AND i.state='imported')=1
+				AND EXISTS(SELECT 1 FROM sub2_imports i WHERE i.account_id=latest.account_id
+					AND i.sub2_account_id=latest.sub2_account_id AND i.state='imported' AND i.destination_key=?))))
+		ORDER BY r.next_check_at LIMIT 1`, now.UnixMilli(), destination, destination).Scan(&due)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return int64(now.Sub(time.UnixMilli(due)) / time.Second), nil
+}
+
 func (s *Store) claimAccountRecoveryRecheck(ctx context.Context, now time.Time, destinations ...string) (*AccountRecoveryRecheck, error) {
 	tx, err := s.beginQueueTx(ctx)
 	if err != nil {
@@ -245,8 +273,32 @@ func (s *Store) QueueAccountRecoveryFromRecheck(ctx context.Context, parentID in
 	if latest != parent.ID {
 		return AccountRecoveryTask{}, ErrAccountBusy
 	}
+	var inherited *string
+	if parent.DestinationKey != "" {
+		b, readErr := scanSub2Import(tx.QueryRowContext(ctx, sub2ImportSelect+" WHERE i.account_id=? AND i.destination_key=?", parent.AccountID, parent.DestinationKey))
+		if readErr == nil {
+			proofErr := proveRecoveryBinding(ctx, tx, parent, b)
+			if proofErr == nil {
+				if parent.BindingSnapshot != nil {
+					raw, marshalErr := json.Marshal(parent.BindingSnapshot)
+					err = marshalErr
+					value := string(raw)
+					inherited = &value
+				} else {
+					inherited, err = freezeRecoveryBinding(ctx, tx, parent.AccountID, parent.Sub2AccountID, parent.DestinationKey, &b)
+				}
+				if err != nil {
+					return AccountRecoveryTask{}, err
+				}
+			} else if parent.BindingSnapshot != nil || !errors.Is(proofErr, ErrRecoveryBindingUnconfirmed) {
+				return AccountRecoveryTask{}, proofErr
+			}
+		} else if parent.BindingSnapshot != nil || !errors.Is(readErr, ErrSub2ImportNotFound) {
+			return AccountRecoveryTask{}, readErr
+		}
+	}
 	now := time.Now().UnixMilli()
-	result, err := tx.ExecContext(ctx, `INSERT INTO account_recovery_tasks(account_id,source_credential_attempt_id,sub2_account_id,original_schedulable,destination_key,state,failure_stage,error_code,retry_action,created_at,updated_at) VALUES (?,?,?,1,?,'queued','delayed_recheck','credential_invalid','relogin',?,?)`, parent.AccountID, parent.ResultCredentialAttemptID, parent.Sub2AccountID, parent.DestinationKey, now, now)
+	result, err := tx.ExecContext(ctx, `INSERT INTO account_recovery_tasks(account_id,source_credential_attempt_id,sub2_account_id,original_schedulable,destination_key,state,failure_stage,error_code,retry_action,created_at,updated_at,binding_snapshot) VALUES (?,?,?,1,?,'queued','delayed_recheck','credential_invalid','relogin',?,?,?)`, parent.AccountID, parent.ResultCredentialAttemptID, parent.Sub2AccountID, parent.DestinationKey, now, now, inherited)
 	if err != nil {
 		return AccountRecoveryTask{}, err
 	}

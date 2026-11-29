@@ -50,6 +50,18 @@ def get_json(url: str, port: int, *, timeout=5):
         return r.status, json.loads(r.read())
 
 
+def require_idle_candidate_monitor(settings):
+    # Staging always starts a new process with recovery disabled in its private copy.
+    if (not isinstance(settings, dict) or settings.get("auto_recovery_enabled") is not False
+            or settings.get("running") is not False or settings.get("scanning") is not False
+            or not isinstance(settings.get("monitor_instance"), str) or not settings["monitor_instance"].strip()
+            or any(type(settings.get(key)) is not int or settings[key] != 0
+                   for key in ("scan_seq", "last_effective_seq"))
+            or any(key not in settings or settings[key] is not None
+                   for key in ("last_scan", "last_scan_at", "last_effective_at"))):
+        raise RuntimeError("candidate recovery monitor must expose the new contract and be idle")
+
+
 def stop_group(proc):
     if proc is None or proc.poll() is not None:
         return
@@ -320,8 +332,9 @@ def main():
         if status != 200 or health.get("status") != "ok" or health.get("sub2_configured") is not False:
             raise RuntimeError(f"candidate health mismatch: {health}")
         status, settings = get_json("/api/account-recovery/settings", 28082)
-        if status != 200 or settings.get("auto_recovery_enabled") is not False:
-            raise RuntimeError(f"candidate recovery setting mismatch: {settings}")
+        if status != 200:
+            raise RuntimeError(f"candidate recovery settings HTTP {status}")
+        require_idle_candidate_monitor(settings)
         pid, env = process_for_release(release)
         candidate_runtime = runtime_check(release, release / "kkai-auth-login-smoke", env, release / "CANDIDATE_RUNTIME.txt")
         # Verify the rollback release with the same service identity/display while the

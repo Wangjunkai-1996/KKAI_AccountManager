@@ -135,19 +135,21 @@ type AttemptRecord struct {
 // Sub2Import describes a persisted AUTH -> Sub2API import task. It never
 // exposes the encrypted payload or OAuth tokens to the browser.
 type Sub2Import struct {
-	ID                 int64     `json:"id"`
-	DestinationKey     string    `json:"-"`
-	AccountID          int64     `json:"account_id"`
-	AccountEmail       string    `json:"email,omitempty"`
-	CredentialVersion  int64     `json:"credential_version,omitempty"`
-	OperationID        string    `json:"operation_id"`
-	IdempotencyKey     string    `json:"-"`
-	State              string    `json:"state"`
-	CreateAcknowledged bool      `json:"create_acknowledged"`
-	Sub2AccountID      int64     `json:"sub2_account_id,omitempty"`
-	LastError          string    `json:"last_error,omitempty"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID                      int64     `json:"id"`
+	DestinationKey          string    `json:"-"`
+	AccountID               int64     `json:"account_id"`
+	AccountEmail            string    `json:"email,omitempty"`
+	CredentialVersion       int64     `json:"credential_version,omitempty"`
+	OperationID             string    `json:"operation_id"`
+	LinkedRemoteOperation   *string   `json:"-"`
+	ObservedRemoteOperation *string   `json:"-"` // Transient detail observation passed into task creation.
+	IdempotencyKey          string    `json:"-"`
+	State                   string    `json:"state"`
+	CreateAcknowledged      bool      `json:"create_acknowledged"`
+	Sub2AccountID           int64     `json:"sub2_account_id,omitempty"`
+	LastError               string    `json:"last_error,omitempty"`
+	CreatedAt               time.Time `json:"created_at"`
+	UpdatedAt               time.Time `json:"updated_at"`
 }
 
 type Store struct {
@@ -431,7 +433,7 @@ CREATE INDEX IF NOT EXISTS sub2_imports_state_updated ON sub2_imports(state, upd
 	if err != nil {
 		return fmt.Errorf("inspect sub2 imports migration: %w", err)
 	}
-	hasCredentialVersion := false
+	hasCredentialVersion, hasLinkedOperation := false, false
 	for rows.Next() {
 		var cid int
 		var name, columnType string
@@ -441,12 +443,20 @@ CREATE INDEX IF NOT EXISTS sub2_imports_state_updated ON sub2_imports(state, upd
 			rows.Close()
 			return fmt.Errorf("read sub2 imports migration: %w", err)
 		}
+		if name == "linked_remote_operation" {
+			hasLinkedOperation = true
+		}
 		if name == "credential_version" {
 			hasCredentialVersion = true
 		}
 	}
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("close sub2 imports migration: %w", err)
+	}
+	if !hasLinkedOperation {
+		if _, err := s.db.Exec(`ALTER TABLE sub2_imports ADD COLUMN linked_remote_operation TEXT`); err != nil {
+			return err
+		}
 	}
 	if !hasCredentialVersion {
 		if _, err := s.db.Exec(`ALTER TABLE sub2_imports ADD COLUMN credential_version INTEGER NOT NULL DEFAULT 0`); err != nil {
@@ -851,7 +861,7 @@ func scanSub2Import(row scanner) (Sub2Import, error) {
 	var item Sub2Import
 	var created, updated int64
 	var acknowledged, sub2ID sql.NullInt64
-	if err := row.Scan(&item.ID, &item.DestinationKey, &item.AccountID, &item.AccountEmail, &item.CredentialVersion, &item.OperationID, &item.IdempotencyKey, &item.State, &acknowledged, &sub2ID, &item.LastError, &created, &updated); err != nil {
+	if err := row.Scan(&item.ID, &item.DestinationKey, &item.AccountID, &item.AccountEmail, &item.CredentialVersion, &item.OperationID, &item.IdempotencyKey, &item.LinkedRemoteOperation, &item.State, &acknowledged, &sub2ID, &item.LastError, &created, &updated); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Sub2Import{}, ErrSub2ImportNotFound
 		}
@@ -865,7 +875,7 @@ func scanSub2Import(row scanner) (Sub2Import, error) {
 	return item, nil
 }
 
-const sub2ImportSelect = `SELECT i.id,i.destination_key,i.account_id,COALESCE(a.email,''),i.credential_version,i.operation_id,i.idempotency_key,i.state,i.create_acknowledged,i.sub2_account_id,COALESCE(i.last_error,''),i.created_at,i.updated_at FROM sub2_imports i LEFT JOIN accounts a ON a.id=i.account_id`
+const sub2ImportSelect = `SELECT i.id,i.destination_key,i.account_id,COALESCE(a.email,''),i.credential_version,i.operation_id,i.idempotency_key,i.linked_remote_operation,i.state,i.create_acknowledged,i.sub2_account_id,COALESCE(i.last_error,''),i.created_at,i.updated_at FROM sub2_imports i LEFT JOIN accounts a ON a.id=i.account_id`
 
 // CreateOrGetSub2Import creates one durable task per destination/account.
 // The bool reports whether a new row was inserted.

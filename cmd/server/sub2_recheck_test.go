@@ -374,7 +374,7 @@ func TestSub2RecheckRecoveryReusesCheckpointAfterApplyFailure(t *testing.T) {
 	forceDueRecheck(t, f)
 	f.service.processNextRecheck()
 	child, _ := f.store.GetLatestAccountRecoveryTask(context.Background(), f.account.ID)
-	f.applyFailsOnce = true
+	f.applyReplyLostOnce = true
 	f.probeBody = ""
 	f.service.process(child)
 	failed, _ := f.store.GetAccountRecoveryTaskByID(context.Background(), child.ID)

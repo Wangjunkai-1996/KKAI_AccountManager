@@ -75,6 +75,14 @@ func (s *sub2RecoveryService) finishRecheck(check store.AccountRecoveryRecheck, 
 
 func (s *sub2RecoveryService) recheckFailure(check store.AccountRecoveryRecheck, err error) {
 	failure := classifyRecoveryError(err)
+	var localRead *recoveryStorageReadError
+	if errors.As(err, &localRead) {
+		if !temporaryStorageRead(localRead) {
+			s.pauseRecovery(check.TaskID, localRead)
+			return
+		}
+		failure = &recoveryOperationError{Code: "storage_read_deferred"}
+	}
 	if failure.Code == "manual_pause" || failure.Code == "version_changed" || failure.Code == "sub2_account_missing" {
 		s.finishRecheck(check, "canceled", failure.Error(), nil)
 	} else if failure.RequiresAction {
@@ -173,10 +181,7 @@ func (s *sub2RecoveryService) validateRecheckOwnership(ctx context.Context, task
 	if latest.ID != task.ID || latest.State != store.RecoveryCompleted || !task.OriginalSchedulable {
 		return store.Sub2Import{}, nil, &recoveryOperationError{Code: "version_changed", RequiresAction: true}
 	}
-	if err := s.store.ValidateAccountRecoveryVersion(ctx, task.ID); err != nil {
-		if errors.Is(err, store.ErrAccountRecoveryVersionChanged) {
-			return store.Sub2Import{}, nil, &recoveryOperationError{Code: "version_changed", RequiresAction: true}
-		}
+	if err := recoveryVersionError(s.store.ValidateAccountRecoveryVersion(ctx, task.ID)); err != nil {
 		return store.Sub2Import{}, nil, err
 	}
 	account, err := s.store.GetAccountByID(ctx, task.AccountID)
@@ -194,8 +199,8 @@ func (s *sub2RecoveryService) validateRecheckOwnership(ctx context.Context, task
 	if err != nil {
 		return store.Sub2Import{}, nil, err
 	}
-	if verifySub2RecoveryIdentity(detail, task.Sub2AccountID, task.AccountID, account, binding) != nil {
-		return store.Sub2Import{}, nil, &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
+	if err := s.verifyTaskBinding(ctx, task, account, binding, detail); err != nil {
+		return store.Sub2Import{}, nil, err
 	}
 	if err := s.verifyRecheckCheckpoint(ctx, task, detail, binding); err != nil {
 		return store.Sub2Import{}, nil, err

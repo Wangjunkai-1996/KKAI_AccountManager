@@ -41,31 +41,35 @@ const (
 // AccountRecoveryTask is the durable state for one AUTH account's Sub2
 // recovery. It contains identifiers and redacted errors only.
 type AccountRecoveryTask struct {
-	ID                        int64               `json:"id"`
-	AccountID                 int64               `json:"account_id"`
-	AccountEmail              string              `json:"email,omitempty"`
-	CheckID                   int64               `json:"check_id,omitempty"`
-	SourceCredentialAttemptID int64               `json:"source_credential_attempt_id"`
-	ResultCredentialAttemptID int64               `json:"result_credential_attempt_id,omitempty"`
-	Resumable                 bool                `json:"resumable"`
-	Sub2AccountID             int64               `json:"sub2_account_id"`
-	DestinationKey            string              `json:"-"`
-	OriginalSchedulable       bool                `json:"original_schedulable"`
-	Purpose                   string              `json:"purpose"`
-	DeliveryID                int64               `json:"delivery_id,omitempty"`
-	State                     string              `json:"state"`
-	LastError                 string              `json:"last_error,omitempty"`
-	FailureStage              string              `json:"failure_stage,omitempty"`
-	ErrorCode                 string              `json:"error_code,omitempty"`
-	HTTPStatus                int                 `json:"http_status,omitempty"`
-	Diagnostic                *RecoveryDiagnostic `json:"diagnostic,omitempty"`
-	RetryAction               string              `json:"retry_action,omitempty"`
-	NextRetryAt               *time.Time          `json:"next_retry_at,omitempty"`
-	RetryCount                int                 `json:"retry_count"`
-	ManualAction              string              `json:"manual_action,omitempty"`
-	RequiresAction            bool                `json:"requires_action"`
-	CreatedAt                 time.Time           `json:"created_at"`
-	UpdatedAt                 time.Time           `json:"updated_at"`
+	RequeuedByCaller bool `json:"-"` // Result of the current enqueue, never persisted.
+
+	ID                        int64                    `json:"id"`
+	AccountID                 int64                    `json:"account_id"`
+	AccountEmail              string                   `json:"email,omitempty"`
+	CheckID                   int64                    `json:"check_id,omitempty"`
+	SourceCredentialAttemptID int64                    `json:"source_credential_attempt_id"`
+	ResultCredentialAttemptID int64                    `json:"result_credential_attempt_id,omitempty"`
+	Resumable                 bool                     `json:"resumable"`
+	Sub2AccountID             int64                    `json:"sub2_account_id"`
+	DestinationKey            string                   `json:"-"`
+	BindingSnapshot           *RecoveryBindingSnapshot `json:"-"`
+	ApplyDispatchedVersion    int64                    `json:"-"`
+	OriginalSchedulable       bool                     `json:"original_schedulable"`
+	Purpose                   string                   `json:"purpose"`
+	DeliveryID                int64                    `json:"delivery_id,omitempty"`
+	State                     string                   `json:"state"`
+	LastError                 string                   `json:"last_error,omitempty"`
+	FailureStage              string                   `json:"failure_stage,omitempty"`
+	ErrorCode                 string                   `json:"error_code,omitempty"`
+	HTTPStatus                int                      `json:"http_status,omitempty"`
+	Diagnostic                *RecoveryDiagnostic      `json:"diagnostic,omitempty"`
+	RetryAction               string                   `json:"retry_action,omitempty"`
+	NextRetryAt               *time.Time               `json:"next_retry_at,omitempty"`
+	RetryCount                int                      `json:"retry_count"`
+	ManualAction              string                   `json:"manual_action,omitempty"`
+	RequiresAction            bool                     `json:"requires_action"`
+	CreatedAt                 time.Time                `json:"created_at"`
+	UpdatedAt                 time.Time                `json:"updated_at"`
 }
 
 // ManualAttempt is durable only for the active round explicitly requested by
@@ -191,6 +195,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS account_recovery_one_active ON account_recover
 		{"retry_count", "INTEGER NOT NULL DEFAULT 0"},
 		{"manual_action", "TEXT NOT NULL DEFAULT ''"},
 		{"destination_key", "TEXT NOT NULL DEFAULT ''"},
+		{"binding_snapshot", "TEXT"},
+		{"apply_dispatched_version", "INTEGER"},
 	} {
 		if !columns[column.name] {
 			if _, err := s.db.Exec(`ALTER TABLE account_recovery_tasks ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
@@ -250,7 +256,7 @@ func (s *Store) RecoverAccountRecoveryTasks(ctx context.Context) error {
 	return err
 }
 
-const accountRecoverySelect = `SELECT t.id,t.account_id,COALESCE(a.email,''),t.check_id,t.source_credential_attempt_id,t.result_credential_attempt_id,t.sub2_account_id,t.original_schedulable,t.purpose,t.delivery_id,t.destination_key,t.state,t.last_error,t.failure_stage,t.error_code,t.probe_http_status,t.diagnostic_json,t.retry_action,t.next_retry_at,t.retry_count,t.manual_action,t.created_at,t.updated_at,COALESCE((SELECT MAX(id) FROM login_attempts WHERE account_id=t.account_id AND status='success'),0) FROM account_recovery_tasks t LEFT JOIN accounts a ON a.id=t.account_id`
+const accountRecoverySelect = `SELECT t.id,t.account_id,COALESCE(a.email,''),t.check_id,t.source_credential_attempt_id,t.result_credential_attempt_id,t.sub2_account_id,t.original_schedulable,t.purpose,t.delivery_id,t.destination_key,t.state,t.last_error,t.failure_stage,t.error_code,t.probe_http_status,t.diagnostic_json,t.retry_action,t.next_retry_at,t.retry_count,t.manual_action,t.created_at,t.updated_at,t.binding_snapshot,COALESCE(t.apply_dispatched_version,0),COALESCE((SELECT MAX(id) FROM login_attempts WHERE account_id=t.account_id AND status='success'),0) FROM account_recovery_tasks t LEFT JOIN accounts a ON a.id=t.account_id`
 
 func recoveryDestination(destinations []string) string {
 	if len(destinations) == 0 {
@@ -264,11 +270,17 @@ func scanAccountRecoveryTask(row scanner) (AccountRecoveryTask, error) {
 	var original, created, updated, currentVersion int64
 	var nextRetry sql.NullInt64
 	var diagnostic string
-	if err := row.Scan(&task.ID, &task.AccountID, &task.AccountEmail, &task.CheckID, &task.SourceCredentialAttemptID, &task.ResultCredentialAttemptID, &task.Sub2AccountID, &original, &task.Purpose, &task.DeliveryID, &task.DestinationKey, &task.State, &task.LastError, &task.FailureStage, &task.ErrorCode, &task.HTTPStatus, &diagnostic, &task.RetryAction, &nextRetry, &task.RetryCount, &task.ManualAction, &created, &updated, &currentVersion); err != nil {
+	var snapshot sql.NullString
+	if err := row.Scan(&task.ID, &task.AccountID, &task.AccountEmail, &task.CheckID, &task.SourceCredentialAttemptID, &task.ResultCredentialAttemptID, &task.Sub2AccountID, &original, &task.Purpose, &task.DeliveryID, &task.DestinationKey, &task.State, &task.LastError, &task.FailureStage, &task.ErrorCode, &task.HTTPStatus, &diagnostic, &task.RetryAction, &nextRetry, &task.RetryCount, &task.ManualAction, &created, &updated, &snapshot, &task.ApplyDispatchedVersion, &currentVersion); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return AccountRecoveryTask{}, ErrAccountRecoveryNotFound
 		}
 		return AccountRecoveryTask{}, err
+	}
+	if snapshot.Valid {
+		if err := json.Unmarshal([]byte(snapshot.String), &task.BindingSnapshot); err != nil {
+			return task, err
+		}
 	}
 	task.OriginalSchedulable = original != 0
 	task.Resumable = task.ResultCredentialAttemptID > 0 && task.ResultCredentialAttemptID == currentVersion && task.RetryAction != "relogin" && task.ErrorCode != RecoveryPlanUnconfirmed && (task.State == RecoveryFailed || task.State == RecoveryUnknown)
@@ -291,14 +303,19 @@ func scanAccountRecoveryTask(row scanner) (AccountRecoveryTask, error) {
 // CreateOrGetAccountRecoveryTask creates one active recovery task per account.
 // When an active task already exists, it is returned with created=false.
 func (s *Store) CreateOrGetAccountRecoveryTask(ctx context.Context, accountID, checkID, sub2AccountID int64, originalSchedulable bool, destinations ...string) (AccountRecoveryTask, bool, error) {
-	return s.createOrGetAccountRecoveryTask(ctx, accountID, checkID, sub2AccountID, originalSchedulable, false, 0, destinations...)
+	return s.createOrGetAccountRecoveryTask(ctx, accountID, checkID, sub2AccountID, originalSchedulable, false, 0, nil, destinations...)
 }
 
 func (s *Store) CreateOrGetManualAccountRecoveryTask(ctx context.Context, accountID, checkID, sub2AccountID int64, originalSchedulable bool, destination string, expectedLatestTaskID int64) (AccountRecoveryTask, bool, error) {
-	return s.createOrGetAccountRecoveryTask(ctx, accountID, checkID, sub2AccountID, originalSchedulable, true, expectedLatestTaskID, destination)
+	return s.createOrGetAccountRecoveryTask(ctx, accountID, checkID, sub2AccountID, originalSchedulable, true, expectedLatestTaskID, nil, destination)
 }
 
-func (s *Store) createOrGetAccountRecoveryTask(ctx context.Context, accountID, checkID, sub2AccountID int64, originalSchedulable, manual bool, expectedLatestTaskID int64, destinations ...string) (AccountRecoveryTask, bool, error) {
+// CreateBoundAccountRecoveryTask pins the exact association checked before enqueue.
+func (s *Store) CreateBoundAccountRecoveryTask(ctx context.Context, binding Sub2Import, checkID int64, originalSchedulable, manual bool, expectedLatestTaskID int64) (AccountRecoveryTask, bool, error) {
+	return s.createOrGetAccountRecoveryTask(ctx, binding.AccountID, checkID, binding.Sub2AccountID, originalSchedulable, manual, expectedLatestTaskID, &binding, binding.DestinationKey)
+}
+
+func (s *Store) createOrGetAccountRecoveryTask(ctx context.Context, accountID, checkID, sub2AccountID int64, originalSchedulable, manual bool, expectedLatestTaskID int64, expected *Sub2Import, destinations ...string) (AccountRecoveryTask, bool, error) {
 	if accountID <= 0 || sub2AccountID <= 0 {
 		return AccountRecoveryTask{}, false, errors.New("account and sub2 account are required")
 	}
@@ -318,8 +335,18 @@ func (s *Store) createOrGetAccountRecoveryTask(ctx context.Context, accountID, c
 	if manual {
 		action = "manual_start"
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO account_recovery_tasks(account_id,check_id,source_credential_attempt_id,sub2_account_id,original_schedulable,destination_key,state,created_at,updated_at,retry_action) SELECT ?,?,COALESCE((SELECT credential_attempt_id FROM account_checks WHERE id=? AND account_id=accounts.id),(SELECT MAX(id) FROM login_attempts WHERE account_id=accounts.id AND status='success'),0),?,?,?,?,?,?,? FROM accounts WHERE id=? AND (?=0 OR COALESCE((SELECT MAX(id) FROM account_recovery_tasks WHERE account_id=accounts.id AND destination_key IN (?,'')),0)=?) ON CONFLICT DO NOTHING`, accountID, checkID, checkID, sub2AccountID, boolInt(originalSchedulable), destination, RecoveryQueued, now, now, action, accountID, boolInt(manual), destination, expectedLatestTaskID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return AccountRecoveryTask{}, false, err
+	}
+	defer tx.Rollback()
+	snapshot, err := freezeRecoveryBinding(ctx, tx, accountID, sub2AccountID, destination, expected)
+	if err != nil {
+		return AccountRecoveryTask{}, false, err
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO account_recovery_tasks(account_id,check_id,source_credential_attempt_id,sub2_account_id,original_schedulable,destination_key,state,created_at,updated_at,retry_action,binding_snapshot) SELECT ?,?,COALESCE((SELECT credential_attempt_id FROM account_checks WHERE id=? AND account_id=accounts.id),(SELECT MAX(id) FROM login_attempts WHERE account_id=accounts.id AND status='success'),0),?,?,?,?,?,?,?,? FROM accounts WHERE id=? AND accounts.sub2_policy=? AND accounts.status NOT IN ('discarded','deleted','deactivated','deleted_or_deactivated') AND COALESCE(plan_type,'')=? AND (?=0 OR COALESCE((SELECT MAX(id) FROM account_recovery_tasks WHERE account_id=accounts.id AND destination_key IN (?,'')),0)=?) ON CONFLICT DO NOTHING`, accountID, checkID, checkID, sub2AccountID, boolInt(originalSchedulable), destination, RecoveryQueued, now, now, action, snapshot, accountID, Sub2PolicyEligible, account.PlanType, boolInt(manual), destination, expectedLatestTaskID)
+	if err != nil {
+		_ = tx.Rollback()
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			task, found, getErr := s.getActiveAccountRecoveryTask(ctx, accountID, destination)
 			if getErr == nil && !found && destination != "" {
@@ -338,6 +365,7 @@ func (s *Store) createOrGetAccountRecoveryTask(ctx context.Context, accountID, c
 		return AccountRecoveryTask{}, false, err
 	}
 	if inserted == 0 {
+		_ = tx.Rollback()
 		var exists bool
 		if err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?)`, accountID).Scan(&exists); err != nil {
 			return AccountRecoveryTask{}, false, err
@@ -356,10 +384,16 @@ func (s *Store) createOrGetAccountRecoveryTask(ctx context.Context, accountID, c
 				return AccountRecoveryTask{}, false, ErrAccountBusy
 			}
 		}
+		if expected != nil && !found && getErr == nil {
+			return task, false, ErrAccountRecoveryStale
+		}
 		return task, false, getErr
 	}
 	id, err := result.LastInsertId()
 	if err != nil {
+		return AccountRecoveryTask{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return AccountRecoveryTask{}, false, err
 	}
 	task, err := s.GetAccountRecoveryTaskByID(ctx, id)
@@ -369,7 +403,7 @@ func (s *Store) createOrGetAccountRecoveryTask(ctx context.Context, accountID, c
 // CreateAccountDeliveryRecoveryTask hands an existing successful login to the
 // recovery worker without another login. DeliveryID survives checkpoint changes
 // so a crash between creating this task and recording its ID cannot duplicate it.
-func (s *Store) CreateAccountDeliveryRecoveryTask(ctx context.Context, deliveryID, accountID, sub2ID, credentialVersion int64, originalSchedulable bool) (AccountRecoveryTask, bool, error) {
+func (s *Store) CreateAccountDeliveryRecoveryTask(ctx context.Context, deliveryID, accountID, sub2ID, credentialVersion int64, originalSchedulable bool, checked ...Sub2Import) (AccountRecoveryTask, bool, error) {
 	if deliveryID <= 0 || accountID <= 0 || sub2ID <= 0 || credentialVersion <= 0 {
 		return AccountRecoveryTask{}, false, errors.New("delivery, account, Sub2 account and credential version are required")
 	}
@@ -415,8 +449,25 @@ func (s *Store) CreateAccountDeliveryRecoveryTask(ctx context.Context, deliveryI
 	if active {
 		return AccountRecoveryTask{}, false, ErrAccountBusy
 	}
+	var expected *Sub2Import
+	if len(checked) != 0 {
+		expected = &checked[0]
+	}
+	snapshot, err := freezeRecoveryBinding(ctx, tx, accountID, sub2ID, destination, expected)
+	if err != nil {
+		return AccountRecoveryTask{}, false, err
+	}
+	if expected != nil {
+		delivery, readErr := scanAccountDelivery(tx.QueryRowContext(ctx, accountDeliverySelect+" WHERE id=?", deliveryID))
+		if readErr != nil {
+			return AccountRecoveryTask{}, false, readErr
+		}
+		if !delivery.MatchesOriginalBinding(*expected) || delivery.AllowCreate && delivery.ImportOperationID == "" || delivery.State == "canceled" || delivery.CredentialVersion != credentialVersion {
+			return AccountRecoveryTask{}, false, ErrAccountRecoveryStale
+		}
+	}
 	now := time.Now().UnixMilli()
-	result, err := tx.ExecContext(ctx, `INSERT INTO account_recovery_tasks(account_id,source_credential_attempt_id,result_credential_attempt_id,sub2_account_id,original_schedulable,purpose,delivery_id,destination_key,state,created_at,updated_at) VALUES(?,?,?,?,?,'delivery',?,?, 'queued',?,?)`, accountID, credentialVersion, credentialVersion, sub2ID, boolInt(originalSchedulable), deliveryID, destination, now, now)
+	result, err := tx.ExecContext(ctx, `INSERT INTO account_recovery_tasks(account_id,source_credential_attempt_id,result_credential_attempt_id,sub2_account_id,original_schedulable,purpose,delivery_id,destination_key,state,created_at,updated_at,binding_snapshot) VALUES(?,?,?,?,?,'delivery',?,?, 'queued',?,?,?)`, accountID, credentialVersion, credentialVersion, sub2ID, boolInt(originalSchedulable), deliveryID, destination, now, now, snapshot)
 	if err != nil {
 		return AccountRecoveryTask{}, false, err
 	}
@@ -732,25 +783,36 @@ func (s *Store) ListAccountRecoveryFailureEvents(ctx context.Context, accountID 
 // ListDueAccountRecoveryTasks never selects superseded tasks or tasks needing
 // a person. Requeue still checks versions and exclusivity in its transaction.
 func (s *Store) ListDueAccountRecoveryTasks(ctx context.Context, now time.Time, limit int) ([]AccountRecoveryTask, error) {
-	return s.listDueAccountRecoveryTasks(ctx, now, limit)
+	return s.listDueAccountRecoveryTasks(ctx, now, limit, true, 0, 0)
 }
 
-func (s *Store) ListDueAccountRecoveryTasksForDestination(ctx context.Context, now time.Time, limit int, destination string) ([]AccountRecoveryTask, error) {
-	return s.listDueAccountRecoveryTasks(ctx, now, limit, destination)
+func (s *Store) ListDueAccountRecoveryTasksForDestination(ctx context.Context, now time.Time, limit int, destination string, enabled ...bool) ([]AccountRecoveryTask, error) {
+	automatic := len(enabled) == 0 || enabled[0]
+	return s.listDueAccountRecoveryTasks(ctx, now, limit, automatic, 0, 0, destination)
 }
 
-func (s *Store) listDueAccountRecoveryTasks(ctx context.Context, now time.Time, limit int, destinations ...string) ([]AccountRecoveryTask, error) {
+// ListDueRecoveryWindow rotates past attempted rows without changing their retry
+// deadlines or policies. Failed local reads cannot pin the same LIMIT forever.
+func (s *Store) ListDueRecoveryWindow(ctx context.Context, now time.Time, limit int, destination string, automatic bool, afterTime, afterID int64) ([]AccountRecoveryTask, error) {
+	return s.listDueAccountRecoveryTasks(ctx, now, limit, automatic, afterTime, afterID, destination)
+}
+
+func (s *Store) listDueAccountRecoveryTasks(ctx context.Context, now time.Time, limit int, automatic bool, afterTime, afterID int64, destinations ...string) ([]AccountRecoveryTask, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	query := accountRecoverySelect + ` WHERE t.state IN ('failed','unknown') AND t.retry_action IN ('resume','relogin') AND t.manual_action='' AND t.next_retry_at<=? AND t.id=(SELECT MAX(latest.id) FROM account_recovery_tasks latest WHERE latest.account_id=t.account_id`
+	query := accountRecoverySelect + ` WHERE t.state IN ('failed','unknown') AND t.retry_action IN ('resume','relogin') AND t.manual_action='' AND t.error_code!='workspace_review_pending' AND t.next_retry_at<=? AND t.id=(SELECT MAX(latest.id) FROM account_recovery_tasks latest WHERE latest.account_id=t.account_id`
 	args := []any{now.UnixMilli()}
 	if destination := recoveryDestination(destinations); destination != "" {
 		query += ` AND (latest.destination_key=? OR (latest.destination_key='' AND (SELECT COUNT(DISTINCT legacy_dest.destination_key) FROM sub2_imports legacy_dest WHERE legacy_dest.account_id=latest.account_id AND legacy_dest.sub2_account_id=latest.sub2_account_id AND legacy_dest.state='imported')=1 AND EXISTS (SELECT 1 FROM sub2_imports i WHERE i.destination_key=? AND i.account_id=latest.account_id AND i.sub2_account_id=latest.sub2_account_id AND i.state='imported')))`
 		args = append(args, destination, destination)
 	}
-	query += `) AND NOT EXISTS(SELECT 1 FROM account_recovery_tasks active WHERE active.account_id=t.account_id AND active.state IN ('queued','validating','disabling_schedule','logging_in','login_succeeded','identity_verified','refreshing_credentials','applying_credentials','credentials_applied','enabling_schedule')) ORDER BY t.next_retry_at,t.id LIMIT ?`
-	args = append(args, limit)
+	query += `)`
+	if !automatic {
+		query += ` AND t.purpose='delivery'`
+	}
+	query += ` AND NOT EXISTS(SELECT 1 FROM account_recovery_tasks active WHERE active.account_id=t.account_id AND active.state IN ('queued','validating','disabling_schedule','logging_in','login_succeeded','identity_verified','refreshing_credentials','applying_credentials','credentials_applied','enabling_schedule')) ORDER BY (t.next_retry_at<? OR (t.next_retry_at=? AND t.id<=?)),t.next_retry_at,t.id LIMIT ?`
+	args = append(args, afterTime, afterTime, afterID, limit)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -830,13 +892,33 @@ func (s *Store) ListLatestAccountRecoveryTasksForDestination(ctx context.Context
 }
 
 func (s *Store) listLatestAccountRecoveryTasks(ctx context.Context, destinations ...string) ([]AccountRecoveryTask, error) {
+	return s.listLatestRecoveryWindow(ctx, nil, true, destinations...)
+}
+
+// Maintenance advances by task ID, separately from due-time dispatch. Future
+// deadlines and legacy rows therefore cannot hide due work behind a scan budget.
+func (s *Store) ListRecoveryMaintenanceTasks(ctx context.Context, destination string, after int64, automatic bool) ([]AccountRecoveryTask, error) {
+	return s.listLatestRecoveryWindow(ctx, &after, automatic, destination)
+}
+
+func (s *Store) listLatestRecoveryWindow(ctx context.Context, after *int64, automatic bool, destinations ...string) ([]AccountRecoveryTask, error) {
 	query := accountRecoverySelect + ` WHERE t.id IN (SELECT MAX(id) FROM account_recovery_tasks latest WHERE latest.account_id=t.account_id`
 	args := make([]any, 0, 1)
 	if destination := recoveryDestination(destinations); destination != "" {
 		query += ` AND (latest.destination_key=? OR (latest.destination_key='' AND (SELECT COUNT(DISTINCT legacy_dest.destination_key) FROM sub2_imports legacy_dest WHERE legacy_dest.account_id=latest.account_id AND legacy_dest.sub2_account_id=latest.sub2_account_id AND legacy_dest.state='imported')=1 AND EXISTS (SELECT 1 FROM sub2_imports i WHERE i.destination_key=? AND i.account_id=latest.account_id AND i.sub2_account_id=latest.sub2_account_id AND i.state='imported')))`
 		args = append(args, destination, destination)
 	}
-	query += `) ORDER BY t.id DESC`
+	query += `)`
+	if after == nil {
+		query += ` ORDER BY t.id DESC`
+	} else {
+		query += ` AND t.state IN ('failed','unknown') AND t.error_code!='workspace_review_pending' AND (t.retry_action IN ('','resume','relogin') OR t.error_code='binding_evidence_missing')`
+		if !automatic {
+			query += ` AND t.purpose='delivery'`
+		}
+		query += ` ORDER BY (t.id<=?),t.id LIMIT 100`
+		args = append(args, *after)
+	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1204,15 +1286,21 @@ func (s *Store) ResumeAccountRecoveryTask(ctx context.Context, taskID int64) (Ac
 // successful login. Callers must prove that relogin is appropriate and recheck
 // the binding and remote state before mutations.
 func (s *Store) RetryAccountRecoveryTask(ctx context.Context, taskID int64, relogin bool) (AccountRecoveryTask, error) {
-	return s.retryAccountRecoveryTask(ctx, taskID, relogin, nil)
+	return s.retryAccountRecoveryTask(ctx, taskID, relogin, nil, nil)
 }
 
 func (s *Store) RetryManualAccountRecoveryTask(ctx context.Context, expected AccountRecoveryTask, relogin bool) (AccountRecoveryTask, error) {
-	return s.retryAccountRecoveryTask(ctx, expected.ID, relogin, &expected)
+	return s.retryAccountRecoveryTask(ctx, expected.ID, relogin, &expected, nil)
 }
 
-func (s *Store) retryAccountRecoveryTask(ctx context.Context, taskID int64, relogin bool, expected *AccountRecoveryTask) (AccountRecoveryTask, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+// RetryDueAccountRecoveryTask checks the operator's current choice and the exact
+// failed round inside the requeue transaction. The remote read may have been slow.
+func (s *Store) RetryDueAccountRecoveryTask(ctx context.Context, expected AccountRecoveryTask, enabledDefault bool) (AccountRecoveryTask, error) {
+	return s.retryAccountRecoveryTask(ctx, expected.ID, expected.RetryAction == "relogin", &expected, &enabledDefault)
+}
+
+func (s *Store) retryAccountRecoveryTask(ctx context.Context, taskID int64, relogin bool, expected *AccountRecoveryTask, enabledDefault *bool) (AccountRecoveryTask, error) {
+	tx, err := s.beginQueueTx(ctx)
 	if err != nil {
 		return AccountRecoveryTask{}, err
 	}
@@ -1225,14 +1313,63 @@ func (s *Store) retryAccountRecoveryTask(ctx context.Context, taskID int64, relo
 		if task.AccountID != expected.AccountID || task.State != expected.State || task.RetryCount != expected.RetryCount || !task.UpdatedAt.Equal(expected.UpdatedAt) {
 			return task, ErrAccountRecoveryStale
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE account_recovery_tasks SET retry_action='manual_' || retry_action WHERE id=?`, taskID); err != nil {
+		if enabledDefault != nil {
+			// task is the pre-update row. A rejected observation rolls back the queued state.
+			if task.Purpose != expected.Purpose || task.RetryAction != expected.RetryAction ||
+				(task.RetryAction != "relogin" && task.RetryAction != "resume") || task.RequiresAction ||
+				expected.NextRetryAt == nil || task.NextRetryAt == nil || !task.NextRetryAt.Equal(*expected.NextRetryAt) || task.NextRetryAt.After(time.Now()) {
+				return task, ErrAccountRecoveryStale
+			}
+			if task.Purpose != "delivery" {
+				var enabled bool
+				if err := tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT enabled FROM recovery_settings WHERE id=1),?)", *enabledDefault).Scan(&enabled); err != nil {
+					return task, err
+				}
+				if !enabled {
+					return task, ErrAccountRecoveryNotResumable
+				}
+			}
+		} else if _, err := tx.ExecContext(ctx, `UPDATE account_recovery_tasks SET retry_action='manual_' || retry_action WHERE id=?`, taskID); err != nil {
 			return task, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	queued, err := scanAccountRecoveryTask(tx.QueryRowContext(ctx, accountRecoverySelect+` WHERE t.id=?`, taskID))
+	if err != nil {
 		return task, err
 	}
-	return s.GetAccountRecoveryTaskByID(ctx, taskID)
+	if err := tx.Commit(); err != nil {
+		// An ambiguous commit may already have made this exact round visible.
+		// Read only; a later round or an unavailable database proves nothing.
+		current, disposition := s.confirmQueuedRecovery(ctx, queued)
+		if disposition == nil {
+			return queued, nil
+		}
+		if errors.Is(disposition, ErrAccountRecoveryNotResumable) {
+			return current, disposition
+		}
+		return task, err
+	}
+	return queued, nil
+}
+
+func (s *Store) confirmQueuedRecovery(ctx context.Context, queued AccountRecoveryTask) (AccountRecoveryTask, error) {
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	current, err := s.GetAccountRecoveryTaskByID(readCtx, queued.ID)
+	if err != nil {
+		return current, err
+	}
+	if current.State == RecoveryQueued && current.UpdatedAt.Equal(queued.UpdatedAt) &&
+		current.RetryCount == queued.RetryCount && current.RetryAction == queued.RetryAction &&
+		current.SourceCredentialAttemptID == queued.SourceCredentialAttemptID && current.ResultCredentialAttemptID == queued.ResultCredentialAttemptID {
+		return current, nil
+	}
+	// Work already owned by a worker, or a completed/canceled task, cannot
+	// be requeued by this caller regardless of which transaction won.
+	if current.State != RecoveryFailed && current.State != RecoveryUnknown && current.State != RecoveryQueued {
+		return current, ErrAccountRecoveryNotResumable
+	}
+	return current, ErrAccountRecoveryStale
 }
 
 func retryAccountRecoveryTaskTx(ctx context.Context, tx *sql.Tx, taskID int64, relogin bool) (AccountRecoveryTask, error) {

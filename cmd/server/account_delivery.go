@@ -184,6 +184,13 @@ func (s *accountDeliveryService) process(ctx context.Context, task store.Account
 		s.failed(task, err)
 		return
 	}
+	if task.AllowCreate && task.ImportOperationID == "" {
+		if err := s.store.PinDeliveryImportOperation(ctx, task, binding); err != nil {
+			s.failed(task, err)
+			return
+		}
+		task.ImportOperationID = binding.OperationID
+	}
 	if binding.State != "imported" {
 		if !s.update(task, "importing", "", "", nil, 0) {
 			return
@@ -223,8 +230,12 @@ func (s *accountDeliveryService) process(ctx context.Context, task store.Account
 		s.failed(task, err)
 		return
 	}
-	if verifySub2RecoveryIdentity(detail, binding.Sub2AccountID, task.AccountID, account, binding) != nil {
-		s.failed(task, &recoveryOperationError{Code: "identity_changed", RequiresAction: true})
+	if task.OriginalBindingID > 0 && !boundImportMarkerMatches(detail, binding) {
+		s.failed(task, store.ErrRecoveryBindingChanged)
+		return
+	}
+	if err := verifyBoundRecoveryIdentity(detail, account, binding); err != nil {
+		s.failed(task, err)
 		return
 	}
 	scheduled, known := boolField(detail, "schedulable")
@@ -235,7 +246,13 @@ func (s *accountDeliveryService) process(ctx context.Context, task store.Account
 	}
 	message, _ := detail["error_message"].(string)
 	restoreSchedule := scheduled || strings.EqualFold(status, "error") && strings.Contains(message, "401")
-	recovery, _, err := s.store.CreateAccountDeliveryRecoveryTask(ctx, task.ID, task.AccountID, binding.Sub2AccountID, task.CredentialVersion, restoreSchedule)
+	observed, ok := observedImportOperation(detail, account.ID)
+	if !ok {
+		s.failed(task, store.ErrRecoveryBindingChanged)
+		return
+	}
+	binding.ObservedRemoteOperation = &observed
+	recovery, _, err := s.store.CreateAccountDeliveryRecoveryTask(ctx, task.ID, task.AccountID, binding.Sub2AccountID, task.CredentialVersion, restoreSchedule, binding)
 	if err != nil {
 		s.failed(task, err)
 		return
