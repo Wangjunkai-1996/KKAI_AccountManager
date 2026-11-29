@@ -1,0 +1,91 @@
+{
+  "release_id": "20261129T180546Z-inspection",
+  "rollback_release": "/opt/openai-login/releases/20261129T155617Z-quota-history",
+  "binary_sha256": "867627cac84ec44d2be23872dc372159d2388bb43b1f218fe6b92023bd5c5faa",
+  "admin_guard": {
+    "/": 303,
+    "/login": 200,
+    "/api/history": 401,
+    "/api/login/stream": 401
+  },
+  "ready": {
+    "database_ready": true,
+    "status": "ready",
+    "sub2_configured": false
+  },
+  "health": {
+    "max_concurrent": 1,
+    "status": "ok",
+    "sub2_configured": false,
+    "time": "2026-11-29T18:11:14Z"
+  },
+  "recovery_settings": {
+    "success": true,
+    "enabled": false,
+    "auto_recovery_enabled": false,
+    "running": false,
+    "blocked_reason": "Sub2 恢复服务未配置",
+    "interval_seconds": 60,
+    "recheck_overdue_seconds": null,
+    "monitor_instance": "IXAESPCPVVGOP4X3XQL25JUGQO",
+    "scan_seq": 0,
+    "last_scan": null,
+    "last_effective_seq": 0,
+    "last_effective_at": null,
+    "last_scan_at": null,
+    "next_scan_at": null,
+    "scanning": false,
+    "last_error": "",
+    "auto_check_batch_id": "",
+    "summary": ""
+  },
+  "candidate_database_integrity": "ok",
+  "candidate_runtime": {
+    "release": "/opt/openai-login/releases/20261129T180546Z-inspection",
+    "smoke": "/opt/openai-login/releases/20261129T180546Z-inspection/kkai-auth-login-smoke",
+    "output_file": "/opt/openai-login/releases/20261129T180546Z-inspection/CANDIDATE_RUNTIME.txt",
+    "returncode": 0
+  },
+  "rollback_runtime": {
+    "release": "/opt/openai-login/releases/20261129T155617Z-quota-history",
+    "smoke": "/opt/openai-login/releases/20261129T155617Z-quota-history/kkai-auth-login-smoke",
+    "output_file": "/opt/openai-login/releases/20261129T180546Z-inspection/ROLLBACK_RUNTIME.txt",
+    "returncode": 0
+  },
+  "workspace_migration": {
+    "migration_id": "workspace-reclassification-v1",
+    "preview_sha256": "95f31c51062be755d0e5a67c65c5d8600c433694835daa0e92e0619eb3982e26",
+    "backup_sha256": "7551d61f4bb6c7090bf7a42f2583532274d1477897437e3e8c361b6df0258578",
+    "counts": {
+      "correct": 19,
+      "locked": 316,
+      "isolate_bindings": 0
+    },
+    "mode": "already_applied",
+    "script_sha256": "357091c073300d57c12725acf9f0bd78863bfd3a9318c72996a502370cef27ac"
+  },
+  "rollback_compatibility": {
+    "ready": {
+      "database_ready": true,
+      "status": "ready",
+      "sub2_configured": false
+    },
+    "health": {
+      "max_concurrent": 1,
+      "status": "ok",
+      "sub2_configured": false,
+      "time": "2026-11-29T18:11:22Z"
+    }
+  },
+  "static_sha256": {
+    "/": {
+      "status": 200,
+      "sha256": "1270b7998ee03bd22e27c3bb3224d42dce178fdc68341789f6807bd418358adb"
+    },
+    "/api/client.js": {
+      "status": 200,
+      "sha256": "52db790dbff48cb4c20099e391e5c136f1693cd139db8898704f9c84a57b02e4"
+    }
+  },
+  "candidate_pid": 794799
+}

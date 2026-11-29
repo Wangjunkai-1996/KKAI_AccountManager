@@ -1,0 +1,62 @@
+{
+  "checked_at": "2026-11-29T18:14:35.037783+00:00",
+  "release_id": "20261129T180546Z-inspection",
+  "service": [
+    "NRestarts=0",
+    "ActiveState=active",
+    "SubState=running"
+  ],
+  "overview": {
+    "free_available": 74,
+    "free_ready": 72,
+    "free_bound_other": 2,
+    "free_unbound": 0,
+    "backfill": 0,
+    "first_free": 0,
+    "unknown": 0,
+    "needs_credentials": 0,
+    "unconfigured": 0,
+    "bindings": 74,
+    "ready": 72,
+    "quota_remaining": 1014,
+    "quota_unknown": 0,
+    "quota_total": 0,
+    "quota_total_unknown": 72,
+    "quota_max": 24
+  },
+  "assets_match": true,
+  "read_only_feature_evidence": "PRODUCTION_SUPPLY.json",
+  "binding_states": {
+    "ready": 72,
+    "quota_wait": 1,
+    "review_required": 1
+  },
+  "issue_reasons": {
+    "account_unavailable": 1
+  },
+  "task_states": {
+    "canceled": 1,
+    "done": 74,
+    "receipt": 35,
+    "review_required": 1
+  },
+  "duplicate_active_tasks": 0,
+  "effective_auth_route": "http://unix:/run/tls/auth/login.sock:",
+  "journal_errors": {
+    "panic": 0,
+    "fatal": 0,
+    "database_locked": 0,
+    "storage_failure": 0,
+    "listen_failure": 0,
+    "browser_runtime_permission": 0,
+    "login_failed": 0,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0,
+    "image_storage_paused": 0,
+    "image_configuration_invalid": 0
+  },
+  "rollback_ready": true,
+  "backup_integrity": "ok",
+  "last_reconciled_at": "2026-11-29T18:13:34.720222508Z"
+}

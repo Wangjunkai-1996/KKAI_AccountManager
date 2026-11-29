@@ -1,0 +1,12 @@
+v24.19.0
+Version 1.62.1
+=== RUN   TestNativeChromeStartupSmoke
+--- PASS: TestNativeChromeStartupSmoke (1.04s)
+=== RUN   TestPlaywrightBrowserStartupSmoke
+=== RUN   TestPlaywrightBrowserStartupSmoke/headless=true
+=== RUN   TestPlaywrightBrowserStartupSmoke/headless=false
+--- PASS: TestPlaywrightBrowserStartupSmoke (1.86s)
+    --- PASS: TestPlaywrightBrowserStartupSmoke/headless=true (0.90s)
+    --- PASS: TestPlaywrightBrowserStartupSmoke/headless=false (0.96s)
+PASS
+Runtime verification passed for /opt/openai-login/releases/20261129T155617Z-quota-history as openai-login

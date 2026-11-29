@@ -1,0 +1,13 @@
+{
+  "commit": "6000c71b1b2a8a419af71a46d6b4746d634cfc12",
+  "push": "origin/main succeeded",
+  "staged_snapshot_verification": {
+    "command": "GOPROXY=off go test ./cmd/server ./internal/store -run '^Test(Sub2Monitor|Sub2Scheduler|RecoveryBinding|RecoveryDue|RecoveryMaintenance|RecheckOverdue)' -count=1 -timeout=90s",
+    "result": "passed",
+    "server_seconds": 2.283,
+    "store_seconds": 0.134,
+    "source": "exact staged checkout before commit"
+  },
+  "full_suite": "skipped",
+  "prior_task_verification": "../../auto-inspection-development-20261130.md"
+}

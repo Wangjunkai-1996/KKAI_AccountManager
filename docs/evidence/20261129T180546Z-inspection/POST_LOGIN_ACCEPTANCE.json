@@ -1,0 +1,46 @@
+{
+  "checked_at": "2026-11-29T18:14:34.041379+00:00",
+  "release_id": "20261129T180546Z-inspection",
+  "monitor_instance": "UX543R4R5VEEB5BWCMIW7DLULU",
+  "baseline_scan_seq": 2,
+  "latest_scan_seq": 3,
+  "last_effective_seq": 3,
+  "recovery_settings": {
+    "success": true,
+    "enabled": true,
+    "auto_recovery_enabled": true,
+    "running": true,
+    "blocked_reason": "",
+    "interval_seconds": 60,
+    "recheck_overdue_seconds": 0,
+    "scan_cycle": {
+      "targets": 9,
+      "attempted": 9,
+      "fresh": 9,
+      "changed": 0
+    },
+    "monitor_instance": "UX543R4R5VEEB5BWCMIW7DLULU",
+    "scan_seq": 3,
+    "last_scan": {
+      "outcome": "complete",
+      "targets": 9,
+      "fresh": 9,
+      "unknown": 0,
+      "unattempted": 0,
+      "changed": 0,
+      "checks_submitted": 0,
+      "checks_deferred_busy": 0,
+      "recoveries_created": 0,
+      "recoveries_reused": 0,
+      "recoveries_requeued": 0
+    },
+    "last_effective_seq": 3,
+    "last_effective_at": "2026-11-29T18:14:33.99256301Z",
+    "last_scan_at": "2026-11-29T18:14:33.99256301Z",
+    "next_scan_at": "2026-11-29T18:15:33.99256301Z",
+    "scanning": false,
+    "last_error": "",
+    "auto_check_batch_id": "",
+    "summary": "\u5f85\u6062\u590d\u8d26\u53f7 0 \u4e2a\uff0c\u63d0\u4ea4\u68c0\u6d4b 0 \u4e2a\uff0c\u65b0\u5efa\u6062\u590d 0 \u4e2a\uff0c\u91cd\u65b0\u5165\u961f 0 \u4e2a\uff0c\u590d\u7528 0 \u4e2a\uff0c\u7b49\u5f85\u6216\u51b7\u5374 0 \u4e2a"
+  }
+}
