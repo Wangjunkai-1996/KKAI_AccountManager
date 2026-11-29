@@ -17,6 +17,7 @@ type FreeAccountFilter struct {
 }
 
 type FreeAccountRow struct {
+	latestNonFreePaid   bool               // Used by the image supply overview for historical enrollment.
 	ImageSupply         *ImageSupplyStatus `json:"image_supply"`
 	ImageActions        []string           `json:"image_actions"`
 	AccountID           int64              `json:"account_id"`
@@ -107,6 +108,7 @@ WITH candidates AS (
  SELECT account_id,MAX(id) AS current_id,
         MAX(CASE WHEN observed='free' THEN id END) AS last_free,
         MAX(CASE WHEN observed IN (%PAID%) THEN id END) AS last_paid,
+        MAX(CASE WHEN observed NOT IN ('','free') THEN id END) AS last_non_free,
         MAX(CASE WHEN hint IN (%PAID%) THEN id END) AS paid_hint
  FROM observations GROUP BY account_id
 ), free_run AS (
@@ -126,7 +128,7 @@ WITH candidates AS (
 const freeAccountObservations = freeObservationCTE + `
 SELECT a.id,a.email,a.status,COALESCE(v.current_id,0),cur.observed,cur.finished_at,
        cur.access_token_expires_at,fr.finished_at,COALESCE(v.last_free,0)>COALESCE(v.last_paid,0),
-       origin.prior_id IS NULL,prior.observed,
+       origin.prior_id IS NULL,prior.observed,COALESCE(nonfree.observed IN (%PAID%),0),
        (v.paid_hint IS NOT NULL OR lower(trim(COALESCE(a.plan_type,''))) IN (%PAID%)),
        a.has_login,a.has_oauth,
        EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=a.id AND e.source='workspace_issue'
@@ -146,7 +148,7 @@ SELECT a.id,a.email,a.status,COALESCE(v.current_id,0),cur.observed,cur.finished_
            AND i.disposition='accepted' AND i.finished_at IS NOT NULL ORDER BY i.finished_at DESC,i.id DESC LIMIT 1)
 FROM candidates a LEFT JOIN versions v ON v.account_id=a.id LEFT JOIN observations cur ON cur.id=v.current_id
  LEFT JOIN observations fr ON fr.id=v.last_free LEFT JOIN free_origin origin ON origin.account_id=a.id
- LEFT JOIN observations prior ON prior.id=origin.prior_id
+ LEFT JOIN observations prior ON prior.id=origin.prior_id LEFT JOIN observations nonfree ON nonfree.id=v.last_non_free
 `
 
 const freeListPaidPlans = "'plus','team','business','self_serve_business','self_serve_business_prolite','business_pro','business_prolite','pro','enterprise'"
@@ -166,7 +168,7 @@ func readFreeObservation(record scanner, asOf time.Time) (FreeAccountRow, bool, 
 	var observed, previousPaid sql.NullString
 	var finished, expiry, lastFree sql.NullInt64
 	var archive, firstIsFree, historicalPaid, workspace, blockedByEvent, blockedByCheck, rejectedRefresh bool
-	if err := record.Scan(&row.AccountID, &row.Email, &accountStatus, &row.CredentialVersion, &observed, &finished, &expiry, &lastFree, &archive, &firstIsFree, &previousPaid, &historicalPaid,
+	if err := record.Scan(&row.AccountID, &row.Email, &accountStatus, &row.CredentialVersion, &observed, &finished, &expiry, &lastFree, &archive, &firstIsFree, &previousPaid, &row.latestNonFreePaid, &historicalPaid,
 		&row.HasLoginCredentials, &row.HasOAuth, &workspace, &blockedByEvent, &blockedByCheck, &rejectedRefresh, &row.ActiveItemID, &row.LastResultCode); err != nil {
 		return FreeAccountRow{}, false, err
 	}

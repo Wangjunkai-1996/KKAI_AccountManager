@@ -251,3 +251,27 @@ func TestValidImageManagementURLAllowsExplicitPrivateBridge(t *testing.T) {
 		t.Fatal("unconfigured private bridge should be rejected")
 	}
 }
+
+func TestImageSupplyAccountsSortQuery(t *testing.T) {
+	handler := &imageSupplyService{store: newTestHistory(t)}
+	for _, tc := range []struct {
+		query  string
+		status int
+	}{
+		{"?view=bindings&sort=quota_desc", http.StatusOK},
+		{"?sort=invalid", http.StatusBadRequest},
+		{"?view=backfill&sort=quota_asc", http.StatusBadRequest},
+	} {
+		w := httptest.NewRecorder()
+		handler.handleAccounts(w, httptest.NewRequest(http.MethodGet, "/api/image-supply/accounts"+tc.query, nil))
+		if w.Code != tc.status {
+			t.Fatalf("%s: got %d, want %d", tc.query, w.Code, tc.status)
+		}
+		if tc.status == http.StatusOK {
+			var data store.ImageSupplyList
+			if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil || data.Overview == nil || data.Overview.FreeAvailable != 0 {
+				t.Fatalf("overview: %s err=%v", w.Body, err)
+			}
+		}
+	}
+}

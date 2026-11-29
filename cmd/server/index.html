@@ -1894,6 +1894,161 @@
         #freeGrid .history-meta, #imageSupplyRows .history-meta { margin: .5rem 1rem 0; overflow-wrap: anywhere; }
         #freePanel .history-toolbar { flex-wrap: wrap; }
         #freePanel .image-supply-actions { margin: .5rem 1rem 0; }
+        #freePanel [hidden] { display: none !important; }
+        #freePanel .supply-view-picker { display: inline-flex; align-items: center; gap: .5rem; color: var(--text-secondary); }
+        #freePanel .supply-view-picker select { width: auto; min-width: 7rem; }
+        #imageSupplyToolbarSetting #imageSupplyEnabledState { display: none; }
+        #imageSupplyToolbarSetting:empty, #imageSupplyListNotice:empty { display: none; }
+        #panel-history:has(#freePanel[data-supply-view="bindings"]:not([hidden])) {
+            color-scheme: light dark;
+            --s-base: light-dark(#f5f5f9, #15161f);
+            --s-panel: light-dark(#fff, #20212b);
+            --s-ink: light-dark(#212133, #f3f3fa);
+            --s-soft: light-dark(#575b70, #b9bbce);
+            --s-line: light-dark(#dedfe9, #393b4b);
+            --s-tint: light-dark(#f4f3fc, #2a293a);
+            --s-purple: light-dark(#5840ac, #c6baff);
+            --s-green: light-dark(#146342, #96e5b7);
+            --s-green-bg: light-dark(#e7f5ec, #263c31);
+            background: var(--s-base);
+            color: var(--s-ink);
+        }
+        #freePanel[data-supply-view="bindings"] { max-width: 1400px; font-variant-numeric: tabular-nums; }
+        #freePanel[data-supply-view="bindings"] .card-header { padding-bottom: 0; margin-bottom: 18px; border: 0; }
+        #freePanel[data-supply-view="bindings"] #freeTitle { color: var(--s-ink); font-size: clamp(25px, 3vw, 33px); letter-spacing: -.03em; }
+        #freePanel[data-supply-view="bindings"] #freeTitle::before { display: none; }
+        #freePanel[data-supply-view="bindings"] :is(.supply-view-picker, .history-refresh-status) { color: var(--s-soft); }
+        #freePanel[data-supply-view="bindings"] :is(.btn-secondary, select) { color: var(--s-ink); background-color: var(--s-panel); border-color: var(--s-line); }
+        #freePanel[data-supply-view="bindings"] .btn-secondary:not(:disabled):hover { color: var(--s-purple); background: var(--s-tint); }
+        #freePanel[data-supply-view="bindings"] .history-toolbar:has(#imageSupplyNotice:empty):has(#imageSupplyRetry[hidden]) { display: none; }
+        #imageSupplyList { container: supply / inline-size; }
+        .supply-overview { display: grid; grid-template-columns: minmax(0, 1.36fr) minmax(0, 1fr); gap: 14px; }
+        .supply-coverage, .supply-auto { padding: 19px 22px; min-width: 0; border-radius: 13px; }
+        .supply-coverage { background: linear-gradient(110deg, #25203f 8%, #372a61 72%, #463575); color: white; }
+        .supply-coverage-main { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+        .supply-coverage h3 { color: #e4def7; font-size: .85rem; font-weight: 550; }
+        .supply-ratio { display: flex; align-items: baseline; gap: 10px; margin-top: 2px; }
+        .supply-ratio strong { font-size: clamp(43px, 5.8cqw, 60px); font-weight: 600; line-height: 1.06; letter-spacing: -.06em; }
+        .supply-ratio span { font-size: 23px; color: #d2c9e8; }
+        .supply-ratio b { font-weight: 500; }
+        #imageSupplyMatrix { display: grid; grid-template-columns: repeat(9, 1fr); width: clamp(77px, 10cqw, 106px); gap: 3px; flex-shrink: 0; }
+        #imageSupplyMatrix i { display: block; aspect-ratio: 1; border-radius: 2px; }
+        #imageSupplyMatrix i, #imageSupplyLegend span i { background-color: var(--cell, #837399); }
+        #imageSupplyOverview [data-tone="ready"] { --cell: #99edbf; }
+        #imageSupplyOverview [data-tone="backfill"] { --cell: #b39bed; }
+        #imageSupplyOverview [data-tone="other"] { --cell: #f5c47f; }
+        #imageSupplyLegend { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 15px; margin-top: 13px; padding-top: 10px; border-top: 1px solid #ffffff36; }
+        #imageSupplyLegend span { display: inline-flex; align-items: center; gap: 5px; color: #f2edf9; font-size: 12px; }
+        #imageSupplyLegend i { width: 7px; height: 7px; border-radius: 2px; }
+        .supply-auto { display: grid; align-content: space-between; align-items: center; grid-template-columns: minmax(0, 1fr) auto; gap: 7px 12px; border: 1px solid var(--s-line); background: var(--s-panel); }
+        .supply-auto h3 { grid-row: 1; grid-column: 1; font-size: 17px; }
+        #imageSupplyCardSetting { display: contents; }
+        #imageSupplyCardSetting #imageSupplyToggle { grid-row: 1; grid-column: 2; margin: 0; padding: 4px 8px; border-radius: 7px; background: var(--s-base); color: var(--s-soft); border: 0; cursor: pointer; }
+        #imageSupplyCardSetting #imageSupplyToggle:has(:checked) { background: var(--s-green-bg); color: var(--s-green); }
+        #imageSupplyCardSetting :is(#imageSupplyEnabled, .supply-toggle-caption), #freePanel[data-supply-view="bindings"] #imageSupplySearchBar label {
+            position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+        }
+        #imageSupplyCardSetting #imageSupplyToggle:focus-within { outline: 2px solid var(--s-purple); outline-offset: 2px; }
+        #imageSupplyCardSetting #imageSupplyEnabledState { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 650; }
+        #imageSupplyEnabledState::before, .supply-state::before { content: ""; width: 6px; height: 6px; flex-shrink: 0; background: currentColor; border-radius: 50%; }
+        #imageSupplyCardSetting #imageSupplySettings { grid-row: 4; grid-column: 1 / -1; margin: 0; color: var(--s-soft); font-size: 12px; overflow-wrap: anywhere; }
+        .supply-rule { grid-row: 2; grid-column: 1 / -1; color: var(--s-soft); font-size: 14px; line-height: 1.6; }
+        #imageSupplyReasonLink { grid-row: 3; grid-column: 1 / -1; justify-self: start; }
+        #freePanel .supply-link, #imageSupplySort { width: auto; padding: 2px 0; border: 0; background: none; color: var(--s-purple); font: inherit; font-size: 13px; font-weight: 650; text-align: left; cursor: pointer; }
+        #freePanel .supply-link:not(:disabled):hover, #imageSupplySort:not(:disabled):hover { text-decoration: underline; }
+        #freePanel[data-supply-view="bindings"] .supply-directory { margin-top: 18px; border: 1px solid var(--s-line); border-radius: 13px; overflow: clip; background: var(--s-panel); }
+        #imageSupplyDirectoryHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 13px 20px; }
+        .supply-tabs { display: inline-flex; align-items: center; gap: 3px; padding: 3px; border-radius: 9px; background: var(--s-base); }
+        .supply-tabs button { width: auto; padding: 5px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--s-soft); font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer; }
+        .supply-tabs button[aria-pressed="true"] { color: var(--s-ink); font-weight: 650; background: var(--s-panel); border-color: var(--s-line); box-shadow: 0 1px 3px #16162412; }
+        #imageSupplyTotal { display: flex; align-items: center; gap: 8px; color: var(--s-soft); font-size: 13px; }
+        #imageSupplyTotalValue { color: var(--s-ink); font-size: 24px; letter-spacing: -.04em; }
+        #freePanel[data-supply-view="bindings"] #imageSupplyListNotice { min-height: 0; margin: 0; padding: 0 20px 6px; color: var(--s-soft); font-size: 12px; }
+        #freePanel[data-supply-view="bindings"] .supply-tools { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; padding: 1px 20px 10px; }
+        #imageSupplyScale { color: var(--s-soft); font-size: 12px; }
+        #freePanel[data-supply-view="bindings"] #imageSupplySearchBar { display: block; margin: 0; padding: 0; width: min(100%, 215px); }
+        #imageSupplySearchBar .input-group { margin: 0; }
+        #freePanel[data-supply-view="bindings"] #imageSupplySearch { min-height: 33px; margin: 0; padding: 6px 10px; color: var(--s-ink); background: var(--s-base); border: 1px solid var(--s-line); border-radius: 7px; font-size: 13px; }
+        #freePanel[data-supply-view="bindings"] #imageSupplySearch::placeholder { color: var(--s-soft); }
+        .supply-columns, #imageSupplyRows .supply-row { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, .72fr) minmax(0, 1.22fr) repeat(2, minmax(0, 1fr)); align-items: center; gap: 16px; padding: 12px 20px; }
+        .supply-columns { padding-block: 8px; border-block: 1px solid var(--s-line); background: var(--s-base); color: var(--s-soft); font-size: 12px; }
+        #imageSupplySort { justify-self: start; color: inherit; font-size: inherit; }
+        #freePanel[data-supply-view="bindings"] #imageSupplyRows { border: 0; }
+        #freePanel[data-supply-view="bindings"] #imageSupplyRows details { padding: 0; border-color: var(--s-line); }
+        #freePanel[data-supply-view="bindings"] #imageSupplyRows details:last-child { border-bottom: 0; }
+        #imageSupplyRows .supply-row { list-style: none; font-size: 14px; line-height: 1.35; }
+        #imageSupplyRows .supply-row::-webkit-details-marker { display: none; }
+        #imageSupplyRows .supply-row:hover, #imageSupplyRows details[open] .supply-row { background: var(--s-tint); }
+        #imageSupplyRows .supply-row:focus-visible { outline-offset: -3px; }
+        .supply-identity { display: flex; align-items: center; min-width: 0; gap: 10px; }
+        .supply-avatar, .supply-group-icon { display: grid; place-items: center; flex-shrink: 0; width: 31px; height: 31px; border-radius: 9px; background: var(--s-tint); color: var(--s-purple); font-weight: 650; }
+        .supply-who { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+        .supply-who b { font-weight: 550; }
+        .supply-who small { display: flex; align-items: center; gap: 5px; color: var(--s-soft); font-size: 12px; }
+        .supply-who small::after { content: ""; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1px 1px 0; transform: translateY(-1px) rotate(45deg); }
+        details[open] .supply-who small::after { transform: translateY(1px) rotate(225deg); }
+        .supply-state { display: inline-flex; align-items: center; justify-self: start; gap: 6px; padding: 3px 8px; border-radius: 6px; background: var(--s-base); color: var(--s-soft); font-size: 12px; font-weight: 600; }
+        .supply-state[data-tone="ready"] { background: var(--s-green-bg); color: var(--s-green); }
+        .supply-state[data-tone="wait"] { background: light-dark(#fcf1d9, #413723); color: light-dark(#74500e, #f2d190); }
+        .supply-state[data-tone="danger"] { background: light-dark(#fce8eb, #432d35); color: light-dark(#9e3045, #ffabb9); }
+        .supply-meter { display: flex; align-items: center; gap: 10px; }
+        .supply-track { display: block; flex: 1; height: 9px; overflow: hidden; border-radius: 9px; background: light-dark(#ece9f5, #393747); }
+        .supply-fill { display: block; height: 100%; border-radius: inherit; background: light-dark(#7756c9, #b49aee); }
+        .supply-meter b { min-width: 2ch; text-align: right; font-size: 19px; font-weight: 650; }
+        .supply-date { overflow-wrap: anywhere; }
+        #freePanel[data-supply-view="bindings"] #imageSupplyRows .history-meta { color: var(--s-soft); margin-inline: 20px; }
+        #freePanel[data-supply-view="bindings"] #imageSupplyRows details[open] { padding-bottom: 12px; }
+        #freePanel[data-supply-view="bindings"] #imageSupplyRows .image-supply-actions { margin-inline: 20px; }
+        #freePanel[data-supply-view="bindings"] #imageSupplyPagination { margin: 0; padding: 9px 20px; border-color: var(--s-line); color: var(--s-soft); font-size: 12px; }
+        #imageSupplyPageInfo { margin-right: auto; }
+        .supply-timezone { display: none; }
+        #freePanel[data-supply-view="bindings"] .supply-timezone { display: inline; white-space: nowrap; }
+        .supply-group { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 14px; padding: 18px 20px; border-top: 1px solid var(--s-line); }
+        .supply-group h3 { margin: 0 0 3px; color: var(--s-ink); font-size: 16px; }
+        .supply-group p { color: var(--s-soft); font-size: 14px; line-height: 1.6; }
+        .supply-group > strong { font-size: 24px; font-weight: 650; white-space: nowrap; }
+        .supply-group > strong small { color: var(--s-soft); font-size: 12px; }
+        .supply-group-icon:empty::before {
+            content: ""; width: 11px; height: 14px; border: 1.5px solid currentColor; border-radius: 2px;
+            background: repeating-linear-gradient(to bottom, currentColor 0 1px, transparent 1px 4px) center / 6px 9px no-repeat;
+        }
+        @container supply (max-width: 760px) {
+            .supply-columns, #imageSupplyRows .supply-row { gap: 9px; padding-inline: 12px; }
+            .supply-avatar { display: none; }
+        }
+        @container supply (max-width: 680px) {
+            .supply-overview { grid-template-columns: 1fr; }
+            .supply-coverage, .supply-auto { padding: 14px 16px; }
+            #imageSupplyMatrix { width: 77px; gap: 2px; }
+            #imageSupplyDirectoryHead { padding: 10px 12px; }
+        }
+        @container supply (max-width: 560px) {
+            .supply-tabs button { padding: 5px 7px; }
+            #imageSupplyTotal { font-size: 12px; }
+            #imageSupplyTotalValue { font-size: 19px; }
+            #freePanel[data-supply-view="bindings"] :is(.supply-tools, #imageSupplyPagination, #imageSupplyListNotice) { padding-inline: 12px; }
+            #freePanel[data-supply-view="bindings"] #imageSupplySearchBar { width: 100%; }
+            .supply-columns { display: flex; justify-content: flex-end; }
+            .supply-columns > span { display: none; }
+            #imageSupplyRows .supply-row { grid-template-columns: minmax(0,1fr) auto; padding: 12px; gap: 8px; }
+            .supply-state { justify-self: end; }
+            .supply-quota, .supply-date { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 7px; }
+            .supply-quota::before, .supply-date::before { content: attr(data-label); color: var(--s-soft); font-size: 12px; }
+            .supply-meter { flex: 1; }
+            .supply-meter b { font-size: 16px; }
+            .supply-date { font-size: 13px; }
+            .supply-group { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 15px 12px; }
+            .supply-group-icon { display: none; }
+        }
+        @media (pointer: coarse) {
+            #freePanel :is(.supply-tabs button, .supply-link, #imageSupplySort, #imageSupplyCardSetting #imageSupplyToggle) { min-height: 44px; }
+        }
+        @media (max-width: 540px) {
+            #freePanel .card-header .history-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; }
+            #freePanel .supply-view-picker select { width: 100%; min-width: 0; min-height: 40px; }
+            #freePanel .supply-view-picker > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+            #freePanel .card-header .btn-secondary { min-height: 40px; padding-inline: .7rem; }
+        }
     </style>
 </head>
 <body>
@@ -2133,49 +2288,89 @@
                     <div class="card-header">
                         <h2 class="card-title" id="freeTitle" tabindex="-1">Free 账号</h2>
                         <div class="history-toolbar">
+                            <label for="imageSupplyView" class="supply-view-picker"><span>管理视图</span>
+                                <select id="imageSupplyView" aria-controls="freePlanContent imageSupplyList">
+                                    <option value="free">Free 账号</option>
+                                    <option value="bindings">生图供应</option>
+                                    <option value="backfill">存量接入</option>
+                                </select>
+                            </label>
                             <button class="btn-secondary" id="freeRefresh" type="button">刷新</button>
                             <button class="btn-secondary" id="freeBack" type="button">返回账号表</button>
                         </div>
                     </div>
-                    <div class="history-toolbar">
-                        <label for="imageSupplyView">管理视图
-                            <select id="imageSupplyView" aria-controls="freePlanContent imageSupplyList">
-                                <option value="free">Free 账号</option>
-                                <option value="bindings">生图供应</option>
-                                <option value="backfill">存量接入</option>
-                            </select>
+                    <div id="imageSupplyToolbarSetting">
+                        <label class="history-setting-toggle" id="imageSupplyToggle">
+                            <input id="imageSupplyEnabled" type="checkbox" aria-label="自动供应 Free 到生图" disabled>
+                            <span class="supply-toggle-caption">自动供应 Free 到生图</span>
+                            <span id="imageSupplyEnabledState" aria-hidden="true">待核对</span>
                         </label>
-                        <label class="history-setting-toggle">
-                            <input id="imageSupplyEnabled" type="checkbox" disabled>
-                            <span>自动供应 Free 到生图</span>
-                        </label>
+                        <p class="history-setting-status" id="imageSupplySettings" role="status" aria-live="polite"></p>
                     </div>
-                    <p class="history-setting-status" id="imageSupplySettings" role="status" aria-live="polite"></p>
                     <div class="history-toolbar">
                         <p class="history-refresh-status" id="imageSupplyNotice" role="status" aria-live="polite"></p>
                         <button class="btn-secondary" id="imageSupplyRetry" type="button" hidden>重试原提交</button>
                     </div>
                     <p class="history-meta" id="imageSupplyProgress" role="status" aria-live="polite" hidden></p>
                     <section id="imageSupplyList" aria-label="生图供应账号" hidden>
-                        <div class="account-table-controls">
-                            <div class="input-group">
-                                <label for="imageSupplySearch">搜索生图账号</label>
-                                <input id="imageSupplySearch" type="search" placeholder="邮箱或账号 ID" autocomplete="off" aria-controls="imageSupplyRows">
+                        <div id="imageSupplyOverview" class="supply-overview" hidden>
+                            <section class="supply-coverage" aria-label="Free 账号接入概况">
+                                <div class="supply-coverage-main">
+                                    <div>
+                                        <h3>可生图 / 可用 Free 账号</h3>
+                                        <div class="supply-ratio"><strong id="imageSupplyReadyCount">—</strong><span>/ <b id="imageSupplyFreeCount">—</b></span></div>
+                                    </div>
+                                    <div id="imageSupplyMatrix" aria-hidden="true"></div>
+                                </div>
+                                <div id="imageSupplyLegend"></div>
+                            </section>
+                            <section class="supply-auto" aria-label="自动供应规则">
+                                <h3>自动供应</h3>
+                                <div id="imageSupplyCardSetting"></div>
+                                <p class="supply-rule">新确认从付费降为 Free 的账号会自动接入。历史账号需要手动选择。</p>
+                                <button type="button" class="supply-link" id="imageSupplyReasonLink" aria-controls="imageSupplyPending">查看未接入原因 →</button>
+                            </section>
+                        </div>
+                        <div class="supply-directory">
+                            <div id="imageSupplyDirectoryHead" hidden>
+                                <div class="supply-tabs" role="group" aria-label="生图账号清单">
+                                    <button type="button" id="imageSupplyBoundTab" aria-pressed="true" aria-controls="imageSupplyListBody"><span id="imageSupplyBoundLabel">已接入</span> <span id="imageSupplyBoundCount">—</span></button>
+                                    <button type="button" id="imageSupplyUnboundTab" aria-pressed="false" aria-controls="imageSupplyPending">未接入 <span id="imageSupplyUnboundCount">—</span></button>
+                                </div>
+                                <div id="imageSupplyTotal">剩余额度合计 <strong id="imageSupplyTotalValue">—</strong></div>
                             </div>
-                        </div>
-                        <div class="history-toolbar" id="imageSupplyBackfill" hidden>
-                            <label><input id="imageSupplySelectPage" type="checkbox" disabled> 选择本页可接入账号</label>
-                            <span id="imageSupplySelection" role="status" aria-live="polite"></span>
-                            <button class="btn-secondary" id="imageSupplyClear" type="button" disabled>清空选择</button>
-                            <button class="btn-secondary" id="imageSupplySubmit" type="button" disabled>接入所选账号</button>
-                        </div>
-                        <p class="history-refresh-status" id="imageSupplyListNotice" role="status" aria-live="polite"></p>
-                        <div id="imageSupplyRows"></div>
-                        <div class="history-pagination" aria-label="生图供应分页">
-                            <span id="imageSupplyPageInfo"></span>
-                            <label>每页 <select id="imageSupplyPageSize"><option selected>25</option><option>50</option><option>100</option></select></label>
-                            <button class="btn-secondary" id="imageSupplyPrev" type="button" disabled>上一页</button>
-                            <button class="btn-secondary" id="imageSupplyNext" type="button" disabled>下一页</button>
+                            <p class="history-refresh-status" id="imageSupplyListNotice" role="status" aria-live="polite"></p>
+                            <div id="imageSupplyListBody">
+                                <div class="supply-tools">
+                                    <p id="imageSupplyScale" hidden></p>
+                                    <div class="account-table-controls" id="imageSupplySearchBar">
+                                        <div class="input-group">
+                                            <label for="imageSupplySearch">搜索生图账号</label>
+                                            <input id="imageSupplySearch" type="search" placeholder="搜索邮箱或账号 ID" autocomplete="off" aria-controls="imageSupplyRows">
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="history-toolbar" id="imageSupplyBackfill" hidden>
+                                    <label><input id="imageSupplySelectPage" type="checkbox" disabled> 选择本页可接入账号</label>
+                                    <span id="imageSupplySelection" role="status" aria-live="polite"></span>
+                                    <button class="btn-secondary" id="imageSupplyClear" type="button" disabled>清空选择</button>
+                                    <button class="btn-secondary" id="imageSupplySubmit" type="button" disabled>接入所选账号</button>
+                                </div>
+                                <div id="imageSupplyColumnHead" class="supply-columns" hidden>
+                                    <span>账号</span><span>生图状态</span>
+                                    <button type="button" id="imageSupplySort" aria-label="按剩余额度排序">剩余额度 ↕</button>
+                                    <span>预计重置</span><span>最近检查</span>
+                                </div>
+                                <div id="imageSupplyRows"></div>
+                                <div class="history-pagination" id="imageSupplyPagination" aria-label="生图供应分页">
+                                    <span id="imageSupplyPageInfo"></span>
+                                    <span class="supply-timezone">北京时间 UTC+8</span>
+                                    <label>每页 <select id="imageSupplyPageSize"><option selected>25</option><option>50</option><option>100</option></select></label>
+                                    <button class="btn-secondary" id="imageSupplyPrev" type="button" disabled>上一页</button>
+                                    <button class="btn-secondary" id="imageSupplyNext" type="button" disabled>下一页</button>
+                                </div>
+                            </div>
+                            <div id="imageSupplyPending" aria-label="未接入原因" hidden></div>
                         </div>
                     </section>
                     <div id="freePlanContent">

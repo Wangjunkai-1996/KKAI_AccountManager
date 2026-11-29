@@ -7,12 +7,14 @@ const { webcrypto } = require('node:crypto');
 class Element {
     constructor(tag = 'div', document = null) {
         this.tagName = tag.toUpperCase(); this.document = document; this.dataset = {};
-        this.children = []; this.parentNode = null; this.events = new Map(); this.options = [];
+        this.children = []; this.parentNode = null; this.events = new Map(); this.options = []; this.style = {};
         this.value = ''; this.hidden = false; this.disabled = false; this.checked = false;
         this.open = false; this.isConnected = true; this._text = '';
     }
     set textContent(value) { this._text = String(value ?? ''); }
     get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+    setAttribute(key, value) { this[key] = String(value); }
+    dispatchEvent(event) { return this.emit(event.type, event); }
     addEventListener(name, fn) { if (!this.events.has(name)) this.events.set(name, new Set()); this.events.get(name).add(fn); }
     async emit(name, event = {}) {
         event.type = name; event.target ||= this;
@@ -20,7 +22,9 @@ class Element {
         for (const fn of this.events.get(name) || []) result = await fn(event);
         return result;
     }
-    append(...children) { for (const child of children.flat()) { if (!child) continue; child.parentNode = this; this.children.push(child); } }
+    append(...children) { for (const child of children.flat()) { if (!child) continue;
+        if (child.parentNode) child.parentNode.children = child.parentNode.children.filter(node => node !== child);
+        child.parentNode = this; this.children.push(child); } }
     appendChild(child) { this.append(child); return child; }
     replaceChildren(...children) { this.children = []; this.append(...children); }
     contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
@@ -58,7 +62,10 @@ const location = { hash: '#free-accounts' };
 const ids = ['imageSupplyView', 'imageSupplyEnabled', 'imageSupplySettings', 'imageSupplyNotice', 'imageSupplyRetry',
     'imageSupplyProgress', 'imageSupplyList', 'imageSupplySearch', 'imageSupplyBackfill', 'imageSupplySelectPage',
     'imageSupplySelection', 'imageSupplyClear', 'imageSupplySubmit', 'imageSupplyListNotice', 'imageSupplyRows',
-    'imageSupplyPageInfo', 'imageSupplyPageSize', 'imageSupplyPrev', 'imageSupplyNext', 'freePlanContent', 'freeRefresh'];
+    'imageSupplyPageInfo', 'imageSupplyPageSize', 'imageSupplyPrev', 'imageSupplyNext', 'freePlanContent', 'freeRefresh',
+    'freePanel', 'freeTitle', ...['Overview', 'ReadyCount', 'FreeCount', 'Matrix', 'Legend', 'ReasonLink', 'EnabledState',
+        'DirectoryHead', 'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'Scale',
+        'Pending', 'ListBody', 'ColumnHead', 'Sort', 'Toggle', 'ToolbarSetting', 'CardSetting'].map(name => 'imageSupply' + name)];
 document.nodes = new Map(ids.map(id => [id, new Element('div', document)]));
 for (const [id, node] of document.nodes) node.id = id;
 document.append(...document.nodes.values());
@@ -71,6 +78,8 @@ const storage = new Map();
 const requests = [];
 let settings = {enabled: false, revision: 1, configured: true, paused_reason: null, last_reconciled_at: null};
 let listRows = [];
+const overview = {free_available: 63, free_ready: 6, free_unbound: 57, free_bound_other: 0, backfill: 28, first_free: 6, unknown: 23,
+    needs_credentials: 0, unconfigured: 0, bindings: 6, ready: 6, quota_remaining: 133, quota_unknown: 0, quota_max: 25};
 let failActions = true;
 const response = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
 window.adminFetch = async (url, options = {}) => {
@@ -83,7 +92,7 @@ window.adminFetch = async (url, options = {}) => {
     if (url.startsWith('/api/image-supply/accounts?')) {
         const query = new URL(url, 'http://localhost').searchParams;
         const page = Number(query.get('page')); const pageSize = Number(query.get('page_size'));
-        return response(200, {rows: listRows.slice((page - 1) * pageSize, page * pageSize), total: listRows.length,
+        return response(200, {rows: listRows.slice((page - 1) * pageSize, page * pageSize), total: listRows.length, overview,
             page, page_size: pageSize, as_of: null});
     }
     if (url === '/api/image-supply/actions') {
@@ -148,7 +157,25 @@ async function main() {
     const selectPage = document.getElementById('imageSupplySelectPage'); selectPage.checked = true; await selectPage.emit('change');
     assert.match(document.getElementById('imageSupplySelection').textContent, /已选 25/);
     assert.equal(document.getElementById('imageSupplySubmit').disabled, false);
+    listRows = [10, 0, null].map((remaining, i) => ({...row, account_id: i+1, image_supply: {...row.image_supply, quota_remaining: remaining}}));
+    view.value = 'bindings'; await view.emit('change'); await runTimer(0);
+    const supply = name => document.getElementById('imageSupply' + name);
+    assert.equal(supply('Matrix').children.length, 63);
+    assert.equal(supply('TotalValue').textContent, '133');
+    assert.equal(supply('FreeCount').textContent, '63');
+    const meters = supply('Rows').children.map(item => item.children[0].children.find(node => node.className === 'supply-quota').children[0]);
+    assert.equal(meters[0].children[0].children[0].style.width, '40%');
+    assert.equal(meters[1].children[0].children[0].style.width, '0%');
+    assert.equal(meters[2].children.length, 1);
+    assert.equal(meters[2].textContent, '未知');
+    await supply('ReasonLink').emit('click');
+    assert.equal(supply('Pending').hidden, false);
+    assert.equal(supply('Pending').children.length, 3);
+    assert.equal(supply('ListBody').hidden, true);
+    await supply('BoundTab').emit('click');
+    await supply('Sort').emit('click'); await runTimer(0);
+    assert.match(requests.at(-1).url, /sort=quota_desc/);
     location.hash = '#panel-history'; await window.emit('hashchange');
-    console.log('PASS: image supply rendering, durable retry, unknown-state guard, and paged backfill selection');
+    console.log('PASS: image supply dashboard, quota scale, zero and unknown, sort, durable retry, and paged backfill');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

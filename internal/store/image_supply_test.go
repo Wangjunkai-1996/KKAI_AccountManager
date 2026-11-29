@@ -409,3 +409,68 @@ func TestImageSupplyLoginBreakerIsIndependentFromManagementPause(t *testing.T) {
 }
 
 func strptr(value string) *string { return &value }
+
+func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	login := func(email string, plans ...string) int64 {
+		t.Helper()
+		var a Account
+		for _, plan := range plans {
+			a = imageSupplyOAuth(t, s, email+"@example.test", plan, "fixture-at", "fixture-rt")
+		}
+		return a.ID
+	}
+	// These accounts predate configuration. Enterprise is a supported historical
+	// paid plan even if a later empty observation makes the Free UI source unknown.
+	login("backfill", "enterprise", "", "free")
+	login("first", "free")
+	login("unknown", "", "free")
+	missing := login("missing", "free")
+	ready := login("ready", "free")
+	nullQuota := login("null", "free")
+	waiting := login("waiting", "free")
+	outside := login("outside", "team")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("UPDATE login_attempts SET access_token_expires_at=?", time.Now().Add(time.Hour).Unix())
+	exec("UPDATE accounts SET password_cipher=X'' WHERE id=?", missing)
+	if err := s.ConfigureImageSupply(ctx, "auth", "image"); err != nil {
+		t.Fatal(err)
+	}
+	binding := func(account int64, state string, quota any) {
+		exec(`INSERT INTO image_bindings (source_instance,target_instance,auth_account_id,state,remote_json,updated_at)
+ VALUES('auth','image',?,?,json_object('quota_remaining',?),1)`, account, state, quota)
+	}
+	binding(ready, "ready", 15)
+	binding(nullQuota, "ready", nil)
+	binding(waiting, "quota_wait", 0)
+	binding(outside, "ready", 30)
+	// An unrelated instance cannot affect either the coverage or the quota scale.
+	exec(`INSERT INTO image_bindings (source_instance,target_instance,auth_account_id,state,remote_json,updated_at)
+ VALUES('other','image',?,'ready','{"quota_remaining":1000}',1)`, ready)
+	want := ImageSupplyOverview{FreeAvailable: 7, FreeReady: 2, FreeBoundOther: 1, FreeUnbound: 4, Backfill: 1,
+		FirstFree: 1, Unknown: 1, NeedsCredentials: 1, Bindings: 4, Ready: 3, QuotaRemaining: 45, QuotaUnknown: 1, QuotaMax: 30}
+	for _, tc := range []struct {
+		sort   string
+		page   int
+		wantID int64
+	}{{"", 1, ready}, {"quota_asc", 1, waiting}, {"quota_asc", 2, ready}, {"quota_desc", 1, outside}, {"quota_desc", 4, nullQuota}} {
+		got, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{Sort: tc.sort, Page: tc.page, PageSize: 1})
+		if err != nil || got.Overview == nil || *got.Overview != want || got.Total != 4 || len(got.Rows) != 1 || got.Rows[0].AccountID != tc.wantID {
+			t.Fatalf("sort %q page %d: overview=%+v rows=%+v err=%v", tc.sort, tc.page, got.Overview, got.Rows, err)
+		}
+	}
+	filtered, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{Q: "no-matches"})
+	if err != nil || filtered.Total != 0 || filtered.Overview == nil || *filtered.Overview != want {
+		t.Fatalf("filtered overview=%+v total=%d err=%v", filtered.Overview, filtered.Total, err)
+	}
+	candidates, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{View: "backfill"})
+	if err != nil || candidates.Total != want.Backfill || candidates.Overview != nil {
+		t.Fatalf("backfill=%+v err=%v", candidates, err)
+	}
+}

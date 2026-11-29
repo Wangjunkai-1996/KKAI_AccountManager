@@ -397,12 +397,12 @@ func (s *imageSupplyService) handleAccounts(w http.ResponseWriter, r *http.Reque
 		confirmationError(w, 405, "method_not_allowed", "仅支持 GET")
 		return
 	}
-	if !validQuery(r, "page", "page_size", "q", "view") {
+	if !validQuery(r, "page", "page_size", "q", "view", "sort") {
 		imageAPIError(w, store.ErrImageInvalid)
 		return
 	}
 	q := r.URL.Query()
-	filter := store.ImageSupplyFilter{View: q.Get("view"), Q: q.Get("q"), Page: 1, PageSize: 50}
+	filter := store.ImageSupplyFilter{View: q.Get("view"), Q: q.Get("q"), Sort: q.Get("sort"), Page: 1, PageSize: 50}
 	var err error
 	if q.Has("page") {
 		filter.Page, err = strconv.Atoi(q.Get("page"))

@@ -577,15 +577,33 @@ type ImageSupplyReceipt struct {
 }
 
 type ImageSupplyFilter struct {
-	View, Q        string
+	View, Q, Sort  string
 	Page, PageSize int
 }
+type ImageSupplyOverview struct {
+	FreeAvailable    int   `json:"free_available"`
+	FreeReady        int   `json:"free_ready"`
+	FreeBoundOther   int   `json:"free_bound_other"`
+	FreeUnbound      int   `json:"free_unbound"`
+	Backfill         int   `json:"backfill"`
+	FirstFree        int   `json:"first_free"`
+	Unknown          int   `json:"unknown"`
+	NeedsCredentials int   `json:"needs_credentials"`
+	Unconfigured     int   `json:"unconfigured"`
+	Bindings         int   `json:"bindings"`
+	Ready            int   `json:"ready"`
+	QuotaRemaining   int64 `json:"quota_remaining"`
+	QuotaUnknown     int   `json:"quota_unknown"`
+	QuotaMax         int64 `json:"quota_max"`
+}
+
 type ImageSupplyList struct {
-	Rows     []ImageSupplyRow `json:"rows"`
-	Total    int              `json:"total"`
-	Page     int              `json:"page"`
-	PageSize int              `json:"page_size"`
-	AsOf     time.Time        `json:"as_of"`
+	Overview *ImageSupplyOverview `json:"overview,omitempty"`
+	Rows     []ImageSupplyRow     `json:"rows"`
+	Total    int                  `json:"total"`
+	Page     int                  `json:"page"`
+	PageSize int                  `json:"page_size"`
+	AsOf     time.Time            `json:"as_of"`
 }
 
 func imageActions(cfg imageConfig, a imageSource, b imageBinding, backfill bool) []string {
@@ -657,6 +675,78 @@ func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid in
 	return row, nil
 }
 
+// Binding counts and quota cover the full instance pair. Free coverage uses the
+// same availability rules and timestamp as the Free account list.
+func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf time.Time) (*ImageSupplyOverview, error) {
+	result := &ImageSupplyOverview{}
+	states := make(map[int64]string)
+	rows, err := tx.QueryContext(ctx, `SELECT auth_account_id,state,json_extract(remote_json,'$.quota_remaining')
+ FROM image_bindings WHERE source_instance=? AND target_instance=?`, cfg.Source, cfg.Target)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var state string
+		var quota sql.NullInt64
+		if err := rows.Scan(&id, &state, &quota); err != nil {
+			return nil, err
+		}
+		states[id] = state
+		result.Bindings++
+		result.QuotaMax = max(result.QuotaMax, quota.Int64)
+		if state == "ready" {
+			result.Ready++
+			if quota.Valid && quota.Int64 >= 0 {
+				result.QuotaRemaining += quota.Int64
+			} else {
+				result.QuotaUnknown++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	freeRows, err := tx.QueryContext(ctx, freeAccountQuery+" WHERE cur.observed='free'", "", 0)
+	if err != nil {
+		return nil, err
+	}
+	defer freeRows.Close()
+	for freeRows.Next() {
+		row, _, err := readFreeObservation(freeRows, asOf)
+		if err != nil {
+			return nil, err
+		}
+		if row.Eligibility != "available" {
+			continue
+		}
+		result.FreeAvailable++
+		if state, bound := states[row.AccountID]; bound {
+			if state == "ready" {
+				result.FreeReady++
+			} else {
+				result.FreeBoundOther++
+			}
+			continue
+		}
+		result.FreeUnbound++
+		switch {
+		case !row.HasLoginCredentials:
+			result.NeedsCredentials++
+		case !cfg.Configured:
+			result.Unconfigured++
+		case row.latestNonFreePaid:
+			result.Backfill++
+		case row.Source == "first_free":
+			result.FirstFree++
+		default:
+			result.Unknown++
+		}
+	}
+	return result, freeRows.Err()
+}
+
 func (s *Store) ListImageSupplyAccounts(ctx context.Context, filter ImageSupplyFilter) (ImageSupplyList, error) {
 	if filter.View == "" {
 		filter.View = "bindings"
@@ -668,6 +758,17 @@ func (s *Store) ListImageSupplyAccounts(ctx context.Context, filter ImageSupplyF
 		filter.PageSize = 25
 	}
 	list := ImageSupplyList{Rows: []ImageSupplyRow{}, Page: filter.Page, PageSize: filter.PageSize, AsOf: time.Now().UTC()}
+	order := "b.auth_account_id"
+	if filter.Sort != "" {
+		if filter.View != "bindings" || filter.Sort != "quota_asc" && filter.Sort != "quota_desc" {
+			return list, ErrImageInvalid
+		}
+		direction := "ASC"
+		if filter.Sort == "quota_desc" {
+			direction = "DESC"
+		}
+		order = "CASE WHEN quota>=0 THEN quota END " + direction + " NULLS LAST,b.auth_account_id"
+	}
 	if filter.View != "bindings" && filter.View != "backfill" || filter.Page < 1 || filter.PageSize < 1 || filter.PageSize > 100 {
 		return list, ErrImageInvalid
 	}
@@ -680,15 +781,23 @@ func (s *Store) ListImageSupplyAccounts(ctx context.Context, filter ImageSupplyF
 	if err != nil {
 		return list, err
 	}
+	if filter.View == "bindings" {
+		list.Overview, err = imageSupplyOverview(ctx, tx, cfg, list.AsOf)
+		if err != nil {
+			return list, err
+		}
+	}
 	if cfg.Source == "" {
 		return list, nil
 	}
 	var rows *sql.Rows
 	search := strings.ToLower(strings.TrimSpace(filter.Q))
 	if filter.View == "bindings" {
-		rows, err = tx.QueryContext(ctx, `SELECT b.auth_account_id FROM image_bindings b LEFT JOIN accounts a ON a.id=b.auth_account_id
+		rows, err = tx.QueryContext(ctx, `SELECT b.auth_account_id FROM
+ (SELECT auth_account_id,source_instance,target_instance,json_extract(remote_json,'$.quota_remaining') AS quota FROM image_bindings) b
+ LEFT JOIN accounts a ON a.id=b.auth_account_id
  WHERE b.source_instance=?2 AND b.target_instance=?3 AND (?1='' OR instr(lower(coalesce(a.email,'')),?1)>0 OR cast(b.auth_account_id AS TEXT)=?1)
- ORDER BY b.auth_account_id`, search, cfg.Source, cfg.Target)
+ ORDER BY `+order, search, cfg.Source, cfg.Target)
 	} else {
 		rows, err = tx.QueryContext(ctx, `SELECT id FROM accounts WHERE (?1='' OR instr(lower(email),?1)>0 OR cast(id AS TEXT)=?1) ORDER BY id`, search)
 	}
@@ -712,6 +821,10 @@ func (s *Store) ListImageSupplyAccounts(ctx context.Context, filter ImageSupplyF
 		return list, err
 	}
 	for _, id := range ids {
+		if filter.View == "bindings" && list.Total/filter.PageSize != filter.Page-1 {
+			list.Total++
+			continue
+		}
 		row, err := imageSupplyRow(ctx, tx, cfg, id, filter.View == "backfill", list.AsOf)
 		if err != nil {
 			return list, err
