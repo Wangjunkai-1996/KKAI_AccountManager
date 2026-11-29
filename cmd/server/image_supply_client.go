@@ -69,7 +69,17 @@ func validImageManagementURL(raw string) bool {
 	}
 	port, err := strconv.Atoi(u.Port())
 	ip := net.ParseIP(u.Hostname())
-	return err == nil && port > 0 && port <= 65535 && ip != nil && ip.IsLoopback()
+	if err != nil || port <= 0 || port > 65535 || ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	// sys1's Docker daemon disables userland-proxy and route_localnet, so a
+	// host process cannot reach a published 127.0.0.1 port. Permit one exact,
+	// explicitly configured private bridge address for that deployment shape.
+	allowed := net.ParseIP(strings.TrimSpace(os.Getenv("OPENAI_LOGIN_IMAGE_ALLOWED_HOST")))
+	return allowed != nil && ip.IsPrivate() && ip.Equal(allowed)
 }
 func (c *imageSupplyClient) call(ctx context.Context, method, path string, payload any, response any) error {
 	var body io.Reader

@@ -176,3 +176,14 @@ func TestImageSupplyClientRejectsRedirectsAndInvalidPointReceipts(t *testing.T) 
 		t.Fatal("management client followed a redirect")
 	}
 }
+
+func TestValidImageManagementURLAllowsExplicitPrivateBridge(t *testing.T) {
+	t.Setenv("OPENAI_LOGIN_IMAGE_ALLOWED_HOST", "172.30.1.1")
+	if !validImageManagementURL("http://172.30.1.1:18083") {
+		t.Fatal("configured private bridge should be accepted")
+	}
+	t.Setenv("OPENAI_LOGIN_IMAGE_ALLOWED_HOST", "172.30.1.2")
+	if validImageManagementURL("http://172.30.1.1:18083") {
+		t.Fatal("unconfigured private bridge should be rejected")
+	}
+}
