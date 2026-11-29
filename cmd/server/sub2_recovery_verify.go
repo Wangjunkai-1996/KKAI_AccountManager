@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/accountstate"
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
 )
 
@@ -37,6 +38,7 @@ func (e *recoveryOperationError) Error() string {
 		return "账号已在本地退役，操作已停止"
 	}
 	messages := map[string]string{
+		"workspace_issue":    "工作区或订阅待核实，付费操作已暂停",
 		"group_unavailable":  "所选 Sub2 分组已删除、停用或不支持 OpenAI，请重新选择",
 		"group_conflict":     "Sub2 当前分组与本批目标不一致，请选择保留当前分组或按目标分组修正",
 		"egress_mismatch":    "Sub2 出口配置与本批所选 IP 不一致，请人工核对",
@@ -74,6 +76,9 @@ func (e *recoveryOperationError) Error() string {
 			}
 		}
 		return message
+	}
+	if accountstate.IsWorkspaceIssueCode(e.Code) {
+		return "工作区或订阅不可用，需要确认套餐"
 	}
 	if accountDeactivationConfirmed(e.Code) {
 		return "上游确认账号已停用或删除"
@@ -251,6 +256,10 @@ func recoveryProbeEventError(payload []byte) *recoveryOperationError {
 		failure.RetryAfterSeconds = event.RetryAfter
 	}
 	code := strings.ToLower(strings.TrimSpace(event.Code))
+	if accountstate.IsWorkspaceIssueCode(code) {
+		failure.Code, failure.RequiresAction = code, true
+		return failure
+	}
 	if accountDeactivationConfirmed(code) {
 		failure.Code = code
 		return failure

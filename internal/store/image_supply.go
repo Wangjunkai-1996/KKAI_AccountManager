@@ -1,0 +1,1337 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/accountstate"
+)
+
+var (
+	ErrImageInvalid      = errors.New("invalid image supply request")
+	ErrImageConflict     = errors.New("image supply conflict")
+	ErrImageStale        = errors.New("image supply version changed")
+	ErrImagePaused       = errors.New("image supply paused")
+	ErrImageUnconfigured = errors.New("image supply not configured")
+)
+
+const imageSettingsKey = "image_supply_settings_v1"
+const imageWorkStates = "('queued','running','retry_wait')"
+
+var imageInstance = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
+var imageRequestKey = regexp.MustCompile("^[A-Za-z0-9_.-]{1,128}$")
+
+type ImageSupplySettings struct {
+	Enabled          bool       `json:"enabled"`
+	Revision         int64      `json:"revision"`
+	Configured       bool       `json:"configured"`
+	PausedReason     string     `json:"paused_reason"`
+	LastReconciledAt *time.Time `json:"last_reconciled_at"`
+}
+
+type imageConfig struct {
+	ImageSupplySettings
+	Source          string     `json:"source"`
+	Target          string     `json:"target"`
+	BreakerReason   string     `json:"breaker_reason,omitempty"`
+	BreakerAccounts []int64    `json:"breaker_accounts,omitempty"`
+	BreakerWindow   *time.Time `json:"breaker_window_started_at,omitempty"`
+	BreakerOpened   *time.Time `json:"breaker_opened_at,omitempty"`
+}
+
+func imagePausedReason(cfg imageConfig) string {
+	if cfg.PausedReason != "" {
+		return cfg.PausedReason
+	}
+	if cfg.BreakerOpened != nil {
+		return cfg.BreakerReason
+	}
+	return ""
+}
+
+func (cfg imageConfig) public() ImageSupplySettings {
+	cfg.PausedReason = imagePausedReason(cfg)
+	return cfg.ImageSupplySettings
+}
+
+func (s *Store) migrateImageSupply() error {
+	_, err := s.db.Exec(`
+CREATE TABLE IF NOT EXISTS image_bindings (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ source_instance TEXT NOT NULL, target_instance TEXT NOT NULL, auth_account_id INTEGER NOT NULL CHECK(auth_account_id>0),
+ source_auth_version INTEGER NOT NULL DEFAULT 0, control_revision INTEGER NOT NULL DEFAULT 0,
+ managed_revision INTEGER NOT NULL DEFAULT 0, accepted_revision INTEGER NOT NULL DEFAULT 0,
+ active_revision INTEGER NOT NULL DEFAULT 0, credential_revision INTEGER NOT NULL DEFAULT 0,
+ desired_state TEXT NOT NULL DEFAULT '', intent_reason TEXT NOT NULL DEFAULT '',
+ permanent INTEGER NOT NULL DEFAULT 0 CHECK(permanent IN(0,1)),
+ terminal_blocked INTEGER NOT NULL DEFAULT 0 CHECK(terminal_blocked IN(0,1)),
+ web_user_id TEXT NOT NULL DEFAULT '', observation_id TEXT NOT NULL DEFAULT '',
+ review_streak INTEGER NOT NULL DEFAULT 0, remote_json TEXT NOT NULL DEFAULT '{}',
+ state TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL,
+ UNIQUE(source_instance,target_instance,auth_account_id),
+ CHECK(source_auth_version>=0 AND control_revision>=0 AND managed_revision>=0 AND accepted_revision>=0 AND active_revision>=0 AND credential_revision>=0)
+);
+CREATE TABLE IF NOT EXISTS image_tasks (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, binding_id INTEGER NOT NULL REFERENCES image_bindings(id) ON DELETE RESTRICT,
+ operation_id TEXT UNIQUE, request_key TEXT UNIQUE, request_hash TEXT, effective_task_id INTEGER REFERENCES image_tasks(id) ON DELETE RESTRICT,
+ desired_state TEXT, reason TEXT, managed_revision INTEGER, source_auth_version INTEGER NOT NULL DEFAULT 0,
+ invalid_active_revision INTEGER, invalid_credential_revision INTEGER, source_observation_id TEXT,
+ permanent INTEGER NOT NULL DEFAULT 0 CHECK(permanent IN(0,1)), automatic INTEGER NOT NULL DEFAULT 0 CHECK(automatic IN(0,1)),
+ state TEXT NOT NULL, phase TEXT, claim_generation INTEGER NOT NULL DEFAULT 0,
+ attempts INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0 CHECK(sent IN(0,1)),
+ next_retry_at INTEGER, payload_cipher BLOB, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+ CHECK((operation_id IS NOT NULL AND request_key IS NULL AND effective_task_id IS NULL AND phase IS NOT NULL)
+    OR (operation_id IS NULL AND request_key IS NOT NULL AND effective_task_id IS NOT NULL AND phase IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS image_tasks_managed ON image_tasks(binding_id,managed_revision) WHERE operation_id IS NOT NULL AND managed_revision IS NOT NULL AND phase<>'review';
+CREATE UNIQUE INDEX IF NOT EXISTS image_tasks_one_active ON image_tasks(binding_id) WHERE state IN ('queued','running','retry_wait');
+CREATE UNIQUE INDEX IF NOT EXISTS image_tasks_invalid_revision ON image_tasks(binding_id,invalid_active_revision,invalid_credential_revision) WHERE invalid_active_revision IS NOT NULL;
+CREATE INDEX IF NOT EXISTS image_tasks_due ON image_tasks(state,phase,next_retry_at,id);
+`)
+	return err
+}
+
+type imageQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *Store) imageSettings(ctx context.Context, q imageQuerier) (imageConfig, error) {
+	var cfg imageConfig
+	var cipher []byte
+	err := q.QueryRowContext(ctx, `SELECT value_cipher FROM store_meta WHERE key=?`, imageSettingsKey).Scan(&cipher)
+	if errors.Is(err, sql.ErrNoRows) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	plain, err := s.open(cipher)
+	if err != nil {
+		return cfg, err
+	}
+	return cfg, json.Unmarshal([]byte(plain), &cfg)
+}
+
+func (s *Store) saveImageSettings(ctx context.Context, tx *sql.Tx, cfg imageConfig) error {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	cipher, err := s.seal(string(raw))
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO store_meta(key,value_cipher) VALUES(?,?)
+ON CONFLICT(key) DO UPDATE SET value_cipher=excluded.value_cipher`, imageSettingsKey, cipher)
+	return err
+}
+
+func (s *Store) ConfigureImageSupply(ctx context.Context, source, target string) error {
+	if source != "" && !imageInstance.MatchString(source) || target != "" && !imageInstance.MatchString(target) || (source == "") != (target == "") {
+		return ErrImageInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case source == "":
+		cfg.Configured = false
+	case cfg.Source != "" && (cfg.Source != source || cfg.Target != target):
+		cfg.Configured = false
+		cfg.PausedReason = "target_instance_mismatch"
+	default:
+		cfg.Source, cfg.Target, cfg.Configured = source, target, true
+		if cfg.PausedReason == "target_instance_mismatch" || cfg.PausedReason == "configuration" {
+			cfg.PausedReason = ""
+		}
+	}
+	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ImageSupplySettings(ctx context.Context) (ImageSupplySettings, error) {
+	cfg, err := s.imageSettings(ctx, s.db)
+	return cfg.public(), err
+}
+
+func (s *Store) SetImageSupplyEnabled(ctx context.Context, enabled bool, expected int64) (ImageSupplySettings, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ImageSupplySettings{}, err
+	}
+	defer tx.Rollback()
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return cfg.public(), err
+	}
+	if cfg.Enabled == enabled {
+		return cfg.public(), nil
+	}
+	if cfg.Revision != expected {
+		return cfg.public(), ErrImageStale
+	}
+	if enabled && !cfg.Configured {
+		return cfg.public(), ErrImageUnconfigured
+	}
+	cfg.Enabled = enabled
+	cfg.Revision++
+	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
+		return cfg.public(), err
+	}
+	return cfg.public(), tx.Commit()
+}
+
+func imageBreakerCode(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "invalid_client", "egress_unavailable", "cloudflare", "cloudflare_challenge", "region", "region_blocked", "region_unsupported", "unsupported_region":
+		return true
+	default:
+		return false
+	}
+}
+
+// RecordImageLoginFailure aggregates only integration-level login failures;
+// ordinary password, OTP, and upstream account failures never open the breaker.
+func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, reason string) error {
+	if !imageBreakerCode(reason) {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.checkImageTaskTx(ctx, tx, task, false); err != nil {
+		return err
+	}
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+	reason = strings.ToLower(strings.TrimSpace(reason))
+	if cfg.BreakerOpened != nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	if cfg.BreakerReason != reason || cfg.BreakerWindow == nil || now.Sub(*cfg.BreakerWindow) > 10*time.Minute {
+		cfg.BreakerReason, cfg.BreakerAccounts, cfg.BreakerWindow = reason, nil, &now
+	}
+	for _, accountID := range cfg.BreakerAccounts {
+		if accountID == task.AccountID {
+			return nil
+		}
+	}
+	cfg.BreakerAccounts = append(cfg.BreakerAccounts, task.AccountID)
+	if len(cfg.BreakerAccounts) >= 3 {
+		cfg.BreakerOpened = &now
+	}
+	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SetImageSupplyStatus(ctx context.Context, pausedReason string, checkedAt *time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if checkedAt != nil {
+		cfg.LastReconciledAt = checkedAt
+		// A complete listing proves connectivity and instance identity. It
+		// cannot prove that an absent binding or regressed receipt is safe.
+		switch cfg.PausedReason {
+		case "configuration", "integration_auth", "target_instance_mismatch", "target_unavailable":
+			cfg.PausedReason = ""
+		}
+	} else {
+		cfg.PausedReason = pausedReason
+	}
+	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type ImageCredentials struct {
+	AccessToken   string `json:"access_token"`
+	RefreshToken  string `json:"refresh_token"`
+	ExpectedEmail string `json:"expected_email"`
+}
+
+type ImageObservation struct {
+	ID                 string    `json:"id"`
+	Kind               string    `json:"kind"`
+	Stage              string    `json:"stage"`
+	Code               string    `json:"code"`
+	SourceEndpoint     *string   `json:"source_endpoint"`
+	ObservedWebUserID  *string   `json:"observed_web_user_id"`
+	HTTPStatus         *int      `json:"http_status"`
+	ManagedRevision    int64     `json:"managed_revision"`
+	CredentialRevision int64     `json:"credential_revision"`
+	CheckedAt          time.Time `json:"checked_at"`
+}
+
+type ImageRemoteAccount struct {
+	SourceInstance     string            `json:"source_instance"`
+	OperationID        string            `json:"operation_id"`
+	DesiredState       string            `json:"desired_state"`
+	State              string            `json:"state"`
+	AccountID          int64             `json:"account_id"`
+	AcceptedRevision   int64             `json:"accepted_revision"`
+	ActiveRevision     int64             `json:"active_revision"`
+	CredentialRevision int64             `json:"credential_revision"`
+	Permanent          bool              `json:"permanent"`
+	TerminalBlocked    bool              `json:"terminal_blocked"`
+	WebUserID          *string           `json:"web_user_id"`
+	WorkspaceID        *string           `json:"workspace_id"`
+	PlanType           *string           `json:"plan_type"`
+	QuotaRemaining     *int              `json:"quota_remaining"`
+	QuotaResetAt       *time.Time        `json:"quota_reset_at"`
+	CheckedAt          *time.Time        `json:"checked_at"`
+	NextCheckAt        *time.Time        `json:"next_check_at"`
+	Observation        *ImageObservation `json:"observation"`
+}
+
+type imageBinding struct {
+	ID, AccountID, SourceVersion, ControlRevision, ManagedRevision, AcceptedRevision, ActiveRevision, CredentialRevision, UpdatedAt int64
+	SourceInstance, TargetInstance, DesiredState, IntentReason, State, Reason, WebUserID, ObservationID                             string
+	Permanent, TerminalBlocked                                                                                                      bool
+	ReviewStreak                                                                                                                    int
+	Remote                                                                                                                          ImageRemoteAccount
+}
+
+const imageBindingSelect = `SELECT id,auth_account_id,source_auth_version,control_revision,managed_revision,accepted_revision,active_revision,
+ credential_revision,updated_at,source_instance,target_instance,desired_state,intent_reason,state,reason,web_user_id,
+ observation_id,permanent,terminal_blocked,review_streak,remote_json FROM image_bindings`
+
+func scanImageBinding(row scanner) (imageBinding, error) {
+	var b imageBinding
+	var remote string
+	err := row.Scan(&b.ID, &b.AccountID, &b.SourceVersion, &b.ControlRevision, &b.ManagedRevision, &b.AcceptedRevision, &b.ActiveRevision,
+		&b.CredentialRevision, &b.UpdatedAt, &b.SourceInstance, &b.TargetInstance, &b.DesiredState, &b.IntentReason, &b.State, &b.Reason, &b.WebUserID,
+		&b.ObservationID, &b.Permanent, &b.TerminalBlocked, &b.ReviewStreak, &remote)
+	if err == nil {
+		err = json.Unmarshal([]byte(remote), &b.Remote)
+	}
+	return b, err
+}
+
+func imageBindingFor(ctx context.Context, q imageQuerier, cfg imageConfig, aid int64) (imageBinding, error) {
+	b, err := scanImageBinding(q.QueryRowContext(ctx, imageBindingSelect+` WHERE source_instance=? AND target_instance=? AND auth_account_id=?`, cfg.Source, cfg.Target, aid))
+	if errors.Is(err, sql.ErrNoRows) {
+		return imageBinding{}, nil
+	}
+	return b, err
+}
+
+type imageSource struct {
+	Email, Status, Policy, Plan string
+	Version                     int64
+	HasLogin, PreviousPaid      bool
+}
+
+const imageCurrentPlan = `CASE WHEN observation_source IN ('oauth_login','token_refresh') THEN lower(trim(coalesce(plan_type,''))) ELSE '' END`
+const imagePlanPrefix = `WITH plan_versions AS (SELECT id,account_id,` + imageCurrentPlan + ` AS plan FROM login_attempts WHERE status='success') `
+
+func imageSourceFor(ctx context.Context, q imageQuerier, accountID int64, latestNonFree bool) (imageSource, error) {
+	var a imageSource
+	var prior string
+	query := imagePlanPrefix + `SELECT a.email,a.status,a.sub2_policy,COALESCE(cur.id,0),COALESCE(cur.plan,''),length(a.password_cipher)>0,
+ COALESCE((SELECT prev.plan FROM plan_versions prev WHERE prev.account_id=a.id AND prev.id<cur.id AND prev.plan<>''`
+	if latestNonFree {
+		query += ` AND prev.plan<>'free'`
+	}
+	query += ` ORDER BY prev.id DESC LIMIT 1),'') FROM accounts a LEFT JOIN plan_versions cur
+ ON cur.id=(SELECT MAX(id) FROM plan_versions WHERE account_id=a.id) WHERE a.id=?`
+	err := q.QueryRowContext(ctx, query, accountID).Scan(&a.Email, &a.Status, &a.Policy, &a.Version, &a.Plan, &a.HasLogin, &prior)
+	if errors.Is(err, sql.ErrNoRows) {
+		return a, nil
+	}
+	a.PreviousPaid = isSub2PaidPlan(prior)
+	return a, err
+}
+
+func (a imageSource) eligible() bool {
+	return a.HasLogin && a.Plan == "free" && !(Account{Status: a.Status, Sub2Policy: a.Policy}).IsTerminalUnavailable()
+}
+
+func makeImageBinding(ctx context.Context, tx *sql.Tx, cfg imageConfig, aid int64) (imageBinding, error) {
+	_, err := tx.ExecContext(ctx, `INSERT INTO image_bindings(source_instance,target_instance,auth_account_id,updated_at)
+ VALUES(?,?,?,?) ON CONFLICT(source_instance,target_instance,auth_account_id) DO NOTHING`, cfg.Source, cfg.Target, aid, time.Now().UnixMilli())
+	if err != nil {
+		return imageBinding{}, err
+	}
+	return imageBindingFor(ctx, tx, cfg, aid)
+}
+
+func newImageOperationID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
+}
+
+type imageIntent struct {
+	Desired, Reason, ObservationID   string
+	Version                          int64
+	Permanent, Automatic             bool
+	InvalidActive, InvalidCredential int64
+}
+
+func enqueueImageTaskTx(ctx context.Context, tx *sql.Tx, b imageBinding, intent imageIntent) (int64, string, error) {
+	now := time.Now().UnixMilli()
+	phase, state := "apply", "delivering"
+	switch intent.Desired {
+	case "active":
+		phase, state = "login", "queued"
+		if intent.Reason == "reauthorize" {
+			state = "recovering"
+		}
+	case "removed":
+		state = "removing"
+	}
+	op, err := newImageOperationID()
+	if err != nil {
+		return 0, "", err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='canceled',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
+ WHERE binding_id=? AND state IN ('queued','running','retry_wait','review_required')`, now, b.ID); err != nil {
+		return 0, "", err
+	}
+	rev := max(b.ManagedRevision, b.AcceptedRevision) + 1
+	var invalidActive, invalidCredential any
+	if intent.InvalidActive > 0 {
+		invalidActive, invalidCredential = intent.InvalidActive, intent.InvalidCredential
+	}
+	id, err := tx.ExecContext(ctx, `INSERT INTO image_tasks(binding_id,operation_id,desired_state,reason,managed_revision,source_auth_version,permanent,
+ automatic,state,phase,source_observation_id,invalid_active_revision,invalid_credential_revision,created_at,updated_at)
+ VALUES(?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)`, b.ID, op, intent.Desired, intent.Reason, rev, intent.Version, intent.Permanent, intent.Automatic,
+		phase, nullString(intent.ObservationID), invalidActive, invalidCredential, now, now)
+	if err != nil {
+		return 0, "", err
+	}
+	tid, err := id.LastInsertId()
+	if err != nil {
+		return 0, "", err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE image_bindings SET managed_revision=?,source_auth_version=?,desired_state=?,intent_reason=?,
+ permanent=?,control_revision=control_revision+1,state=?,reason=?,updated_at=? WHERE id=?`, rev, intent.Version, intent.Desired, intent.Reason,
+		intent.Permanent, state, intent.Reason, now, b.ID)
+	return tid, op, err
+}
+
+func (s *Store) reconcileImagePlanTx(ctx context.Context, tx *sql.Tx, accountID, version int64) error {
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil || cfg.Source == "" {
+		return err
+	}
+	a, err := imageSourceFor(ctx, tx, accountID, false)
+	if err != nil || a.Version != version {
+		return err
+	}
+	b, err := imageBindingFor(ctx, tx, cfg, accountID)
+	if err != nil {
+		return err
+	}
+	if b.ID == 0 {
+		if !a.eligible() || !a.PreviousPaid {
+			return nil
+		}
+		b, err = makeImageBinding(ctx, tx, cfg, accountID)
+		if err != nil {
+			return err
+		}
+		_, _, err = enqueueImageTaskTx(ctx, tx, b, imageIntent{Desired: "active", Reason: "enroll", Version: version, Automatic: true})
+		return err
+	}
+	if b.Permanent || b.TerminalBlocked || b.IntentReason == "operator_remove" || b.IntentReason == "operator_pause" {
+		return nil
+	}
+	intent := imageIntent{Version: version, Automatic: true}
+	switch {
+	case a.Plan == "free" && a.eligible() && b.IntentReason == "plan_unconfirmed" && cfg.Enabled && imagePausedReason(cfg) == "" && b.ReviewStreak < 2:
+		intent.Desired, intent.Reason = "active", "resume"
+	case a.Plan == "free" && a.eligible() && b.IntentReason == "plan_paid" && a.PreviousPaid:
+		intent.Desired, intent.Reason = "active", "enroll"
+	case isSub2PaidPlan(a.Plan) && b.DesiredState != "removed":
+		intent.Desired, intent.Reason = "removed", "plan_paid"
+	case a.Plan != "free" && !isSub2PaidPlan(a.Plan) && b.DesiredState == "active":
+		intent.Desired, intent.Reason = "paused", "plan_unconfirmed"
+	}
+	if intent.Desired != "" {
+		_, _, err = enqueueImageTaskTx(ctx, tx, b, intent)
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE image_bindings SET source_auth_version=? WHERE id=?`, version, b.ID)
+	if err != nil {
+		return err
+	}
+	// A new AUTH observation invalidates an in-flight browser snapshot. Keep a
+	// possibly sent operation frozen for read-back, and repeat only unsent work.
+	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET source_auth_version=?,
+	 state=CASE WHEN phase='review' THEN 'queued' WHEN state='running' OR sent=0 AND phase='apply' THEN 'queued' ELSE state END,
+ phase=CASE WHEN sent=0 AND phase='apply' THEN 'login' ELSE phase END,
+ claim_generation=claim_generation+1,
+ payload_cipher=CASE WHEN sent=0 THEN NULL ELSE payload_cipher END,
+ next_retry_at=CASE WHEN state='running' OR sent=0 AND phase IN ('apply','review') THEN NULL ELSE next_retry_at END,
+ updated_at=? WHERE binding_id=? AND desired_state='active' AND state IN `+imageWorkStates,
+		version, time.Now().UnixMilli(), b.ID); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE image_bindings SET state=CASE WHEN EXISTS(SELECT 1 FROM image_tasks
+ WHERE binding_id=?1 AND managed_revision=image_bindings.managed_revision AND phase='login' AND state='queued')
+ THEN CASE WHEN intent_reason='reauthorize' THEN 'recovering' ELSE 'queued' END
+ WHEN EXISTS(SELECT 1 FROM image_tasks WHERE binding_id=?1 AND managed_revision=image_bindings.managed_revision AND phase='review' AND state='review_required')
+ THEN 'review_required' ELSE state END WHERE id=?1`, b.ID)
+	return err
+}
+
+func retireImageBindingsTx(ctx context.Context, tx *sql.Tx, accountID int64, reason string) error {
+	rows, err := tx.QueryContext(ctx, imageBindingSelect+` WHERE auth_account_id=? AND permanent=0`, accountID)
+	if err != nil {
+		return err
+	}
+	var bindings []imageBinding
+	for rows.Next() {
+		b, err := scanImageBinding(rows)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		bindings = append(bindings, b)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	for _, b := range bindings {
+		if _, _, err = enqueueImageTaskTx(ctx, tx, b, imageIntent{Desired: "removed", Reason: reason, Permanent: true, Version: b.SourceVersion}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type ImageSupplyAction struct {
+	RequestKey            string `json:"request_key"`
+	AccountID             int64  `json:"account_id"`
+	Action                string `json:"action"`
+	ExpectedRevision      int64  `json:"expected_revision"`
+	ExpectedSourceVersion int64  `json:"expected_source_version"`
+}
+
+type ImageSupplyStatus struct {
+	Revision       int64      `json:"revision"`
+	State          string     `json:"state"`
+	Reason         string     `json:"reason"`
+	QuotaRemaining *int       `json:"quota_remaining"`
+	QuotaResetAt   *time.Time `json:"quota_reset_at"`
+	CheckedAt      *time.Time `json:"checked_at"`
+	NextRetryAt    *time.Time `json:"next_retry_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	Stale          bool       `json:"stale"`
+}
+
+type ImageSupplyRow struct {
+	AccountID     int64              `json:"account_id"`
+	Email         *string            `json:"email"`
+	SourceVersion int64              `json:"source_version"`
+	ImageSupply   *ImageSupplyStatus `json:"image_supply"`
+	ImageActions  []string           `json:"image_actions"`
+}
+
+type ImageSupplyReceipt struct {
+	OperationID  string             `json:"operation_id"`
+	AccountID    int64              `json:"account_id"`
+	ImageSupply  *ImageSupplyStatus `json:"image_supply"`
+	ImageActions []string           `json:"image_actions"`
+}
+
+type ImageSupplyFilter struct {
+	View, Q        string
+	Page, PageSize int
+}
+type ImageSupplyList struct {
+	Rows     []ImageSupplyRow `json:"rows"`
+	Total    int              `json:"total"`
+	Page     int              `json:"page"`
+	PageSize int              `json:"page_size"`
+	AsOf     time.Time        `json:"as_of"`
+}
+
+func imageActions(cfg imageConfig, a imageSource, b imageBinding, backfill bool) []string {
+	actions := []string{}
+	if !cfg.Configured || b.Permanent || b.TerminalBlocked || (Account{Status: a.Status, Sub2Policy: a.Policy}).IsTerminalUnavailable() {
+		return actions
+	}
+	if b.ID == 0 {
+		if a.eligible() {
+			if backfill && a.PreviousPaid {
+				return append(actions, "backfill")
+			}
+			if !backfill {
+				return append(actions, "enroll")
+			}
+		}
+		return actions
+	}
+	if a.eligible() {
+		switch {
+		case b.State == "review_required" || b.State == "retry_wait":
+			actions = append(actions, "retry")
+		case b.DesiredState == "paused" && b.State == "paused":
+			actions = append(actions, "resume")
+		case b.DesiredState == "removed" && b.State == "removed":
+			actions = append(actions, "enroll")
+		}
+	}
+	if b.DesiredState == "active" {
+		actions = append(actions, "pause")
+	}
+	if b.DesiredState != "removed" {
+		actions = append(actions, "remove")
+	}
+	return actions
+}
+
+func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid int64, backfill bool, now time.Time) (ImageSupplyRow, error) {
+	row := ImageSupplyRow{AccountID: aid, ImageActions: []string{}}
+	b, err := imageBindingFor(ctx, q, cfg, aid)
+	if err != nil {
+		return row, err
+	}
+	a, err := imageSourceFor(ctx, q, aid, backfill)
+	if err != nil {
+		return row, err
+	}
+	row.SourceVersion = a.Version
+	if a.Email != "" {
+		row.Email = &a.Email
+	}
+	row.ImageActions = imageActions(cfg, a, b, backfill)
+	if b.ID != 0 {
+		var next sql.NullInt64
+		err = q.QueryRowContext(ctx, `SELECT MAX(next_retry_at) FROM image_tasks WHERE binding_id=? AND state IN `+imageWorkStates, b.ID).Scan(&next)
+		if err != nil {
+			return row, err
+		}
+		status := ImageSupplyStatus{Revision: b.ControlRevision, State: b.State, Reason: b.Reason,
+			QuotaRemaining: b.Remote.QuotaRemaining, QuotaResetAt: b.Remote.QuotaResetAt, CheckedAt: b.Remote.CheckedAt,
+			UpdatedAt: time.UnixMilli(b.UpdatedAt).UTC(),
+			Stale:     cfg.LastReconciledAt == nil || now.Sub(*cfg.LastReconciledAt) > 3*time.Minute}
+		if next.Valid {
+			t := time.UnixMilli(next.Int64).UTC()
+			status.NextRetryAt = &t
+		}
+		row.ImageSupply = &status
+	}
+	return row, nil
+}
+
+func (s *Store) ListImageSupplyAccounts(ctx context.Context, filter ImageSupplyFilter) (ImageSupplyList, error) {
+	if filter.View == "" {
+		filter.View = "bindings"
+	}
+	if filter.Page == 0 {
+		filter.Page = 1
+	}
+	if filter.PageSize == 0 {
+		filter.PageSize = 25
+	}
+	list := ImageSupplyList{Rows: []ImageSupplyRow{}, Page: filter.Page, PageSize: filter.PageSize, AsOf: time.Now().UTC()}
+	if filter.View != "bindings" && filter.View != "backfill" || filter.Page < 1 || filter.PageSize < 1 || filter.PageSize > 100 {
+		return list, ErrImageInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return list, err
+	}
+	defer tx.Rollback()
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return list, err
+	}
+	if cfg.Source == "" {
+		return list, nil
+	}
+	var rows *sql.Rows
+	search := strings.ToLower(strings.TrimSpace(filter.Q))
+	if filter.View == "bindings" {
+		rows, err = tx.QueryContext(ctx, `SELECT b.auth_account_id FROM image_bindings b LEFT JOIN accounts a ON a.id=b.auth_account_id
+ WHERE b.source_instance=?2 AND b.target_instance=?3 AND (?1='' OR instr(lower(coalesce(a.email,'')),?1)>0 OR cast(b.auth_account_id AS TEXT)=?1)
+ ORDER BY b.auth_account_id`, search, cfg.Source, cfg.Target)
+	} else {
+		rows, err = tx.QueryContext(ctx, `SELECT id FROM accounts WHERE (?1='' OR instr(lower(email),?1)>0 OR cast(id AS TEXT)=?1) ORDER BY id`, search)
+	}
+	if err != nil {
+		return list, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return list, err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return list, err
+	}
+	if err = rows.Close(); err != nil {
+		return list, err
+	}
+	for _, id := range ids {
+		row, err := imageSupplyRow(ctx, tx, cfg, id, filter.View == "backfill", list.AsOf)
+		if err != nil {
+			return list, err
+		}
+		if filter.View == "backfill" && (row.ImageSupply != nil || len(row.ImageActions) == 0) {
+			continue
+		}
+		if list.Total/filter.PageSize == filter.Page-1 {
+			list.Rows = append(list.Rows, row)
+		}
+		list.Total++
+	}
+	return list, nil
+}
+
+func (s *Store) ApplyImageSupplyAction(ctx context.Context, req ImageSupplyAction) (ImageSupplyReceipt, bool, error) {
+	receipt := ImageSupplyReceipt{AccountID: req.AccountID}
+	if !imageRequestKey.MatchString(req.RequestKey) || req.AccountID <= 0 || req.ExpectedRevision < 0 || req.ExpectedSourceVersion < 0 {
+		return receipt, false, ErrImageInvalid
+	}
+	switch req.Action {
+	case "enroll", "backfill", "retry", "pause", "resume", "remove":
+	default:
+		return receipt, false, ErrImageInvalid
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return receipt, false, err
+	}
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return receipt, false, err
+	}
+	defer tx.Rollback()
+	var saved string
+	err = tx.QueryRowContext(ctx, `SELECT old.request_hash,task.operation_id FROM image_tasks old JOIN image_tasks task ON task.id=old.effective_task_id
+ WHERE old.request_key=?`, req.RequestKey).Scan(&saved, &receipt.OperationID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return receipt, false, err
+	}
+	replay := err == nil
+	if replay && saved != hash {
+		return receipt, false, ErrImageConflict
+	}
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return receipt, replay, err
+	}
+	now := time.Now()
+	if !replay {
+		if !cfg.Configured {
+			return receipt, false, ErrImageUnconfigured
+		}
+		b, err := imageBindingFor(ctx, tx, cfg, req.AccountID)
+		if err != nil {
+			return receipt, false, err
+		}
+		a, err := imageSourceFor(ctx, tx, req.AccountID, req.Action == "backfill")
+		if err != nil {
+			return receipt, false, err
+		}
+		if b.ControlRevision != req.ExpectedRevision || a.Version != req.ExpectedSourceVersion {
+			return receipt, false, ErrImageStale
+		}
+		allowed := false
+		for _, action := range imageActions(cfg, a, b, req.Action == "backfill") {
+			if action == req.Action {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return receipt, false, ErrImageConflict
+		}
+		if b.ID == 0 {
+			b, err = makeImageBinding(ctx, tx, cfg, req.AccountID)
+			if err != nil {
+				return receipt, false, err
+			}
+		}
+		intent := imageIntent{Desired: "active", Reason: "enroll", Version: a.Version}
+		var taskID int64
+		switch req.Action {
+		case "pause":
+			intent.Desired, intent.Reason = "paused", "operator_pause"
+		case "remove":
+			intent.Desired, intent.Reason = "removed", "operator_remove"
+		case "resume":
+			intent.Reason = "resume"
+		case "retry":
+			intent.Desired, intent.Reason = b.DesiredState, b.IntentReason
+			if intent.Desired == "" {
+				intent.Desired, intent.Reason = "active", "reauthorize"
+			}
+			if intent.Desired == "active" && b.State == "review_required" {
+				intent.Reason = "reauthorize"
+			}
+			if b.State == "retry_wait" {
+				err = tx.QueryRowContext(ctx, `SELECT id,operation_id FROM image_tasks WHERE binding_id=? AND managed_revision=? AND state='retry_wait'`, b.ID, b.ManagedRevision).Scan(&taskID, &receipt.OperationID)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return receipt, false, err
+				}
+				if taskID > 0 {
+					if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='queued',automatic=0,next_retry_at=NULL,updated_at=? WHERE id=?`, now.UnixMilli(), taskID); err != nil {
+						return receipt, false, err
+					}
+					if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET control_revision=control_revision+1,updated_at=? WHERE id=?`, now.UnixMilli(), b.ID); err != nil {
+						return receipt, false, err
+					}
+				}
+			}
+		}
+		if taskID == 0 {
+			taskID, receipt.OperationID, err = enqueueImageTaskTx(ctx, tx, b, intent)
+			if err != nil {
+				return receipt, false, err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO image_tasks(binding_id,request_key,request_hash,effective_task_id,state,created_at,updated_at)
+ VALUES(?,?,?,?,'receipt',?,?)`, b.ID, req.RequestKey, hash, taskID, now.UnixMilli(), now.UnixMilli()); err != nil {
+			return receipt, false, err
+		}
+	}
+	row, err := imageSupplyRow(ctx, tx, cfg, req.AccountID, false, now)
+	if err != nil {
+		return receipt, replay, err
+	}
+	receipt.ImageActions, receipt.ImageSupply = row.ImageActions, row.ImageSupply
+	return receipt, replay, tx.Commit()
+}
+
+type ImageTask struct {
+	ID, BindingID, AccountID, ManagedRevision, SourceVersion, ClaimGeneration int64
+	SourceInstance, TargetInstance, OperationID, DesiredState, Reason, Phase  string
+	Permanent, Automatic, Sent                                                bool
+	Credentials                                                               *ImageCredentials
+	Attempts                                                                  int
+}
+
+const imageTaskColumns = `t.id,t.binding_id,b.auth_account_id,t.managed_revision,t.source_auth_version,t.claim_generation,
+ b.source_instance,b.target_instance,t.operation_id,t.desired_state,t.reason,t.phase,t.permanent,t.automatic,t.sent,t.attempts,t.payload_cipher`
+
+func (s *Store) scanImageTask(row scanner) (ImageTask, error) {
+	var task ImageTask
+	var cipher []byte
+	err := row.Scan(&task.ID, &task.BindingID, &task.AccountID, &task.ManagedRevision, &task.SourceVersion, &task.ClaimGeneration,
+		&task.SourceInstance, &task.TargetInstance, &task.OperationID, &task.DesiredState, &task.Reason, &task.Phase, &task.Permanent, &task.Automatic, &task.Sent, &task.Attempts, &cipher)
+	if err != nil || len(cipher) == 0 {
+		return task, err
+	}
+	raw, err := s.open(cipher)
+	if err != nil {
+		return task, err
+	}
+	task.Credentials = &ImageCredentials{}
+	err = json.Unmarshal([]byte(raw), task.Credentials)
+	return task, err
+}
+
+func (s *Store) recoverImageTasks() error {
+	_, err := s.db.Exec(`UPDATE image_tasks SET state='retry_wait',claim_generation=claim_generation+1,next_retry_at=?,updated_at=? WHERE state='running'`,
+		time.Now().UnixMilli(), time.Now().UnixMilli())
+	return err
+}
+
+func (s *Store) ClaimImageTask(ctx context.Context, lane string) (*ImageTask, error) {
+	if lane != "login" && lane != "control" {
+		return nil, ErrImageInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil || !cfg.Configured {
+		return nil, err
+	}
+	now := time.Now().UnixMilli()
+	task, err := s.scanImageTask(tx.QueryRowContext(ctx, `SELECT `+imageTaskColumns+` FROM image_tasks t JOIN image_bindings b ON b.id=t.binding_id
+ WHERE b.source_instance=? AND b.target_instance=? AND b.managed_revision=t.managed_revision
+ AND t.state IN ('queued','retry_wait') AND (t.next_retry_at IS NULL OR t.next_retry_at<=?)
+ AND ((? AND t.phase='login') OR (? AND t.phase<>'login'))
+ AND (t.automatic=0 OR t.desired_state<>'active' OR t.sent=1 OR ?)
+ ORDER BY CASE t.desired_state WHEN 'removed' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,coalesce(t.next_retry_at,0),t.id LIMIT 1`,
+		cfg.Source, cfg.Target, now, lane == "login", lane == "control", cfg.Enabled && imagePausedReason(cfg) == ""))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='running',claim_generation=claim_generation+1,next_retry_at=NULL,updated_at=? WHERE id=?`, now, task.ID); err != nil {
+		return nil, err
+	}
+	task.ClaimGeneration++
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &task, nil
+}
+
+func (s *Store) checkImageTaskTx(ctx context.Context, tx *sql.Tx, task ImageTask, activeWrite bool) error {
+	var found bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM image_tasks t JOIN image_bindings b ON b.id=t.binding_id
+ WHERE t.id=? AND t.operation_id=? AND t.state='running' AND t.claim_generation=? AND t.phase=?
+ AND b.id=? AND b.managed_revision=t.managed_revision AND t.managed_revision=?)`, task.ID, task.OperationID, task.ClaimGeneration, task.Phase, task.BindingID, task.ManagedRevision).Scan(&found)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrImageStale
+	}
+	if task.DesiredState != "active" {
+		return nil
+	}
+	a, err := imageSourceFor(ctx, tx, task.AccountID, false)
+	if err != nil {
+		return err
+	}
+	if a.Version != task.SourceVersion {
+		return ErrImageStale
+	}
+	// Review tasks exist precisely because the current source observation is
+	// unknown or conflicting. They must be able to launch the existing plan
+	// confirmation flow before Free eligibility is restored.
+	if task.Phase != "review" && !a.eligible() {
+		return ErrImageStale
+	}
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !cfg.Configured || cfg.Source != task.SourceInstance || cfg.Target != task.TargetInstance {
+		return ErrImageUnconfigured
+	}
+	if activeWrite && task.Automatic && (!cfg.Enabled || imagePausedReason(cfg) != "") {
+		return ErrImagePaused
+	}
+	return nil
+}
+
+func (s *Store) CheckImageTask(ctx context.Context, task ImageTask) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return s.checkImageTaskTx(ctx, tx, task, task.Phase == "login" || !task.Sent)
+}
+
+// CheckImagePointMissing fences off replays when the target has lost an
+// already accepted binding. Absence before the first receipt is expected.
+func (s *Store) CheckImagePointMissing(ctx context.Context, task ImageTask) error {
+	var accepted, active int64
+	err := s.db.QueryRowContext(ctx, `SELECT accepted_revision,active_revision FROM image_bindings WHERE id=?`, task.BindingID).Scan(&accepted, &active)
+	if errors.Is(err, sql.ErrNoRows) || accepted > 0 || active > 0 {
+		return ErrImageStale
+	}
+	return err
+}
+
+func (s *Store) MarkImageLoginStarted(ctx context.Context, task ImageTask) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.checkImageTaskTx(ctx, tx, task, true); err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET attempts=attempts+1,updated_at=? WHERE id=?`, now, task.ID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET state=CASE WHEN intent_reason='reauthorize' THEN 'recovering' ELSE 'logging_in' END,updated_at=? WHERE id=?`, now, task.BindingID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SaveImageLoginResult(ctx context.Context, task ImageTask, credentials ImageCredentials) error {
+	if task.Phase != "login" || credentials.AccessToken == "" || credentials.RefreshToken == "" || credentials.ExpectedEmail == "" {
+		return ErrImageInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.checkImageTaskTx(ctx, tx, task, false); err != nil {
+		return err
+	}
+	a, err := imageSourceFor(ctx, tx, task.AccountID, false)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(a.Email, credentials.ExpectedEmail) {
+		return ErrImageConflict
+	}
+	raw, err := json.Marshal(credentials)
+	if err != nil {
+		return err
+	}
+	cipher, err := s.seal(string(raw))
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET phase='apply',state='queued',payload_cipher=?,updated_at=? WHERE id=?`, cipher, now, task.ID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET state='delivering',updated_at=? WHERE id=?`, now, task.BindingID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) MarkImageTaskSent(ctx context.Context, task ImageTask) error {
+	if task.Phase != "apply" && task.Phase != "verify" {
+		return ErrImageInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.checkImageTaskTx(ctx, tx, task, true); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE image_tasks SET sent=1,updated_at=? WHERE id=?`, time.Now().UnixMilli(), task.ID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SettleImageTask(ctx context.Context, task ImageTask, state, reason string, next *time.Time) error {
+	switch state {
+	case "queued", "retry_wait", "review_required", "canceled":
+	default:
+		return ErrImageInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	var nextAt any
+	if next != nil {
+		nextAt = next.UnixMilli()
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE image_tasks SET phase=CASE WHEN sent=1 AND phase='apply' THEN 'verify' ELSE phase END,
+ state=?,next_retry_at=?,updated_at=?,payload_cipher=CASE WHEN ? IN ('review_required','canceled') THEN NULL ELSE payload_cipher END
+ WHERE id=? AND operation_id=? AND claim_generation=? AND state='running' AND phase=? AND EXISTS
+ (SELECT 1 FROM image_bindings b WHERE b.id=image_tasks.binding_id AND b.managed_revision=image_tasks.managed_revision)`,
+		state, nextAt, now, state, task.ID, task.OperationID, task.ClaimGeneration, task.Phase)
+	if err != nil {
+		return err
+	}
+	if count, err := res.RowsAffected(); err != nil || count != 1 {
+		if err != nil {
+			return err
+		}
+		return ErrImageStale
+	}
+	if state == "retry_wait" && task.Phase == "review" {
+		state = "review_required"
+	}
+	if state == "retry_wait" && task.Sent {
+		state = "validating"
+	}
+	if state != "queued" {
+		if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET state=?,reason=?,updated_at=?,
+ control_revision=control_revision+(CASE WHEN state<>? AND (? IN ('review_required','retry_wait') OR state IN ('review_required','retry_wait')) THEN 1 ELSE 0 END)
+ WHERE id=?`, state, reason, now, state, state, task.BindingID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func imageAuthInvalid(ob *ImageObservation, webUser string) bool {
+	if ob == nil || ob.Kind != "auth_invalid" || ob.SourceEndpoint == nil || ob.HTTPStatus == nil ||
+		strings.TrimSpace(webUser) == "" || ob.ObservedWebUserID == nil || strings.TrimSpace(*ob.ObservedWebUserID) != strings.TrimSpace(webUser) {
+		return false
+	}
+	status := *ob.HTTPStatus
+	if *ob.SourceEndpoint == "web_oauth_refresh" {
+		return ob.Stage == "refresh" && status >= 400 && status < 500 && (ob.Code == "invalid_grant" || ob.Code == "token_revoked")
+	}
+	switch *ob.SourceEndpoint {
+	case "web_me", "web_accounts", "web_conversation_init", "web_generation", "web_poll":
+		return ob.Code == "upstream_401" && status == 401 || ob.Code == "token_revoked" &&
+			(status >= 400 && status < 500 || *ob.SourceEndpoint == "web_generation" && status == 200)
+	default:
+		return false
+	}
+}
+
+func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row ImageRemoteAccount) error {
+	if row.AccountID <= 0 || row.ActiveRevision < 0 || row.ActiveRevision > row.AcceptedRevision || row.CredentialRevision < 0 {
+		return ErrImageInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if cfg.Target != target || cfg.Source != row.SourceInstance || !cfg.Configured {
+		return ErrImageConflict
+	}
+	b, err := imageBindingFor(ctx, tx, cfg, row.AccountID)
+	if err != nil || b.ID == 0 {
+		return err
+	}
+	if row.AcceptedRevision < b.AcceptedRevision || row.ActiveRevision < b.ActiveRevision || row.CredentialRevision < b.CredentialRevision {
+		return ErrImageStale
+	}
+	var receiptID, receiptCreated int64
+	var receiptAutomatic bool
+	if err = tx.QueryRowContext(ctx, `SELECT id,created_at,automatic FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id=?
+ AND desired_state=? AND permanent=? AND sent=1 AND phase IN ('apply','verify')`, b.ID, row.AcceptedRevision, row.OperationID,
+		row.DesiredState, row.Permanent).Scan(&receiptID, &receiptCreated, &receiptAutomatic); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if receiptID == 0 {
+		return ErrImageConflict
+	}
+	webUser := b.WebUserID
+	if row.WebUserID != nil {
+		observedUser := strings.TrimSpace(*row.WebUserID)
+		if observedUser == "" || webUser != "" && strings.TrimSpace(webUser) != observedUser {
+			return ErrImageConflict
+		}
+	}
+	installed := !row.TerminalBlocked && row.DesiredState == "active" && row.ActiveRevision == row.AcceptedRevision &&
+		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
+	if installed {
+		if row.WebUserID == nil || strings.TrimSpace(*row.WebUserID) == "" || row.CredentialRevision == 0 {
+			return ErrImageConflict
+		}
+		webUser = strings.TrimSpace(*row.WebUserID)
+	}
+	now := time.Now().UnixMilli()
+	raw, err := json.Marshal(row)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET remote_json=?,accepted_revision=?,active_revision=?,credential_revision=?,
+ terminal_blocked=terminal_blocked OR ?,web_user_id=? WHERE id=?`, string(raw), row.AcceptedRevision, row.ActiveRevision, row.CredentialRevision, row.TerminalBlocked, webUser, b.ID); err != nil {
+		return err
+	}
+	b.AcceptedRevision, b.ActiveRevision, b.CredentialRevision = row.AcceptedRevision, row.ActiveRevision, row.CredentialRevision
+	ob := row.Observation
+	activeObservation := ob != nil && ob.ID != "" && ob.ManagedRevision > 0 && ob.ManagedRevision == row.ActiveRevision && ob.CredentialRevision > 0 && ob.CredentialRevision == row.CredentialRevision
+	if activeObservation && row.TerminalBlocked && row.State == "removed" && ob.Kind == "official_terminal" && b.WebUserID != "" && ob.ObservedWebUserID != nil &&
+		strings.TrimSpace(*ob.ObservedWebUserID) == strings.TrimSpace(b.WebUserID) && ob.SourceEndpoint != nil && (*ob.SourceEndpoint == "web_me" || *ob.SourceEndpoint == "web_accounts") &&
+		(ob.Code == "account_deleted" || ob.Code == "account_deactivated") && ob.ID != b.ObservationID {
+		a, err := imageSourceFor(ctx, tx, row.AccountID, false)
+		if err != nil {
+			return err
+		}
+		if a.Email != "" && a.Version == b.SourceVersion && !(Account{Status: a.Status, Sub2Policy: a.Policy}).IsTerminalUnavailable() {
+			status := accountstate.OfficialStatus(ob.Code)
+			if err = recordLifecycleEventTx(ctx, tx, LifecycleEvent{AccountID: row.AccountID, Email: a.Email, Source: "official", Status: status,
+				Reason: "生图服务确认个人账号终态", Code: ob.Code, DedupeKey: "image:" + ob.ID, ObservedAt: ob.CheckedAt}); err != nil {
+				return err
+			}
+			if err = finalizeOfficialUnavailableTx(ctx, tx, row.AccountID, "生图服务确认个人账号终态", 0); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET observation_id=? WHERE id=?`, ob.ID, b.ID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+	}
+	state, reason := "", ""
+	confirmedInvalid := activeObservation && imageAuthInvalid(ob, webUser)
+	if row.AcceptedRevision == b.ManagedRevision {
+		desired, permanent := row.DesiredState, row.Permanent
+		switch {
+		case row.State == "review_required" && desired == "active" && !row.TerminalBlocked:
+			state, reason = "review_required", "plan_unconfirmed"
+			if ob != nil {
+				reason = ob.Code
+			}
+			if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='review_required',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
+ WHERE id=? AND state IN `+imageWorkStates, now, receiptID); err != nil {
+				return err
+			}
+		case row.ActiveRevision == b.ManagedRevision && (desired == "active" && !row.TerminalBlocked &&
+			(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required" && confirmedInvalid) ||
+			desired == "paused" && row.State == "paused" || desired == "removed" && row.State == "removed" && (!permanent || row.TerminalBlocked)):
+			state, reason = row.State, b.IntentReason
+			result, err := tx.ExecContext(ctx, `UPDATE image_tasks SET state='done',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
+ WHERE id=? AND state IN `+imageWorkStates, now, receiptID)
+			if err != nil {
+				return err
+			}
+			if state == "ready" || state == "quota_wait" {
+				if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET review_streak=0 WHERE id=?`, b.ID); err != nil {
+					return err
+				}
+				completed, err := result.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if completed == 1 && len(cfg.BreakerAccounts) > 0 && (cfg.BreakerOpened == nil || !receiptAutomatic && receiptCreated > cfg.BreakerOpened.UnixMilli()) {
+					cfg.BreakerReason, cfg.BreakerAccounts, cfg.BreakerWindow, cfg.BreakerOpened = "", nil, nil, nil
+					if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
+						return err
+					}
+				}
+			}
+		case desired == "active" && !row.TerminalBlocked && (row.State == "draining" || row.State == "pending_validation"):
+			state, reason = "validating", b.IntentReason
+		}
+	}
+	if row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" {
+		state, reason = "review_required", "official_terminal_unconfirmed"
+		if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='review_required',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
+ WHERE binding_id=? AND desired_state='active' AND state IN `+imageWorkStates, now, b.ID); err != nil {
+			return err
+		}
+	}
+	if state != "" {
+		if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET control_revision=control_revision+(CASE WHEN state<>? THEN 1 ELSE 0 END),
+ state=?,reason=?,updated_at=CASE WHEN state<>? OR reason<>? THEN ? ELSE updated_at END WHERE id=?`,
+			state, state, reason, state, reason, now, b.ID); err != nil {
+			return err
+		}
+	}
+	if confirmedInvalid && !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && row.State == "reauth_required" &&
+		b.ManagedRevision == row.ActiveRevision && row.AcceptedRevision == row.ActiveRevision {
+		a, err := imageSourceFor(ctx, tx, row.AccountID, false)
+		if err != nil {
+			return err
+		}
+		if a.eligible() {
+			var already bool
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM image_tasks WHERE binding_id=? AND invalid_active_revision=? AND invalid_credential_revision=?)`, b.ID, row.ActiveRevision, row.CredentialRevision).Scan(&already)
+			if err != nil {
+				return err
+			}
+			if !already {
+				_, _, err = enqueueImageTaskTx(ctx, tx, b, imageIntent{Desired: "active", Reason: "reauthorize", Version: a.Version, Automatic: true,
+					ObservationID: ob.ID, InvalidActive: row.ActiveRevision, InvalidCredential: row.CredentialRevision})
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && ob != nil && ob.ID != "" && ob.ID != b.ObservationID &&
+		row.State == "review_required" && row.AcceptedRevision == b.ManagedRevision && ob.ManagedRevision == b.ManagedRevision &&
+		ob.CredentialRevision == row.CredentialRevision {
+		switch ob.Kind {
+		case "workspace_issue", "plan_unconfirmed", "plan_paid", "identity_conflict":
+			a, err := imageSourceFor(ctx, tx, row.AccountID, false)
+			if err != nil {
+				return err
+			}
+			if a.Email != "" {
+				err = s.enqueueImageReviewTx(ctx, tx, b, a, ob.ID, ob.Code)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) enqueueImageReviewTx(ctx context.Context, tx *sql.Tx, b imageBinding, a imageSource, id, reason string) error {
+	now := time.Now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `UPDATE image_bindings SET state='review_required',reason=?,review_streak=review_streak+1,
+ observation_id=?,updated_at=?,control_revision=control_revision+1 WHERE id=?`, reason, id, now, b.ID); err != nil {
+		return err
+	}
+	if b.ReviewStreak > 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE image_tasks SET state='canceled',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
+ WHERE binding_id=? AND state IN `+imageWorkStates, now, b.ID); err != nil {
+		return err
+	}
+	op, err := newImageOperationID()
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO image_tasks(binding_id,operation_id,desired_state,reason,source_auth_version,managed_revision,automatic,state,phase,source_observation_id,created_at,updated_at)
+ VALUES(?,?,'active',?,?,?,1,'queued','review',?,?,?)`, b.ID, op, "plan_unconfirmed", a.Version, b.ManagedRevision, id, now, now)
+	return err
+}
+
+// CreateImagePlanConfirmation joins an existing local plan-confirmation queue;
+// its reserved request key lets the consumer apply the image automation switch.
+func (s *Store) CreateImagePlanConfirmation(ctx context.Context, task ImageTask) (bool, error) {
+	if task.Phase != "review" {
+		return false, ErrImageInvalid
+	}
+	key := fmt.Sprintf("image-%d-%d", task.ID, task.SourceVersion)
+	batch, _, err := s.createPlanConfirmation(ctx, key, []int64{task.AccountID}, 0, task)
+	if err != nil {
+		return false, err
+	}
+	if batch.State == "active" || batch.State == "stopping" {
+		return true, nil
+	}
+	err = s.SettleImageTask(ctx, task, "review_required", "plan_review_completed", nil)
+	if errors.Is(err, ErrImageStale) {
+		return false, nil
+	}
+	return false, err
+}

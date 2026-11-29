@@ -128,3 +128,9 @@ func elapsedMilliseconds(duration time.Duration) int64 {
 	}
 	return duration.Milliseconds()
 }
+
+// ReportProgress publishes an operation-level message between browser runs.
+func ReportProgress(ctx context.Context, stage, message string) {
+	ctx = startProgress(ctx)
+	emitProgress(ctx, stage, message)
+}

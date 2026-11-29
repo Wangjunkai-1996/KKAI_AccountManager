@@ -750,7 +750,7 @@ func TestParseOAuthIdentityUsesAccessTokenExpiryAndIDClaims(t *testing.T) {
 	if identity.Email != "user@example.com" || identity.ChatGPTAccountID != "acct_123" || identity.OrganizationID != "org_default" || identity.PlanType != "plus" {
 		t.Fatalf("unexpected identity: %+v", identity)
 	}
-	if identity.ExpiresAt != 2100000000 {
+	if identity.ExpiresAt != 2100000000 || identity.AccessTokenExpiresAt == nil || *identity.AccessTokenExpiresAt != 2100000000 {
 		t.Fatalf("expiry = %d, want access-token exp 2100000000", identity.ExpiresAt)
 	}
 }
@@ -764,7 +764,7 @@ func TestParseOAuthIdentityFallsBackToIDTokenExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseOAuthIdentity() error = %v", err)
 	}
-	if identity.ExpiresAt != 2000000000 {
+	if identity.ExpiresAt != 2000000000 || identity.AccessTokenExpiresAt != nil {
 		t.Fatalf("expiry = %d, want ID-token fallback 2000000000", identity.ExpiresAt)
 	}
 }

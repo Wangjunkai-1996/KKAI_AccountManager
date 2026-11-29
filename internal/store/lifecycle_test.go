@@ -48,7 +48,7 @@ func TestOfficialLifecycleEventAndAccountTombstoneAreRetained(t *testing.T) {
 	}
 }
 
-func TestPaymentRequiredIsOfficialDeactivation(t *testing.T) {
+func TestWorkspaceAvailabilityPaymentRequiredRetainsCredentials(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 	account, err := s.UpsertCredentials(ctx, Credentials{Email: "payment-required@example.test", Password: "pw"})
@@ -64,7 +64,7 @@ func TestPaymentRequiredIsOfficialDeactivation(t *testing.T) {
 	}
 	attempt.Release()
 	got, err := s.GetAccountByID(ctx, account.ID)
-	if err != nil || got.Status != "deactivated" || got.Sub2Policy != Sub2PolicyOfficialUnavailable {
+	if err != nil || got.Status != "failed" || got.Sub2Policy != Sub2PolicyUnknown {
 		t.Fatalf("payment-required account = %+v, err=%v", got, err)
 	}
 }

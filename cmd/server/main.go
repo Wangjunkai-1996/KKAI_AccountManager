@@ -34,6 +34,12 @@ var indexHTML string
 //go:embed client.js
 var clientJS string
 
+//go:embed free-accounts.js
+var freeAccountsJS string
+
+//go:embed free-image-supply.js
+var freeImageSupplyJS string
+
 //go:embed account-checks.js
 var accountChecksJS string
 
@@ -142,6 +148,10 @@ func main() {
 
 func runServer() error {
 	flag.Parse()
+	admin, err := loadAdminAuth(os.Getenv("OPENAI_LOGIN_ADMIN_CONFIG"))
+	if err != nil {
+		return err
+	}
 	if *maxConcurrent < 1 || *maxConcurrent > 10 {
 		return errors.New("最大并发数必须在 1 到 10 之间")
 	}
@@ -187,37 +197,63 @@ func runServer() error {
 	accountRecoveryService = recoveryService
 	recoveryService.Start()
 	defer recoveryService.Stop()
+	imageService, err := newImageSupplyService(loginHistory, service)
+	if err != nil {
+		return err
+	}
+	imageService.Start()
+	defer imageService.Stop()
+	confirmationService := newPlanConfirmationService(loginHistory, recoveryService)
+	confirmationService.Start()
+	defer confirmationService.Stop()
 	deliveryService = newAccountDeliveryService(loginHistory, sub2Importer, recoveryService)
 	deliveryService.Start()
 	defer deliveryService.Stop()
 	accountChecker.Start()
 	defer accountChecker.Stop()
 
-	// 设置路由
-	http.HandleFunc("/", serveIndex)
-	http.HandleFunc("/api/client.js", serveClientJS)
-	http.HandleFunc("/api/account-checks.js", func(w http.ResponseWriter, r *http.Request) {
+	// All application routes share the same administrator authentication boundary.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", serveIndex)
+	mux.HandleFunc("/api/client.js", serveClientJS)
+	mux.HandleFunc("/api/account-checks.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = io.WriteString(w, accountChecksJS)
 	})
-	http.HandleFunc("/api/account-checks", corsMiddleware(accountChecker.handleCollection))
-	http.HandleFunc("/api/account-checks/", corsMiddleware(accountChecker.handleAction))
-	http.HandleFunc("/api/login", corsMiddleware(handleLogin(service)))
-	http.HandleFunc("/api/login/stream", corsMiddleware(handleLoginStream(service)))
-	http.HandleFunc("/api/proxy-check", corsMiddleware(handleProxyCheck(service)))
-	http.HandleFunc("/api/history/login", corsMiddleware(handleHistoryLogin(service)))
-	http.HandleFunc("/api/history/usage", corsMiddleware(sub2Importer.handleRecentAccountCosts))
-	http.HandleFunc("/api/history/", corsMiddleware(handleHistoryDelete()))
-	http.HandleFunc("/api/history", corsMiddleware(handleHistory()))
-	http.HandleFunc("/api/sub2/import-settings", corsMiddleware(sub2Importer.handleImportSettings))
-	http.HandleFunc("/api/account-deliveries/", corsMiddleware(deliveryService.handleAction))
-	http.HandleFunc("/api/sub2/import", corsMiddleware(sub2Importer.handleImport))
-	http.HandleFunc("/api/sub2/import/", corsMiddleware(sub2Importer.handleAction))
-	http.HandleFunc("/api/account-recovery", corsMiddleware(recoveryService.handleCollection))
-	http.HandleFunc("/api/account-recovery/", corsMiddleware(recoveryService.handleAction))
-	http.HandleFunc("/health", handleHealth)
-	http.HandleFunc("/ready", handleReadiness)
+	mux.HandleFunc("/api/free-image-supply.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.WriteString(w, freeImageSupplyJS)
+	})
+	mux.HandleFunc("/api/free-accounts.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.WriteString(w, freeAccountsJS)
+	})
+	mux.HandleFunc("/api/free-accounts", corsMiddleware(confirmationService.handleFreeAccounts))
+	mux.HandleFunc("/api/image-supply/settings", corsMiddleware(imageService.handleSettings))
+	mux.HandleFunc("/api/image-supply/accounts", corsMiddleware(imageService.handleAccounts))
+	mux.HandleFunc("/api/image-supply/actions", corsMiddleware(imageService.handleActions))
+	mux.HandleFunc("/api/plan-confirmations", corsMiddleware(confirmationService.handleCollection))
+	mux.HandleFunc("/api/plan-confirmations/", corsMiddleware(confirmationService.handleAction))
+	mux.HandleFunc("/api/account-checks", corsMiddleware(accountChecker.handleCollection))
+	mux.HandleFunc("/api/account-checks/", corsMiddleware(accountChecker.handleAction))
+	mux.HandleFunc("/api/login", corsMiddleware(handleLogin(service)))
+	mux.HandleFunc("/api/login/stream", corsMiddleware(handleLoginStream(service)))
+	mux.HandleFunc("/api/proxy-check", corsMiddleware(handleProxyCheck(service)))
+	mux.HandleFunc("/api/history/login", corsMiddleware(handleHistoryLogin(service)))
+	mux.HandleFunc("/api/history/usage", corsMiddleware(sub2Importer.handleRecentAccountCosts))
+	mux.HandleFunc("/api/history/", corsMiddleware(handleHistoryDelete()))
+	mux.HandleFunc("/api/history", corsMiddleware(handleHistory()))
+	mux.HandleFunc("/api/sub2/import-settings", corsMiddleware(sub2Importer.handleImportSettings))
+	mux.HandleFunc("/api/account-deliveries/", corsMiddleware(deliveryService.handleAction))
+	mux.HandleFunc("/api/sub2/import", corsMiddleware(sub2Importer.handleImport))
+	mux.HandleFunc("/api/sub2/import/", corsMiddleware(sub2Importer.handleAction))
+	mux.HandleFunc("/api/account-recovery", corsMiddleware(recoveryService.handleCollection))
+	mux.HandleFunc("/api/account-recovery/", corsMiddleware(recoveryService.handleAction))
+	mux.HandleFunc("/health", handleHealth)
+	mux.HandleFunc("/ready", handleReadiness)
 
 	addr := net.JoinHostPort(*bindAddress, *port)
 	pageURL := "http://" + addr
@@ -237,7 +273,7 @@ func runServer() error {
 		}()
 	}
 
-	server := newHTTPServer(addr, nil)
+	server := newHTTPServer(addr, admin.wrap(mux))
 	requestCtx, cancelRequests := context.WithCancel(context.Background())
 	defer cancelRequests()
 	server.BaseContext = func(net.Listener) context.Context { return requestCtx }

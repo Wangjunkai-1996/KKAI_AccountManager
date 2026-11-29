@@ -133,6 +133,8 @@ func scanAccountDelivery(row scanner) (AccountDelivery, error) {
 		}
 		return AccountDelivery{}, err
 	}
+	// Missing modes in frozen pre-upgrade tasks mean the former full default.
+	delivery.Options.FingerprintMode = "full"
 	if err := json.Unmarshal([]byte(options), &delivery.Options); err != nil {
 		return delivery, err
 	}

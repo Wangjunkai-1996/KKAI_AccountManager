@@ -15,18 +15,27 @@ import (
 )
 
 type DeliveryOptions struct {
-	GroupIDs       []int64 `json:"group_ids"`
-	EgressRouteIDs []int64 `json:"egress_route_ids,omitempty"`
-	Priority       int     `json:"priority"`
-	Concurrency    int     `json:"concurrency"`
-	Merchant       string  `json:"merchant,omitempty"`
-	Deadline       string  `json:"deadline,omitempty"`
+	FingerprintMode string  `json:"fingerprint_mode"`
+	GroupIDs        []int64 `json:"group_ids"`
+	EgressRouteIDs  []int64 `json:"egress_route_ids,omitempty"`
+	Priority        int     `json:"priority"`
+	Concurrency     int     `json:"concurrency"`
+	Merchant        string  `json:"merchant,omitempty"`
+	Deadline        string  `json:"deadline,omitempty"`
 }
 
 func DefaultDeliveryOptions() DeliveryOptions {
-	return DeliveryOptions{GroupIDs: []int64{}, Priority: 1, Concurrency: 3}
+	return DeliveryOptions{FingerprintMode: "device", GroupIDs: []int64{}, Priority: 1, Concurrency: 3}
 }
 func (o *DeliveryOptions) Validate() error {
+	if o.FingerprintMode == "" {
+		o.FingerprintMode = "device"
+	}
+	switch o.FingerprintMode {
+	case "off", "device", "session", "full":
+	default:
+		return errors.New("指纹收敛模式无效")
+	}
 	o.Merchant = strings.TrimSpace(o.Merchant)
 	o.Deadline = strings.TrimSpace(o.Deadline)
 	if utf8.RuneCountInString(o.Merchant) > 32 || strings.ContainsFunc(o.Merchant, unicode.IsControl) {

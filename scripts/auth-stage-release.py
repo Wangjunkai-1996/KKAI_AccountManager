@@ -16,10 +16,13 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from auth_ops import admin_config, open_local, verify_admin_boundary
 
 
 ROOT = Path("/opt/openai-login")
@@ -43,7 +46,7 @@ def digest(path: Path) -> str:
 
 
 def get_json(url: str, port: int, *, timeout=5):
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}{url}", timeout=timeout) as r:
+    with open_local(f"http://127.0.0.1:{port}{url}", timeout=timeout) as r:
         return r.status, json.loads(r.read())
 
 
@@ -137,6 +140,7 @@ def launch(release: Path, db: Path, key: Path, port: int, log: Path):
     env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/var/lib/openai-login", "OPENAI_LOGIN_DB": str(db),
+        "OPENAI_LOGIN_ADMIN_CONFIG": os.environ["OPENAI_LOGIN_ADMIN_CONFIG"],
         "OPENAI_LOGIN_KEY": str(key), "PLAYWRIGHT_NODEJS_PATH": str(release / "node"),
         "PLAYWRIGHT_DRIVER_PATH": str(release / "driver"), "OPENAI_LOGIN_PROXY": "",
         "SUB2API_BASE_URL": "", "SUB2API_ADMIN_API_KEY": "", "AUTH_INSTANCE_ID": "default",
@@ -156,17 +160,81 @@ def integrity(path: Path):
         return db.execute("PRAGMA integrity_check").fetchone()[0]
 
 
-def prepare_candidate(source: Path, target: Path, key_source: Path, key_target: Path):
+def backup_database(source: Path, target: Path):
     source_db = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
     target_db = sqlite3.connect(target)
     try:
         source_db.backup(target_db)
     finally:
         source_db.close(); target_db.close()
+
+
+def candidate_migration_receipt(target: Path):
+    migration_id = "workspace-reclassification-v1"
+    with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_reclassification_runs'").fetchone()
+        if not exists:
+            return None
+        row = db.execute("""SELECT preview_sha256,backup_sha256,receipt_json FROM workspace_reclassification_runs
+                            WHERE migration_id=?""", (migration_id,)).fetchone()
+    if not row:
+        return None
+    report = json.loads(row[2])
+    if (report.get("migration_id") != migration_id or report.get("format_version") != 1
+            or (report.get("preview_sha256"), report.get("backup_sha256")) != row[:2]
+            or not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in row[:2])):
+        raise RuntimeError("candidate database contains an invalid migration receipt")
+    counts = report.get("counts", {})
+    names = ("correct", "locked", "isolate_bindings")
+    if not all(type(counts.get(name)) is int and counts[name] >= 0 for name in names):
+        raise RuntimeError("candidate database contains invalid migration counts")
+    return {"migration_id": migration_id, "preview_sha256": row[0], "backup_sha256": row[1],
+            "counts": {name: counts[name] for name in names}}
+
+
+def rehearse_workspace_migration(target: Path, script: Path):
+    report = candidate_migration_receipt(target)
+    mode = "already_applied"
+    if report is None:
+        mode = "rehearsed"
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix="migration-") as folder:
+            root = Path(folder)
+            preview, backup, receipt = root / "preview.json", root / "before.db", root / "receipt.json"
+            cmd = [sys.executable, "-B", str(script), "--db", str(target)]
+            call(cmd + ["--preview", str(preview)])
+            call(cmd + ["--apply", str(preview), "--backup", str(backup), "--receipt", str(receipt)])
+            report = candidate_migration_receipt(target)
+            written_receipt = json.loads(receipt.read_text())
+            if (report is None or report["backup_sha256"] != digest(backup)
+                    or report["preview_sha256"] != json.loads(preview.read_text())["preview_sha256"]
+                    or any(written_receipt.get(key) != value for key, value in report.items())):
+                raise RuntimeError("candidate migration receipt does not match its preview and backup")
+    return {**report, "mode": mode, "script_sha256": digest(script)}
+
+
+def stop_candidate_plan_confirmations(db, now):
+    tables = {row[0] for row in db.execute("""SELECT name FROM sqlite_master WHERE type='table'
+              AND name IN ('plan_confirmation_batches','plan_confirmation_items')""")}
+    if not tables:
+        return
+    if len(tables) != 2:
+        raise RuntimeError("candidate plan confirmation schema is incomplete")
+    db.execute("""UPDATE plan_confirmation_items SET state='canceled',reason_code='candidate_stage',
+                  next_retry_at=NULL,updated_at=?,finished_at=? WHERE disposition='accepted'
+                  AND state IN ('queued','running','retry_wait')""", (now, now))
+    db.execute("""UPDATE plan_confirmation_batches SET state='stopped',finished_at=?
+                  WHERE state IN ('active','stopping')""", (now,))
+
+
+def prepare_candidate(source: Path, target: Path, key_source: Path, key_target: Path, workspace_migration: Path):
+    backup_database(source, target)
     shutil.copy2(key_source, key_target)
+    migration = rehearse_workspace_migration(target, workspace_migration)
     now = int(time.time() * 1000)
     with sqlite3.connect(target) as db:
-        db.execute("UPDATE recovery_settings SET enabled=0 WHERE id=1")
+        db.execute("""INSERT INTO recovery_settings(id,enabled) VALUES(1,0)
+                      ON CONFLICT(id) DO UPDATE SET enabled=0""")
+        stop_candidate_plan_confirmations(db, now)
         try:
             db.execute("UPDATE login_attempts SET status='interrupted',finished_at=? WHERE status='running'", (now,))
             db.execute("UPDATE accounts SET status='interrupted',updated_at=? WHERE status='running'", (now,))
@@ -194,6 +262,7 @@ def prepare_candidate(source: Path, target: Path, key_source: Path, key_target: 
         db.commit()
     if integrity(target) != "ok":
         raise RuntimeError(f"candidate integrity check failed: {target}")
+    return migration
 
 
 def main():
@@ -202,7 +271,9 @@ def main():
     p.add_argument("--binary", required=True)
     p.add_argument("--smoke", required=True)
     p.add_argument("--verify", required=True)
+    p.add_argument("--workspace-migration", type=Path, default=Path(__file__).with_name("auth-reclassify-workspace-events.py"))
     args = p.parse_args()
+    admin_config()
     if os.geteuid() != 0:
         raise SystemExit("stage must run as root")
     release_id = args.release_id
@@ -215,6 +286,8 @@ def main():
         raise SystemExit(f"release already exists: {release_id}")
     if not current.is_dir() or not DB.is_file() or not KEY.is_file():
         raise SystemExit("current release or production database is missing")
+    if not args.workspace_migration.is_file():
+        raise SystemExit("workspace migration script is missing")
     for supplied in (Path(args.binary), Path(args.smoke), Path(args.verify)):
         if not supplied.is_file() or not os.access(supplied, os.X_OK):
             raise SystemExit(f"executable is missing: {supplied}")
@@ -226,12 +299,14 @@ def main():
         shutil.copy2(args.binary, release / "openai-login-web")
         shutil.copy2(args.smoke, release / "kkai-auth-login-smoke")
         shutil.copy2(args.verify, release / "verify-runtime.sh")
+        migration_script = release / "auth-reclassify-workspace-events.py"
+        shutil.copyfile(args.workspace_migration, migration_script)
         shutil.copy2(current / "node", release / "node")
         shutil.copytree(current / "driver", release / "driver")
         account = pwd.getpwnam(SERVICE)
         copy_tree_permissions(release)
         cdb, ckey = candidate / "accounts.db", candidate / "accounts.key"
-        prepare_candidate(DB, cdb, KEY, ckey)
+        workspace_migration = prepare_candidate(DB, cdb, KEY, ckey, migration_script)
         os.chown(candidate, account.pw_uid, account.pw_gid)
         for sidecar in candidate.glob("accounts.db*"):
             os.chown(sidecar, account.pw_uid, account.pw_gid)
@@ -261,7 +336,7 @@ def main():
         compat = candidate / "compat"
         compat.mkdir(mode=0o700)
         compat_db, compat_key = compat / "accounts.db", compat / "accounts.key"
-        shutil.copy2(cdb, compat_db); shutil.copy2(ckey, compat_key)
+        backup_database(cdb, compat_db); shutil.copy2(ckey, compat_key)
         os.chown(compat, account.pw_uid, account.pw_gid); os.chown(compat_db, account.pw_uid, account.pw_gid); os.chown(compat_key, account.pw_uid, account.pw_gid)
         old_proc, old_handle = launch(current, compat_db, compat_key, 28083, compat / "compat.log")
         try:
@@ -274,11 +349,11 @@ def main():
 
         static = {}
         for route in ("/", "/api/client.js"):
-            with urllib.request.urlopen(f"http://127.0.0.1:28082{route}", timeout=10) as response:
+            with open_local(f"http://127.0.0.1:28082{route}", timeout=10) as response:
                 static[route] = {"status": response.status, "sha256": hashlib.sha256(response.read()).hexdigest()}
         evidence = {"release_id": release_id, "rollback_release": str(current), "binary_sha256": digest(release / "openai-login-web"),
-                    "ready": ready, "health": health, "recovery_settings": settings, "candidate_database_integrity": integrity(cdb),
-                    "candidate_runtime": candidate_runtime, "rollback_runtime": old_runtime,
+                    "admin_guard": verify_admin_boundary(28082), "ready": ready, "health": health, "recovery_settings": settings, "candidate_database_integrity": integrity(cdb),
+                    "candidate_runtime": candidate_runtime, "rollback_runtime": old_runtime, "workspace_migration": workspace_migration,
                     "rollback_compatibility": {"ready": old_ready, "health": old_health}, "static_sha256": static,
                     "candidate_pid": pid}
         (release / "CANDIDATE_ACCEPTANCE.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

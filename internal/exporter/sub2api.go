@@ -109,7 +109,7 @@ func GenerateSub2APIJson(results []*AccountResult) *Sub2APIData {
 				Email:                result.Email,
 				DisplayName:          displayName,
 				OpenAIPassthrough:    false,
-				CodexFingerprintMode: "full",
+				CodexFingerprintMode: "device",
 				Recovery: Sub2APIRecovery{
 					Email:         result.Email,
 					LoginPassword: result.Password,

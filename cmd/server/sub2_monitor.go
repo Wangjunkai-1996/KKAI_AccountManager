@@ -315,6 +315,11 @@ func (s *sub2RecoveryService) retryDueRecoveries() {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
+	if s.autoRecovery.Load() {
+		if err := s.store.ResumePendingWorkspaceRecoveries(ctx); err != nil {
+			return
+		}
+	}
 	tasks, err := s.store.ListLatestAccountRecoveryTasksForDestination(ctx, s.sub2.destinationKey)
 	if err != nil {
 		if s.ctx.Err() == nil && !retryStorageRead(s.ctx, err) {
@@ -325,6 +330,9 @@ func (s *sub2RecoveryService) retryDueRecoveries() {
 	for _, task := range tasks {
 		if ctx.Err() != nil || s.paused.Load() {
 			return
+		}
+		if task.ErrorCode == "workspace_review_pending" {
+			continue
 		}
 		if task.Purpose != "delivery" && !s.autoRecovery.Load() {
 			continue

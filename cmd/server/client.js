@@ -1,3 +1,30 @@
+// Session expiry never replays an operation. The user returns through the
+// login form and checks durable account history before starting more work.
+let adminSessionExpired = false;
+async function adminFetch(url, options) {
+    if (adminSessionExpired) throw new Error('登录已过期，请重新登录管理页面');
+    const response = await fetch(url, options);
+    if (response.status === 401) {
+        const payload = await response.clone().json().catch(() => ({}));
+        if (payload.code === 'admin_auth_required') {
+            adminSessionExpired = true;
+            loginBatchController?.abort();
+            clearHistoryCredentials();
+            document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+            const banner = document.getElementById('adminSessionExpired');
+            banner.hidden = false;
+            document.querySelector('.tab-shell')?.setAttribute('inert', '');
+            banner.querySelector('a')?.focus();
+        }
+    }
+    return response;
+}
+window.adminFetch = adminFetch;
+
+function viewingFreeAccounts() {
+    return location.hash === '#free-accounts';
+}
+
 // Shared navigation for mouse, keyboard, deep links and account actions.
 (function () {
     const tabBtns = [...document.querySelectorAll('.tab-btn[data-tab]')].filter(btn => !btn.hidden);
@@ -7,7 +34,7 @@
         if (name === 'checks') name = 'history';
         const target = tabBtns.find(btn => btn.dataset.tab === name);
         if (!target) return;
-        const changed = currentTab !== name;
+        const changed = currentTab !== name || updateHash && viewingFreeAccounts();
         const previousPanel = tabPanels.find(panel => panel.dataset.tab === currentTab);
         const moveFocus = focus || changed && (previousPanel?.contains(document.activeElement) ||
             document.getElementById('historyActionBar').contains(document.activeElement));
@@ -44,7 +71,9 @@
     });
     function followHash() {
         const panel = tabPanels.find(panel => `#${panel.id}` === location.hash);
-        select(location.hash === '#accountChecksPanel' ? 'history' : panel?.dataset.tab || 'login', { updateHash: false });
+        select(viewingFreeAccounts() || location.hash === '#accountChecksPanel' ? 'history' : panel?.dataset.tab || 'login', { updateHash: false });
+        document.getElementById('historyMain').hidden = viewingFreeAccounts();
+        document.getElementById('freePanel').hidden = !viewingFreeAccounts();
     }
     window.AuthTabs = { select };
     window.addEventListener('hashchange', followHash);
@@ -56,7 +85,7 @@
 const historyActionBar = document.getElementById('historyActionBar');
 function updateActionBar(selectedCount, hadFocus = historyActionBar.contains(document.activeElement)) {
     const inHistory = document.getElementById('panel-history').classList.contains('active');
-    const hide = selectedCount === 0 || !inHistory;
+    const hide = selectedCount === 0 || !inHistory || viewingFreeAccounts();
     const restoreFocus = hide && inHistory && hadFocus;
     historyActionBar.hidden = hide;
     if (restoreFocus) (historySelectAll.disabled ? document.getElementById('tab-history') : historySelectAll).focus();
@@ -87,6 +116,8 @@ const deliveryEgressRoutes = document.getElementById('deliveryEgressRoutes');
 const deliveryEgressHint = document.getElementById('deliveryEgressHint');
 const deliveryPriority = document.getElementById('deliveryPriority');
 const deliveryConcurrency = document.getElementById('deliveryConcurrency');
+const deliveryFingerprintMode = document.getElementById('deliveryFingerprintMode');
+const fingerprintModeNames = {device: '仅设备', session: '设备与会话', full: '完全收敛', off: '关闭'};
 const deliverySaveDefault = document.getElementById('deliverySaveDefault');
 const credentialsDialog = document.getElementById('credentialsDialog');
 const credentialsForm = document.getElementById('credentialsForm');
@@ -231,6 +262,7 @@ let pendingDeliveryOptions = null;
 let deliveryOptionsSaving = false;
 let selectedEgressRouteIDs = [];
 let credentialsAccountID = '';
+let credentialsLocalOnly = false;
 let credentialsTrigger = null;
 let credentialsSaving = false;
 let autoDeliveryConfigured = null;
@@ -305,7 +337,7 @@ const stageProgressOrder = ['queued', 'configuration', 'browser', 'authorize', '
 const stageNames = {queued:'排队', browser:'启动浏览器', authorize:'打开授权页', email:'邮箱验证', phone:'手机验证',
     password:'密码验证', oauth:'等待登录确认', mfa:'二次验证', consent:'确认授权', token:'获取令牌',
     identity:'账号身份', proxy:'连接代理', challenge:'浏览器验证', configuration:'配置',
-    retry_wait:'等待重试', complete:'完成', unknown:'登录'};
+    plan_retry:'等待套餐同步', retry_wait:'等待重试', complete:'完成', unknown:'登录'};
 
 accountsInput.addEventListener('input', () => {
     renderAccountPreflight();
@@ -608,11 +640,31 @@ document.addEventListener('keydown', event => {
 });
 
 renderAccountPreflight();
-loadHistory();
-loadServerCapabilities();
-loadDeliverySettings();
-loadRecoverySettings();
-scheduleHistoryRefresh();
+function initializeAccountPage() {
+    loadHistory();
+    loadServerCapabilities();
+    loadDeliverySettings();
+    loadRecoverySettings();
+    scheduleHistoryRefresh();
+}
+let accountPageInitialized = !viewingFreeAccounts();
+if (accountPageInitialized) initializeAccountPage();
+function changeAccountSubview() {
+    const free = viewingFreeAccounts();
+    document.getElementById('historyMain').hidden = free;
+    document.getElementById('freePanel').hidden = !free;
+    updateActionBar(historySelectedIDs.size);
+    if (free) {
+        closeHistoryDetails();
+        closeHistoryRecoveryPopover();
+    } else if (!accountPageInitialized) {
+        accountPageInitialized = true;
+        initializeAccountPage();
+    }
+}
+window.addEventListener('hashchange', changeAccountSubview);
+window.addEventListener('popstate', changeAccountSubview);
+document.addEventListener('auth-tab-changed', changeAccountSubview);
 
 startBtn.addEventListener('click', async () => {
     if (processing || historyBatchRunning || startBatchInFlight) return;
@@ -697,6 +749,7 @@ function canRetryLogin(account) {
 }
 
 async function loadHistory() {
+    if (viewingFreeAccounts()) return;
     if (historyLoading) {
         historyRefreshRequested = true;
         return historyLoadPromise;
@@ -707,7 +760,7 @@ async function loadHistory() {
             do {
                 historyRefreshRequested = false;
                 await loadHistorySnapshot();
-            } while (historyRefreshRequested);
+            } while (historyRefreshRequested && !viewingFreeAccounts());
         } finally {
             historyLoading = false;
             historyLoadPromise = null;
@@ -727,8 +780,9 @@ async function loadHistorySnapshot() {
     historyRefreshStatus.textContent = '正在加载…';
     renderHistory();
     try {
-        const response = await fetch('/api/history', { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(15000) });
+        const response = await adminFetch('/api/history', { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(15000) });
         const payload = await response.json().catch(() => ({}));
+        if (viewingFreeAccounts()) return;
         if (!response.ok) throw new Error(payload.message || `历史请求失败（HTTP ${response.status}）`);
         historySub2Configured = payload.sub2_configured !== false;
         if (typeof payload.sub2_configured === 'boolean') {
@@ -814,7 +868,7 @@ function historyRefreshDelay() {
 }
 
 async function pollHistory() {
-    if (document.hidden || historyLoading || historyRefreshPolling || (processing && !accounts.some(account => account.status === 'success' && account.autoDeliver)) || historyBatchRunning || Date.now() < historyRefreshAt) return;
+    if (viewingFreeAccounts() || document.hidden || historyLoading || historyRefreshPolling || (processing && !accounts.some(account => account.status === 'success' && account.autoDeliver)) || historyBatchRunning || Date.now() < historyRefreshAt) return;
     historyRefreshPolling = true;
     try {
         await loadRecoverySettings();
@@ -858,7 +912,7 @@ async function loadRecoverySettings() {
     recoverySettingsLoading = true;
     autoRecoveryToggle.disabled = true;
     try {
-        const response = await fetch('/api/account-recovery/settings', {
+        const response = await adminFetch('/api/account-recovery/settings', {
             headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(10000)
         });
         const payload = await response.json().catch(() => ({}));
@@ -879,7 +933,7 @@ async function updateRecoverySetting(enabled) {
     autoRecoveryToggle.disabled = true;
     if (autoRecoveryStatus) autoRecoveryStatus.textContent = '保存中…';
     try {
-        const response = await fetch('/api/account-recovery/settings', {
+        const response = await adminFetch('/api/account-recovery/settings', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
             body: JSON.stringify({ auto_recovery_enabled: enabled }),
@@ -902,7 +956,7 @@ async function updateRecoverySetting(enabled) {
 
 async function loadServerCapabilities() {
     try {
-        const response = await fetch('/health', { headers: { 'Accept': 'application/json' }, cache: 'no-store' });
+        const response = await adminFetch('/health', { headers: { 'Accept': 'application/json' }, cache: 'no-store' });
         const payload = await response.json().catch(() => ({}));
         const limit = Number(payload.max_concurrent);
         if (!response.ok || !Number.isInteger(limit) || limit < 1) return;
@@ -936,6 +990,7 @@ function copyDeliveryOptions(options) {
     const merchant = normalizeDeliveryValue(options.merchant);
     const deadline = normalizeDeliveryValue(options.deadline);
     return {
+        fingerprint_mode: options.fingerprint_mode || 'device',
         group_ids: [...(options.group_ids || [])], priority: Number(options.priority), concurrency: Number(options.concurrency),
         ...((options.egress_route_ids || []).length ? { egress_route_ids: [...options.egress_route_ids] } : {}),
         ...(merchant ? { merchant } : {}), ...(deadline ? { deadline } : {})
@@ -959,7 +1014,7 @@ function renderDeliveryOptionsSummary() {
     const batch = deliveryBatchOptions.merchant && deliveryBatchOptions.deadline
         ? ` · ${deliveryBatchOptions.merchant} | ${deliveryBatchOptions.deadline}` : '';
     const routes = (deliveryBatchOptions.egress_route_ids || []).map(id => deliverySettings?.egress_routes?.find(route => Number(route.id) === id)?.name || `出口 #${id}`);
-    deliveryOptionsSummary.textContent = `${names.length ? names.join('、') : '未分组'} · ${routes.length ? `出口 ${routes.join('、')}（${routes[0]} 登录）` : '默认出口'} · 优先级 ${deliveryBatchOptions.priority} · 账号并发 ${deliveryBatchOptions.concurrency}${batch}`;
+    deliveryOptionsSummary.textContent = `${names.length ? names.join('、') : '未分组'} · ${routes.length ? `出口 ${routes.join('、')}（${routes[0]} 登录）` : '默认出口'} · 优先级 ${deliveryBatchOptions.priority} · 账号并发 ${deliveryBatchOptions.concurrency} · 指纹${fingerprintModeNames[deliveryBatchOptions.fingerprint_mode || 'device']}${batch}`;
 }
 
 function renderDeliveryEgressHint() {
@@ -987,7 +1042,7 @@ async function loadDeliverySettings(initializeBatch = true) {
     if (deliverySettingsRequest) return deliverySettingsRequest;
     deliverySettingsRequest = (async () => {
         try {
-            const response = await fetch('/api/sub2/import-settings', { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
+            const response = await adminFetch('/api/sub2/import-settings', { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
             const payload = await response.json().catch(() => ({}));
             if (!response.ok || !payload.defaults) throw new Error(payload.message || `交付参数读取失败（HTTP ${response.status}）`);
             deliverySettings = payload;
@@ -1073,6 +1128,7 @@ function chooseDeliveryOptions(message = '为接下来的登录批次设置交�
         for (const id of selectedEgressRouteIDs) if (!routes.some(route => Number(route.id) === id)) routes.push({ id, name: `出口 #${id}`, eligible: false });
         deliveryEgressRoutes.innerHTML = routes.map(route => `<label class="delivery-group-option"><input type="checkbox" data-delivery-route="${Number(route.id)}" ${selectedEgressRouteIDs.includes(Number(route.id)) ? 'checked' : ''} ${selectableDeliveryEgress(route) && deliverySettings.egress_available !== false || selectedEgressRouteIDs.includes(Number(route.id)) ? '' : 'disabled'}><span>${escapeHTML(route.name || `出口 #${route.id}`)}${route.public_ip ? ` · ${escapeHTML(route.public_ip)}` : ''}${selectableDeliveryEgress(route) ? '' : ' · 不可用'}</span><strong class="delivery-primary-badge" data-egress-primary="${Number(route.id)}" ${selectedEgressRouteIDs[0] === Number(route.id) ? '' : 'hidden'}>登录使用</strong></label>`).join('');
         renderDeliveryEgressHint();
+        deliveryFingerprintMode.value = options.fingerprint_mode;
         deliveryPriority.value = String(options.priority);
         deliveryConcurrency.value = String(options.concurrency);
         deliveryMerchant.value = options.merchant || '';
@@ -1106,6 +1162,7 @@ deliveryOptionsForm.addEventListener('submit', async event => {
     if (!pendingDeliveryOptions || deliveryOptionsSaving || deliveryOptionsApply.disabled) return;
     const baseOptions = pendingDeliveryOptions.baseOptions || deliveryBatchOptions || deliverySettings?.defaults || { group_ids: [], priority: 1, concurrency: 1 };
     const options = {
+        fingerprint_mode: deliveryFingerprintMode.value,
         group_ids: deliverySettings.groups_available === false ? [...baseOptions.group_ids] : [...deliveryGroups.querySelectorAll('input:checked')].map(input => Number(input.dataset.deliveryGroup)),
         ...(selectedEgressRouteIDs.length ? { egress_route_ids: [...selectedEgressRouteIDs] } : {}),
         priority: Number(deliveryPriority.value), concurrency: Number(deliveryConcurrency.value),
@@ -1125,13 +1182,17 @@ deliveryOptionsForm.addEventListener('submit', async event => {
         deliveryOptionsStatus.classList.add('error');
         return;
     }
+    if (!Object.hasOwn(fingerprintModeNames, options.fingerprint_mode)) {
+        deliveryOptionsStatus.textContent = '请选择有效的指纹收敛模式。';
+        return;
+    }
     deliveryOptionsSaving = true;
     deliveryOptionsApply.disabled = true;
     deliveryOptionsCancel.disabled = true;
     try {
         if (pendingDeliveryOptions.persistOptions && deliverySaveDefault.checked) {
             deliveryOptionsStatus.textContent = '正在保存平台默认参数…';
-            const response = await fetch('/api/sub2/import-settings', {
+            const response = await adminFetch('/api/sub2/import-settings', {
                 method: 'PUT', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
                 body: JSON.stringify(options), signal: AbortSignal.timeout(15000)
             });
@@ -1156,10 +1217,11 @@ deliveryOptionsForm.addEventListener('submit', async event => {
     }
 });
 
-function openCredentialsEditor(id, trigger = document.activeElement) {
-    const account = historyAccounts.find(item => item.id === String(id));
+function openCredentialsEditor(id, trigger = document.activeElement, localAccount = null) {
+    const account = localAccount || historyAccounts.find(item => item.id === String(id));
     if (!account || terminalHistoryAccount(account) || credentialsSaving || historyActionsLocked()) return;
     credentialsAccountID = account.id;
+    credentialsLocalOnly = Boolean(localAccount);
     credentialsTrigger = trigger;
     credentialsPassword.value = credentialsTotp.value = '';
     credentialsClearTotp.checked = false;
@@ -1174,6 +1236,7 @@ function openCredentialsEditor(id, trigger = document.activeElement) {
 function closeCredentialsEditor() {
     if (credentialsSaving) return;
     credentialsAccountID = '';
+    credentialsLocalOnly = false;
     credentialsPassword.value = credentialsTotp.value = '';
     if (credentialsDialog.open) credentialsDialog.close();
     if (credentialsTrigger?.isConnected !== false && !credentialsTrigger?.disabled && !credentialsTrigger?.closest?.('[hidden]')) credentialsTrigger?.focus({ preventScroll: true });
@@ -1197,20 +1260,32 @@ credentialsForm.addEventListener('submit', async event => {
         return;
     }
     credentialsSaving = true;
+    const localOnly = credentialsLocalOnly;
+    if (localOnly) changes.auto_continue = false;
     credentialsSave.disabled = true;
     document.getElementById('credentialsCancel').disabled = true;
     credentialsStatus.textContent = '正在保存资料…';
     credentialsStatus.classList.remove('error');
     try {
-        const response = await fetch(`/api/history/${encodeURIComponent(credentialsAccountID)}/credentials`, {
+        const response = await adminFetch(`/api/history/${encodeURIComponent(credentialsAccountID)}/credentials`, {
             method: 'PATCH', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             body: JSON.stringify(changes), signal: AbortSignal.timeout(30000)
         });
         const payload = await response.json().catch(() => ({}));
+        if (localOnly && [404, 410].includes(response.status)) {
+            credentialsSaving = false;
+            closeCredentialsEditor();
+            document.dispatchEvent(new CustomEvent('auth-free-record-unavailable'));
+            return;
+        }
         if (!response.ok) throw new Error(payload.message || `资料保存失败（HTTP ${response.status}）`);
         historyBatchSummary = '资料已保存，请查看账号状态与处理进度。';
         credentialsSaving = false;
         closeCredentialsEditor();
+        if (localOnly) {
+            document.dispatchEvent(new CustomEvent('auth-free-credentials-saved'));
+            return;
+        }
         await loadHistory();
         historyRefreshAt = Date.now() + 5000;
     } catch (error) {
@@ -1395,6 +1470,7 @@ function renderHistoryPlanFilter() {
 function sub2AutomationBlock(account) {
     const state = account?.sub2Status || {};
     if (discardedHistoryAccount(account)) return { code: 'discarded', label: '账号已废弃', at: account.updatedAt };
+    if (state.associationStatus === 'cleanup_quarantined' || historyImportState(account) === 'cleanup_quarantined') return { code: 'cleanup_quarantined', label: '原 Sub2 绑定已隔离', at: state.checkedAt };
     if (account?.sub2Policy === 'free_local') return { code: 'free_local', label: 'Free 账号 · 仅保留在 AUTH', at: account.updatedAt };
     if (state.associationStatus === 'missing' || state.remoteMissing || historyImportState(account) === 'remote_missing') return { code: 'missing', label: 'Sub2 关联账号不存在 · 已停止自动检测和恢复', at: state.checkedAt };
     if (state.associationStatus === 'unmatched') return { code: 'unmatched', label: '未找到 Sub2 关联 · 不参与自动恢复', at: state.checkedAt };
@@ -1475,6 +1551,7 @@ function sub2StatusName(status) {
 function historyPoolState(account) {
     const state = account.sub2Status;
     const block = sub2AutomationBlock(account);
+    if (block?.code === 'cleanup_quarantined') return { kind: 'unknown', label: '原绑定待人工核对' };
     if (block) return { kind: 'absent', label: block.code === 'free_local' ? 'Free · 仅保留在 AUTH' : block.code === 'missing' ? 'Sub2 关联不存在' : '未找到 Sub2 关联' };
     if (!historySub2Configured || !historyImportsAvailable || !state.present || !state.configured || state.stale ||
         ['ambiguous', 'conflict'].includes(state.associationStatus)) return { kind: 'unknown', label: 'Sub2 待核对' };
@@ -1555,7 +1632,7 @@ async function loadHistoryRecoveryRecords(preserveContent = false) {
     if (!preserveContent) historyRecoveryPopoverBody.innerHTML = '<p class="recovery-empty" role="status">正在加载复活记录…</p>';
     positionHistoryRecoveryPopover();
     try {
-        const response = await fetch(`/api/history/${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' }, signal: controller.signal });
+        const response = await adminFetch(`/api/history/${encodeURIComponent(id)}`, { headers: { Accept: 'application/json' }, signal: controller.signal });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.message || `记录读取失败（HTTP ${response.status}）`);
         if (controller !== historyRecoveryPopoverAbort || id !== historyRecoveryPopoverID) return;
@@ -1687,7 +1764,7 @@ function recentCostHasAmount(stats) {
 }
 
 async function loadHistoryCosts(pageAccounts) {
-    if (!historySub2Configured) return;
+    if (viewingFreeAccounts() || !historySub2Configured) return;
     const requested = [], waiting = new Set();
     for (const account of pageAccounts.slice(0, 100)) {
         if (sub2AutomationBlock(account)) continue;
@@ -1702,7 +1779,7 @@ async function loadHistoryCosts(pageAccounts) {
         const promise = Promise.resolve().then(async () => {
             let stats;
             try {
-                const response = await fetch(`/api/history/usage?account_ids=${requested.map(item => encodeURIComponent(item.id)).join(',')}`, {
+                const response = await adminFetch(`/api/history/usage?account_ids=${requested.map(item => encodeURIComponent(item.id)).join(',')}`, {
                     headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(12000)
                 });
                 const payload = await response.json();
@@ -1936,7 +2013,7 @@ async function resolveGroupConflict(task, action, trigger = null) {
     if (trigger) trigger.disabled = true;
     renderHistory();
     try {
-        const response = await fetch(`/api/account-recovery/${encodeURIComponent(requestKey)}/groups`, {
+        const response = await adminFetch(`/api/account-recovery/${encodeURIComponent(requestKey)}/groups`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
             body: JSON.stringify({
@@ -2184,7 +2261,7 @@ async function checkAndRecoverHistory(id) {
     historyRecoveryNotices.delete(key);
     renderHistory();
     try {
-        const response = await fetch(action.resume ? '/api/account-recovery' : '/api/account-recovery/check', {
+        const response = await adminFetch(action.resume ? '/api/account-recovery' : '/api/account-recovery/check', {
             method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             body: JSON.stringify({ account_id: Number(key), manual_attempt: true,
                 expected_task_id: Number(previousTask?.id || 0), expected_retry_count: Number(previousTask?.retry_count || 0) }), signal: AbortSignal.timeout(30000)
@@ -2213,7 +2290,7 @@ async function retryHistoryRecheck(id, taskID) {
     historyRecoveryNotices.delete(key);
     renderHistory();
     try {
-        const response = await fetch(`/api/account-recovery/${Number(taskID)}/recheck`, {
+        const response = await adminFetch(`/api/account-recovery/${Number(taskID)}/recheck`, {
             method: 'POST', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(15000)
         });
         const payload = await response.json().catch(() => ({}));
@@ -2240,6 +2317,10 @@ function formatHistoryTime(value) {
     return escapeHTML(date.toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' }));
 }
 
+function commonHistoryAccount(account) {
+    return account.sub2Policy !== 'official_unavailable' && !discardedHistoryAccount(account);
+}
+
 function getFilteredHistoryAccounts() {
     const query = historySearchInput.value.trim().toLowerCase();
     const filter = historyStatusFilter.value;
@@ -2248,7 +2329,9 @@ function getFilteredHistoryAccounts() {
         const searchable = `${historyAccountName(account)} ${account.email} ${account.id}`.toLowerCase();
         if (!searchable.includes(query)) return false;
         if (planFilter !== 'all' && (String(account.planType || '').toLowerCase() || 'unknown') !== planFilter) return false;
+        if (filter === 'common') return commonHistoryAccount(account);
         if (filter === 'all') return true;
+        if (filter === 'deactivated' && account.sub2Policy === 'official_unavailable') return true;
         if (discardedHistoryAccount(account)) return filter === 'discarded';
         if (['attention', 'schedulable', 'working', 'unknown'].includes(filter)) return historyAccountMatches(account, filter);
         if (filter === 'available') return ['active', 'success'].includes(account.status);
@@ -2353,7 +2436,7 @@ function canReimportRemoteMissing(account) {
 }
 
 function canReloginAndDeliver(account) {
-    return !['missing', 'free_local'].includes(sub2AutomationBlock(account)?.code) && !terminalHistoryAccount(account) && !historyCheckAction(account) && historyDeliveries.get(account.id)?.requires_action === true &&
+    return !['missing', 'free_local', 'cleanup_quarantined'].includes(sub2AutomationBlock(account)?.code) && !terminalHistoryAccount(account) && !historyCheckAction(account) && historyDeliveries.get(account.id)?.requires_action === true &&
         (historyImportState(account) !== 'imported' || Boolean(historyBindingForUpdate(account)));
 }
 
@@ -2385,13 +2468,13 @@ function historyImportState(account) {
 function canImportToSub2(account) {
     if (!historySub2Configured || !historyImportsAvailable || !account || account.status !== 'active') return false;
     if (account.sub2Policy === 'free_local' || terminalHistoryAccount(account)) return false;
-    if (sub2AutomationBlock(account)?.code === 'missing' || automationStopped(account)?.code === 'login') return false;
+    if (['missing', 'cleanup_quarantined'].includes(sub2AutomationBlock(account)?.code) || automationStopped(account)?.code === 'login') return false;
     if (Object.values(historyAccountTasks(account)).some(task => task && !['completed', 'success', 'canceled'].includes(task.state) && deterministicStopReason(task))) return false;
     return !['queued', 'sending', 'confirming', 'imported', 'unknown'].includes(historyImportState(account));
 }
 
 function historyImportStateName(state) {
-    return ({ queued: '排队中', sending: '导入中', confirming: '核对中', imported: '已关联 Sub2', failed: '导入失败', unknown: '待核对', cleanup_pending: '正在清理', remote_missing: 'Sub2 关联不存在' }[state] || '未导入');
+    return ({ queued: '排队中', sending: '导入中', confirming: '核对中', imported: '已关联 Sub2', failed: '导入失败', unknown: '待核对', cleanup_pending: '正在清理', cleanup_quarantined: '原绑定已隔离', remote_missing: 'Sub2 关联不存在' }[state] || '未导入');
 }
 
 function historyActionsLocked() {
@@ -2466,10 +2549,17 @@ function renderHistory() {
     const focusWasInGrid = historyGrid.contains(focused);
     const openDetails = Array.from(historyGrid.querySelectorAll?.('details[open][data-history-details]') || [], node => node.dataset.historyDetails);
     const visibleAccounts = getFilteredHistoryAccounts();
+    const common = historyStatusFilter.value === 'common';
+    if (common && historySelectedIDs.size) {
+        for (const account of historyAccounts) {
+            if (!commonHistoryAccount(account)) historySelectedIDs.delete(account.id);
+        }
+    }
     if (accountTableSummary) {
         const counts = { schedulable: 0, attention: 0, working: 0 };
-        historyAccounts.forEach(account => Object.keys(counts).forEach(state => { if (historyAccountMatches(account, state)) counts[state]++; }));
-        accountTableSummary.textContent = `全部 ${historyAccounts.length} · 可调度 ${counts.schedulable} · 需处理 ${counts.attention} · 处理中 ${counts.working}`;
+        const summaryAccounts = common ? visibleAccounts : historyAccounts;
+        summaryAccounts.forEach(account => Object.keys(counts).forEach(state => { if (historyAccountMatches(account, state)) counts[state]++; }));
+        accountTableSummary.textContent = `${common ? '常用' : '全部'} ${summaryAccounts.length} · 可调度 ${counts.schedulable} · 需处理 ${counts.attention} · 处理中 ${counts.working}`;
         accountTableSummary.title = '按各项条件独立统计；处理中或需处理的账号仍可能在 Sub2 可调度';
     }
     const pageAccounts = getHistoryPageAccounts(visibleAccounts);
@@ -2571,12 +2661,13 @@ function renderHistory() {
                 <div class="history-row-time"><span class="history-row-label">最近成功</span>${formatHistoryTime(account.lastSuccessAt)}</div>
                 <div class="history-row-actions history-actions">
                     ${recoveryButton}
+                    ${!official && !discarded && importState === 'cleanup_quarantined' && historyImports.get(account.id)?.id ? `<button class="btn-secondary" type="button" data-history-action="reconcile" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !historySub2Configured || !historyImportsAvailable ? 'disabled' : ''}>核对原绑定</button>` : ''}
                     <button class="btn-secondary" type="button" data-history-action="details" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>查看详情</button>
                     ${official || discarded ? '' : `<details class="history-more" data-history-details="actions-${escapeHTML(account.id)}">
                         <summary>更多</summary>
                         <div class="history-more-menu">
                             ${copyRefreshButton}
-                            ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'free_local' ? '保留本地登录和凭据，不进入 Sub2。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? '可更新资料、重新登录或手动首次导入。' : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
+                            ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'cleanup_quarantined' ? '可点“核对原绑定”查看并处理原关联。' : stopped.code === 'free_local' ? '保留本地登录和凭据，不进入 Sub2。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? '可更新资料、重新登录或手动首次导入。' : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
                             ${stopped?.code === 'missing' ? '' : `<button class="btn-secondary" type="button" data-history-action="credentials" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || account.status === 'running' ? 'disabled' : ''}>更新资料</button>`}
                             ${canReloginHistory(account) || busy ? `<button class="btn-secondary" type="button" data-history-action="relogin" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !canReloginHistory(account) ? 'disabled' : ''}>${busy ? '<span class="spinner"></span> 登录中' : '仅重新登录 AUTH'}</button>` : ''}
                             ${canReloginHistory(account) && canReloginAndDeliver(account) ? `<button class="btn-secondary" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并交付</button>` : ''}
@@ -2634,7 +2725,7 @@ async function deleteHistoryAccounts(ids) {
     const pageIDs = new Set(getHistoryPageAccounts(getFilteredHistoryAccounts()).map(account => account.id));
     const hiddenCount = selected.filter(account => !pageIDs.has(account.id)).length;
     const subject = selected.length === 1 ? `账号 ${historyAccountName(selected[0])}` : `选中的 ${selected.length} 个账号`;
-    const prompt = `确认删除${subject}的 AUTH 本地凭据和登录历史吗？${hiddenCount ? `\n其中 ${hiddenCount} 个不在当前页（包含其他页或筛选外账号）。` : ''}\n\n此操作不可撤销；不会删除 Sub2 中已导入的账号。正在登录、导入中或导入待核对的账号会保留并提示原因。`;
+    const prompt = `确认删除${subject}的 AUTH 本地凭据和登录历史吗？${hiddenCount ? `\n其中 ${hiddenCount} 个不在当前页（包含其他页或筛选外账号）。` : ''}\n\n此操作不可撤销；不会删除 Sub2 中已导入的账号。已接入生图的账号会登记移除，可在生图供应页查看进度。正在登录、导入中或导入待核对的账号会保留并提示原因。`;
     if (!await confirmAction({ title: '删除账号记录', message: prompt, confirmLabel: '确认删除', danger: true }) || historyActionsLocked()) return;
     historyBatchRunning = true;
     historyBatchSummary = '';
@@ -2644,7 +2735,7 @@ async function deleteHistoryAccounts(ids) {
     try {
         for (const account of selected) {
             try {
-                const response = await fetch(`/api/history/${encodeURIComponent(account.id)}`, {
+                const response = await adminFetch(`/api/history/${encodeURIComponent(account.id)}`, {
                     method: 'DELETE', signal: AbortSignal.timeout(15000)
                 });
                 const payload = await response.json().catch(() => ({}));
@@ -2724,7 +2815,7 @@ async function openHistoryDetails(id, trigger = null) {
     historyDetailAbort = controller;
     const costPromise = loadHistoryCosts([account]);
     try {
-        const response = await fetch(`/api/history/${encodeURIComponent(id)}`, {
+        const response = await adminFetch(`/api/history/${encodeURIComponent(id)}`, {
             headers: { 'Accept': 'application/json' },
             signal: controller.signal
         });
@@ -2816,7 +2907,7 @@ async function handleHistoryCredentialAction(field, action, button) {
     if (status) status.textContent = '正在读取…';
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-        const response = await fetch(`/api/history/${encodeURIComponent(id)}/credentials/reveal`, {
+        const response = await adminFetch(`/api/history/${encodeURIComponent(id)}/credentials/reveal`, {
             method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
             body: JSON.stringify({ field }), signal: controller.signal, cache: 'no-store'
         });
@@ -2927,7 +3018,7 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 210000);
     try {
-        const response = await fetch('/api/history/login', {
+        const response = await adminFetch('/api/history/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
             body: JSON.stringify({ account_id: Number(id), auto_deliver: autoDeliver, manual_attempt: true,
@@ -3040,7 +3131,7 @@ async function reimportRemoteMissingHistory(id) {
             historyBatchSummary = '账号状态已变化，未提交 Sub2 重建，请刷新历史核对。';
             return;
         }
-        const response = await fetch('/api/sub2/import', {
+        const response = await adminFetch('/api/sub2/import', {
             method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             body: JSON.stringify({ account_ids: [Number(key)], delivery_options: frozenOptions, reimport: true,
                 expected_credential_version: credentialVersion, expected_import_operation_id: importOperation }),
@@ -3151,7 +3242,7 @@ async function importHistoryAccounts(ids, { waitForCompletion = false, deliveryO
         // The existing import endpoint accepts at most 100 IDs per request.
         for (let offset = 0; offset < uniqueIDs.length; offset += 100) {
             const batchIDs = uniqueIDs.slice(offset, offset + 100);
-            const response = await fetch('/api/sub2/import', {
+            const response = await adminFetch('/api/sub2/import', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                 body: JSON.stringify({ account_ids: batchIDs.map(Number), delivery_options: frozenOptions }),
@@ -3204,6 +3295,16 @@ async function importHistoryAccounts(ids, { waitForCompletion = false, deliveryO
         }
     } finally {
         await loadHistory();
+        if (!historyLoadError) {
+            // Manual import may choose a different mode. Export the accepted,
+            // persisted task's mode, including an earlier frozen retry intent.
+            const acceptedIDs = new Set(acceptedIDsForWait);
+            for (const result of results) {
+                const id = String(result.account_id || '');
+                const mode = historyDeliveries.get(id)?.delivery_options?.fingerprint_mode;
+                if (acceptedIDs.has(id) && Object.hasOwn(fingerprintModeNames, mode)) result.fingerprint_mode = mode;
+            }
+        }
         historyBatchRunning = false;
         renderHistory();
         renderBatchImportStatus();
@@ -3300,13 +3401,29 @@ async function reconcileHistoryImport(id) {
     if (historyActionsLocked()) return;
     if (terminalHistoryAccount(historyAccounts.find(account => account.id === String(id)))) return;
     const item = historyImports.get(String(id));
-    if (!item || !item.id) return;
+    if (!item?.id || !['unknown', 'confirming', 'cleanup_quarantined'].includes(item.state)) return;
+    let quarantineExpectation = null;
+    if (item.state === 'cleanup_quarantined') {
+        if (!historySub2Configured || !historyImportsAvailable || !await confirmAction({
+            title: '核对原绑定',
+            message: '将向 Sub2 核对该账号的原绑定。核对可能确认绑定已不存在、恢复原关联，或在具备新 Free 降级证据时执行原绑定退池。此操作不创建交付，也不启用调度。',
+            confirmLabel: '核对原绑定'
+        })) return;
+        const current = historyImports.get(String(id));
+        const account = historyAccounts.find(account => account.id === String(id));
+        if (historyActionsLocked() || !account || terminalHistoryAccount(account) || current?.id !== item.id ||
+            current.state !== item.state || current.operation_id !== item.operation_id ||
+            current.sub2_account_id !== item.sub2_account_id || current.credential_version !== item.credential_version) return;
+        quarantineExpectation = {expected_operation_id:item.operation_id, expected_remote_id:item.sub2_account_id,
+            expected_binding_version:item.credential_version, expected_credential_version:account.credentialVersion};
+    }
     historyBatchRunning = true;
     historyBatchSummary = '正在向 Sub2 核对账号…';
     renderHistory();
     try {
-        const response = await fetch(`/api/sub2/import/${encodeURIComponent(item.id)}/reconcile`, {
-            method: 'POST', headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(45000)
+        const response = await adminFetch(`/api/sub2/import/${encodeURIComponent(item.id)}/reconcile`, {
+            method: 'POST', headers: { 'Accept': 'application/json', ...(quarantineExpectation ? {'Content-Type':'application/json'} : {}) },
+            ...(quarantineExpectation ? {body:JSON.stringify(quarantineExpectation)} : {}), signal: AbortSignal.timeout(45000)
         });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || `核对未完成（HTTP ${response.status}）`);
@@ -3428,14 +3545,15 @@ async function processAccount(account, proxy, signal) {
             account.requiresAction = false;
             account.retryable = null;
             account.status = 'success';
-            account.message = '登录成功 ✨';
+            account.message = data.data?.plan_retry_message || '登录成功 ✨';
             account.result = data.data;
             account.historyID = String(data.data?.account_id || data.account_id || '');
             account.delivery = data.data?.delivery || data.delivery || null;
             if (account.autoDeliver) historyRefreshAt = Math.min(historyRefreshAt || Infinity, Date.now() + 5000);
             results.push({
                 email: account.email,
-                ...data.data
+                ...data.data,
+                fingerprint_mode: account.deliveryOptions?.fingerprint_mode || 'device'
             });
         } else {
             account.manualReason = data.error?.manual_reason || '';
@@ -3477,7 +3595,7 @@ async function loginAccount(account, proxy, signal) {
         const requestSignal = AbortSignal.any([signal, controller.signal]);
         try {
             account.requestMayHaveStarted = true;
-            response = await fetch('/api/login/stream', {
+            response = await adminFetch('/api/login/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -3889,7 +4007,7 @@ exportBtn.addEventListener('click', () => {
             },
             extra: {
                 email: r.Email,
-                codex_fingerprint_mode: 'full',
+                codex_fingerprint_mode: r.fingerprint_mode || 'device',
                 recovery: {
                     email: r.Email
                 }

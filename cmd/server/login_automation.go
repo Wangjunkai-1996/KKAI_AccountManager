@@ -55,6 +55,13 @@ func (s *sub2RecoveryService) automationFailure(ctx context.Context, accountID i
 	if missing {
 		return &recoveryOperationError{Code: "sub2_account_missing", RequiresAction: true}, nil
 	}
+	blocked, err := s.store.CurrentWorkspaceIssue(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return &recoveryOperationError{Code: "workspace_issue", RequiresAction: true}, nil
+	}
 	return s.loginAutomationFailure(ctx, accountID)
 }
 

@@ -1073,7 +1073,10 @@ func (l *AccountRecoveryLease) UpdateOAuthResult(ctx context.Context, taskID int
 		return 0, ErrAccountNotFound
 	}
 	var version int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO login_attempts(account_id,status,stage,started_at,finished_at,plan_type,chatgpt_account_id,organization_id,observation_source) VALUES(?,'success','token_refresh',?,?,?,?,?,'token_refresh') RETURNING id`, l.accountID, now, now, result.PlanType, result.ChatGPTAccountID, result.OrganizationID).Scan(&version); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO login_attempts(account_id,status,stage,started_at,finished_at,plan_type,chatgpt_account_id,organization_id,observation_source,access_token_expires_at) VALUES(?,'success','token_refresh',?,?,?,?,?,'token_refresh',?) RETURNING id`, l.accountID, now, now, result.PlanType, result.ChatGPTAccountID, result.OrganizationID, result.AccessTokenExpiresAt).Scan(&version); err != nil {
+		return 0, err
+	}
+	if err := l.store.reconcileImagePlanTx(ctx, tx, l.accountID, version); err != nil {
 		return 0, err
 	}
 	if nextPolicy == Sub2PolicyFreeLocal {
@@ -1240,8 +1243,17 @@ func retryAccountRecoveryTaskTx(ctx context.Context, tx *sql.Tx, taskID int64, r
 	if task.State != RecoveryFailed && task.State != RecoveryUnknown {
 		return task, ErrAccountRecoveryNotResumable
 	}
-	if task.ErrorCode == RecoveryPlanUnconfirmed {
+	if task.ErrorCode == RecoveryPlanUnconfirmed || task.ErrorCode == "workspace_review_pending" {
 		return task, ErrAccountRecoveryNotResumable
+	}
+	if relogin {
+		var linked bool
+		if err := tx.QueryRowContext(ctx, "SELECT workspace_event_id IS NOT NULL FROM account_recovery_tasks WHERE id=?", taskID).Scan(&linked); err != nil {
+			return task, err
+		}
+		if linked {
+			return task, ErrAccountRecoveryNotResumable
+		}
 	}
 	if !relogin && task.ResultCredentialAttemptID == 0 {
 		return task, ErrAccountRecoveryNotResumable

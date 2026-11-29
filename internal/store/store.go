@@ -62,6 +62,8 @@ type Result struct {
 	PlanType         string
 	ExpiresAt        int64
 	ExpiresIn        int
+	// AccessTokenExpiresAt is the expiry reported for this exact access token.
+	AccessTokenExpiresAt *int64
 }
 
 // Failure is the redacted login error persisted in history.
@@ -101,11 +103,15 @@ type Account struct {
 // Attempt is a login attempt's safe metadata. Release must be called by the
 // request owner after FinishAttempt, including on cancellation.
 type Attempt struct {
-	ID        int64
-	AccountID int64
-	Email     string
-	StartedAt time.Time
-	Release   func()
+	NewAccount bool
+	// ContinueFirstLogin retains the same account lock; only the creating
+	// request can use it, after a successful Free result, at most three times.
+	ContinueFirstLogin func(context.Context) (Attempt, error)
+	ID                 int64
+	AccountID          int64
+	Email              string
+	StartedAt          time.Time
+	Release            func()
 }
 
 // AttemptRecord is a safe historical login event. It contains no credentials
@@ -228,6 +234,18 @@ func Open(dbPath, keyPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("retire legacy lifecycle deliveries: %w", err)
 	}
+	if err = s.migrateWorkspaceEvidence(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = s.migratePlanConfirmations(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = s.migrateImageSupply(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err = s.convergeTerminalCredentials(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -249,6 +267,14 @@ func Open(dbPath, keyPath string) (*Store, error) {
 		return nil, err
 	}
 	if err = s.RecoverAccountRecoveryTasks(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = s.RecoverPlanConfirmations(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err = s.recoverImageTasks(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -342,6 +368,7 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 	chatgpt_account_id TEXT,
 	organization_id TEXT,
 	observation_source TEXT,
+	access_token_expires_at INTEGER,
   started_at INTEGER NOT NULL,
   finished_at INTEGER NOT NULL DEFAULT 0,
   duration_ms INTEGER NOT NULL DEFAULT 0
@@ -444,6 +471,7 @@ CREATE INDEX IF NOT EXISTS sub2_imports_state_updated ON sub2_imports(state, upd
 		{name: "chatgpt_account_id", ddl: "ALTER TABLE login_attempts ADD COLUMN chatgpt_account_id TEXT"},
 		{name: "organization_id", ddl: "ALTER TABLE login_attempts ADD COLUMN organization_id TEXT"},
 		{name: "observation_source", ddl: "ALTER TABLE login_attempts ADD COLUMN observation_source TEXT"},
+		{name: "access_token_expires_at", ddl: "ALTER TABLE login_attempts ADD COLUMN access_token_expires_at INTEGER"},
 	} {
 		var exists int
 		table := "accounts"
@@ -619,7 +647,47 @@ func (s *Store) BeginAttempt(ctx context.Context, credentials Credentials) (Acco
 		delete(s.active, credentials.Email)
 		s.activeMu.Unlock()
 	})
-	return s.beginAttemptLocked(ctx, credentials, release)
+	account, attempt, err := s.beginAttemptLocked(ctx, credentials, release)
+	if err != nil || !attempt.NewAccount {
+		return account, attempt, err
+	}
+	var ownerMu sync.Mutex
+	closed, remaining, previous := false, 3, attempt.ID
+	attempt.Release = func() {
+		ownerMu.Lock()
+		defer ownerMu.Unlock()
+		closed = true
+		release()
+	}
+	ownerRelease := attempt.Release
+	credentials.ExistingAccountID = account.ID
+	credentials.SingleAttempt = true
+	attempt.ContinueFirstLogin = func(ctx context.Context) (Attempt, error) {
+		ownerMu.Lock()
+		defer ownerMu.Unlock()
+		if closed || remaining == 0 {
+			return Attempt{}, ErrAccountBusy
+		}
+		var eligible bool
+		if err := s.db.QueryRowContext(ctx, `SELECT status='active' AND sub2_policy='free_local'
+		 AND ?=(SELECT MAX(id) FROM login_attempts WHERE account_id=accounts.id)
+		 AND EXISTS(SELECT 1 FROM login_attempts WHERE id=? AND status='success' AND lower(trim(plan_type))='free')
+		 AND NOT EXISTS(SELECT 1 FROM sub2_imports WHERE account_id=accounts.id)
+		 FROM accounts WHERE id=?`, previous, previous, account.ID).Scan(&eligible); err != nil {
+			return Attempt{}, err
+		}
+		if !eligible {
+			return Attempt{}, ErrAccountRecoveryStale
+		}
+		_, next, err := s.beginAttemptLocked(ctx, credentials, func() {})
+		if err == nil {
+			remaining--
+			previous = next.ID
+			next.Release = ownerRelease
+		}
+		return next, err
+	}
+	return account, attempt, nil
 }
 
 // beginAttemptLocked is shared with recovery, whose lease already owns the
@@ -675,15 +743,8 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 		release()
 		return Account{}, Attempt{}, err
 	}
-	if err = tx.QueryRowContext(ctx, `INSERT INTO login_attempts(account_id,status,started_at,single_attempt) VALUES(?,'running',?,?) RETURNING id`, accountID, now, boolInt(credentials.SingleAttempt)).Scan(&attemptID); err != nil {
-		release()
-		return Account{}, Attempt{}, err
-	}
-	if err = consumeCredentialRepairRecoveryTx(ctx, tx, accountID, attemptID); err != nil {
-		release()
-		return Account{}, Attempt{}, err
-	}
-	if err = freezeLifecycleBindingsTx(ctx, tx, fmt.Sprintf("login_attempt:%d", attemptID), accountID); err != nil {
+	attemptID, err = beginLoginAttemptTx(ctx, tx, accountID, now, credentials.SingleAttempt)
+	if err != nil {
 		release()
 		return Account{}, Attempt{}, err
 	}
@@ -700,10 +761,6 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 			return Account{}, Attempt{}, ErrHistoryBindingChanged
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE accounts SET status='running',attempt_count=attempt_count+1,updated_at=? WHERE id=?`, now, accountID); err != nil {
-		release()
-		return Account{}, Attempt{}, err
-	}
 	if err = tx.Commit(); err != nil {
 		release()
 		return Account{}, Attempt{}, err
@@ -713,7 +770,24 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 		release()
 		return Account{}, Attempt{}, err
 	}
-	return account, Attempt{ID: attemptID, AccountID: accountID, Email: credentials.Email, StartedAt: time.Unix(now, 0), Release: release}, nil
+	return account, Attempt{NewAccount: errors.Is(existingErr, sql.ErrNoRows), ID: attemptID, AccountID: accountID, Email: credentials.Email, StartedAt: time.Unix(now, 0), Release: release}, nil
+}
+
+// beginLoginAttemptTx keeps the login history, frozen bindings, and account
+// status in the caller's transaction, including durable background task starts.
+func beginLoginAttemptTx(ctx context.Context, tx *sql.Tx, accountID, now int64, single bool) (int64, error) {
+	var id int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO login_attempts(account_id,status,started_at,single_attempt) VALUES(?,'running',?,?) RETURNING id`, accountID, now, boolInt(single)).Scan(&id); err != nil {
+		return 0, err
+	}
+	if err := consumeCredentialRepairRecoveryTx(ctx, tx, accountID, id); err != nil {
+		return 0, err
+	}
+	if err := freezeLifecycleBindingsTx(ctx, tx, fmt.Sprintf("login_attempt:%d", id), accountID); err != nil {
+		return 0, err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE accounts SET status='running',attempt_count=attempt_count+1,updated_at=? WHERE id=?`, now, accountID)
+	return id, err
 }
 
 func (s *Store) GetCredentials(ctx context.Context, email string) (Credentials, error) {
@@ -942,7 +1016,7 @@ func (s *Store) ListPendingSub2Cleanup(ctx context.Context, destination string, 
 	return items, rows.Err()
 }
 
-const sub2ImportNotDiscarded = ` AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id=sub2_imports.account_id AND (a.status='discarded' OR a.sub2_policy='discarded'))`
+const sub2ImportNotDiscarded = ` AND sub2_imports.state<>'cleanup_quarantined' AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id=sub2_imports.account_id AND (a.status='discarded' OR a.sub2_policy='discarded'))`
 
 func (s *Store) GetSub2ImportPayload(ctx context.Context, id int64) ([]byte, error) {
 	var ciphertext []byte
@@ -993,7 +1067,7 @@ func (s *Store) UpdateSub2ImportForOperation(ctx context.Context, binding Sub2Im
 
 func (s *Store) updateSub2Import(ctx context.Context, id int64, operation *string, state string, acknowledged bool, sub2AccountID int64, lastError string) error {
 	state = strings.TrimSpace(state)
-	if state == "" || state == Sub2RemoteMissing {
+	if state == "" || state == Sub2RemoteMissing || state == Sub2CleanupQuarantined {
 		return errors.New("invalid sub2 import state")
 	}
 	query := `UPDATE sub2_imports SET state=?,create_acknowledged=?,sub2_account_id=CASE WHEN ? > 0 THEN ? ELSE sub2_account_id END,last_error=?,updated_at=? WHERE id=? AND state<>'remote_missing'` + sub2ImportNotDiscarded
@@ -1344,7 +1418,13 @@ func (s *Store) finishAttemptTx(ctx context.Context, tx *sql.Tx, id int64, succe
 				return err
 			}
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE login_attempts SET status='success',plan_type=?,chatgpt_account_id=?,organization_id=?,observation_source='oauth_login',finished_at=?,duration_ms=? WHERE id=?`, result.PlanType, result.ChatGPTAccountID, result.OrganizationID, now, duration, id); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE login_attempts SET status='success',plan_type=?,chatgpt_account_id=?,organization_id=?,observation_source='oauth_login',access_token_expires_at=?,finished_at=?,duration_ms=? WHERE id=?`, result.PlanType, result.ChatGPTAccountID, result.OrganizationID, result.AccessTokenExpiresAt, now, duration, id); err != nil {
+			return err
+		}
+		if err := s.reconcileImagePlanTx(ctx, tx, accountID, id); err != nil {
+			return err
+		}
+		if err := recordQuarantinedPlanTx(ctx, tx, id, result.PlanType); err != nil {
 			return err
 		}
 	} else {
@@ -1375,6 +1455,11 @@ func (s *Store) finishAttemptTx(ctx context.Context, tx *sql.Tx, id int64, succe
 		if _, err = tx.ExecContext(ctx, `UPDATE login_attempts SET status='failed',stage=?,error_code=?,error_message=?,http_status=?,retryable=?,finished_at=?,duration_ms=? WHERE id=?`, failure.Stage, failure.Code, failure.Message, failure.HTTPStatus, boolInt(failure.Retryable), now, duration, id); err != nil {
 			return err
 		}
+		if !IsTerminalLifecycleStatus(status) {
+			if err := recordWorkspaceLoginFailureTx(ctx, tx, accountID, id, failure.Code); err != nil {
+				return err
+			}
+		}
 		if IsTerminalLifecycleStatus(status) {
 			if err := recordLifecycleEventTx(ctx, tx, LifecycleEvent{
 				AccountID:  accountID,
@@ -1397,7 +1482,7 @@ func (s *Store) finishAttemptTx(ctx context.Context, tx *sql.Tx, id int64, succe
 			}
 		}
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE request_key=?`, fmt.Sprintf("login_attempt:%d", id))
+	_, err = tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE request_key IN (?1,'quarantine:'||?1)`, fmt.Sprintf("login_attempt:%d", id))
 	return err
 }
 
@@ -1469,6 +1554,16 @@ func (s *Store) DeleteAccountByID(ctx context.Context, id int64) error {
 	}
 	if recoveryPending {
 		return ErrAccountBusy
+	}
+	var confirmationPending bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plan_confirmation_items WHERE account_id=? AND disposition='accepted' AND state IN ('queued','running','retry_wait'))`, id).Scan(&confirmationPending); err != nil {
+		return err
+	}
+	if confirmationPending {
+		return ErrAccountBusy
+	}
+	if err := retireImageBindingsTx(ctx, tx, id, "source_deleted"); err != nil {
+		return err
 	}
 	// These are local snapshots only. Deleting AUTH history never deletes the
 	// imported account in Sub2. Checks retain their anonymous batch evidence via FK.

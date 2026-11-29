@@ -165,6 +165,12 @@ func TestSub2RecheckOfficialFailureQueuesCleanup(t *testing.T) {
 			// The fixture cannot acknowledge the cleanup pause, so the frozen
 			// binding must stay queued for the importer after the recheck stops.
 			binding, err := f.store.GetSub2Import(ctx, "fixture", f.account.ID)
+			if workspaceIssue(code) {
+				if err != nil || binding.State != "imported" || currentRecheck(t, f).State != "requires_action" {
+					t.Fatalf("workspace issue changed binding or failed to hold: state=%s, err=%v", binding.State, err)
+				}
+				return
+			}
 			if err != nil || binding.State != "cleanup_pending" || binding.CredentialVersion != version {
 				t.Fatalf("cleanup binding = %+v, err=%v", binding, err)
 			}

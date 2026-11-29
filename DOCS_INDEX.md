@@ -1,10 +1,34 @@
 # KKAI_AUTH 文档索引
 
+## Free 账号供应生图项目开发文档（2026-11-29）
+
+开发入口包含 AUTH 后端、生图服务、Free 管理页、跨仓接口、定向验收与发布回退。先通过单号网页 OAuth 和真实出图验证，再按文档接入。[开发文档总览](docs/free-image-supply-development-20261129/README.md) · [已确认方案](docs/free-image-supply-plan-20261129.md)
+
+## Free 账号功能开发文档（2026-11-28）
+
+已确认可用 Free 识别与保存方案，开发前文档覆盖生命周期与存量纠正、后台复核队列及 API、前端交互、定向测试和验收矩阵。当前为开发设计交付，功能与迁移待实现。入口见[开发文档总览](/Users/tokk/Desktop/KKAI_AUTH/docs/free-account-development-20261128/README.md)和[已确认方案](/Users/tokk/Desktop/KKAI_AUTH/docs/free-account-implementation-plan-20261128.md)。
+
+## 当前线上：指纹、首次 Free 重登与管理员登录（2026-11-20）
+
+sys1 已发布 `20261120T151449Z-admin-first-free`，访问 `https://auth.kkrich.ltd` 使用单管理员原生登录页。指纹默认“仅设备”且可选；仅新账号首次成功为 Free 时最多额外重登 3 次。管理员为 `admin`，账密保存在本机受保护且 Git 忽略的 `data/sys1-admin-login-20261120.txt`，没有退出或密码重置功能。生产 `OPENAI_LOGIN_ADMIN_CONFIG=/var/lib/openai-login/data/admin.json`，后续发布使用 `--auth-mode session`。
+
+候选/正式 OAuth、运行时和公网表单登录通过；指纹四选项及默认值已在真实页面核验。原默认出口 207 已停用，本次 OAuth 使用显式直连，未修改出口或 Sub2 绑定。旧版及一致性备份保留；禁止自动回滚，回退无应用认证的旧版前必须先恢复网关 Basic Auth。最新运行状态、精确验证命令、剩余验证边界见[本轮发布记录](docs/sys1-admin-first-free-release-20261120.md)与[实施记录](docs/fingerprint-first-login-admin-implementation-20261120.md)。全仓完整套件未运行，未提交/推送源码。
+
+
+## 已实施方案：指纹参数、新账号 Free 重登与单管理员登录（2026-11-20）
+
+三项需求已确认并形成[实施方案](docs/fingerprint-first-login-admin-plan-20261120.md)：指纹默认仅设备且可选；仅新账号首次入表成功结果为 Free 时最多额外重登 3 次；单管理员登录支持 Chrome 记住账密，不提供退出登录、密码重置或多用户功能。方案包含首次接入边界、交付保护、旧任务兼容、认证切换与验收标准；代码已完成定向验收并上线，见上方发布与实施记录。
+
+## 历史发布：账号生命周期（2026-11-20）
+
+sys1 已上线 `20261120T043044Z-lifecycle`，应用提交 `17afde5`。普通历史重登仅保存 AUTH；有证据的 13 个废弃账号已清除凭据并完成原 Sub2 绑定清理。候选及正式 OAuth、服务用户浏览器、迁移与旧版读取、即时/延迟检查、登录后巡检均通过，NRestarts=0、错误聚合为 0。前版和 0600 一致性备份保留；禁止自动回滚。190 条证据不足的旧终态密文保留且禁止取密。精确命令、验证范围、回滚限制及证据见 [发布记录](docs/sys1-release-20261120.md)。全仓完整套件未运行。
+
+
 ## 本地实现 · 账号退池、终态清理与普通重登（2026-11-20）
 
 普通历史重登只保存到 AUTH。旧协议任务在重启前退役，显式交付、Free 退池及废弃号清理使用既有 Sub2 接口。详见[账号生命周期实施记录](docs/account-lifecycle-20261119.md)。
 
-## 当前线上：重导入旧代理备用与错误展示修复（2026-11-14）
+## 历史发布：重导入旧代理备用与错误展示修复（2026-11-14）
 
 sys1 已上线 `20261114T033924Z-reimport-proxy`。#780 两次重导操作在登录阶段因历史代理的 HTTPS 隧道失败而停止；先前笼统显示“代理配置无效”，并被 Sub2 缺失提示遮蔽。现在未绑定/关联缺失账号没有显式选择出口时会先探测旧代理，连接失败后尝试 sys1 IPv4；认证、证书、取消与无效配置仍保留各自门禁。账号诊断及“更多”同时显示最近持久化登录错误，失败后按钮恢复可用。
 
@@ -216,3 +240,5 @@ sys1 当前 `20261013T174400Z-queue-retry`，二进制 SHA-256 `03850f2ae36968b6
 ## 安全边界
 
 文档不保存账号密码、TOTP、代理凭据、access token 或 refresh token。新对话需要测试账号时，必须由用户在当次会话重新提供，不能从文档推断或恢复。
+
+- [Free 账号实施与验证记录](docs/free-account-development-20261128/implementation.md)：本地代码落点、定向验收、迁移及真实环境验收边界。

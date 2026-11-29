@@ -9,9 +9,18 @@ func OfficialStatus(code string) string {
 	case "account_deleted", "user_deleted", "deleted":
 		return "deleted"
 	case "account_deactivated", "user_deactivated", "account_disabled", "user_disabled",
-		"payment_required", "subscription_expired", "deactivated_workspace", "deactivated":
+		"deactivated":
 		return "deactivated"
 	default:
 		return ""
+	}
+}
+
+func IsWorkspaceIssueCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "payment_required", "subscription_expired", "deactivated_workspace":
+		return true
+	default:
+		return false
 	}
 }

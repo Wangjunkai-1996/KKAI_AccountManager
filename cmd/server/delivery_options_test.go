@@ -256,7 +256,7 @@ func TestSub2ManualImportQueuesWithoutRemoteCallsAndFreezesOptions(t *testing.T)
 	}))
 	defer api.Close()
 	s := &sub2ImportService{store: history, baseURL: api.URL, destinationKey: "fixture", adminAPIKey: "fixture", client: api.Client()}
-	firstOptions := store.DeliveryOptions{GroupIDs: []int64{7}, Priority: 0, Concurrency: 12, Merchant: "首批号商", Deadline: "2026-12-31"}
+	firstOptions := store.DeliveryOptions{FingerprintMode: "session", GroupIDs: []int64{7}, Priority: 0, Concurrency: 12, Merchant: "首批号商", Deadline: "2026-12-31"}
 	for _, options := range []store.DeliveryOptions{firstOptions, {GroupIDs: []int64{8}, Priority: 99, Concurrency: 42, Merchant: "下一批号商", Deadline: "2027-01-31"}} {
 		raw, err := json.Marshal(options)
 		if err != nil {
@@ -394,5 +394,37 @@ func TestDeliveryRecoveryBindsGroupsOnlyAfterSuccessfulProbe(t *testing.T) {
 				t.Fatalf("failed probe leaked group assignment or traffic: state=%s events=%s scheduled=%v", task.State, events, f.schedule)
 			}
 		})
+	}
+}
+
+func TestFingerprintPayloadUsesFrozenChoice(t *testing.T) {
+	history, id := testOAuthStore(t)
+	service := &sub2ImportService{store: history, destinationKey: "fixture"}
+	for _, mode := range []string{"off", "device", "session", "full", "invalid"} {
+		options := store.DefaultDeliveryOptions()
+		options.FingerprintMode = mode
+		options.Merchant = "fixture"
+		options.Deadline = "2026-12-31"
+		raw, _, _, err := service.buildPayload(id, options)
+		if mode == "invalid" {
+			if err == nil {
+				t.Fatal("invalid mode accepted")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload sub2DataImportRequest
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatal(err)
+		}
+		extra := payload.Data.Accounts[0].Extra
+		if extra["codex_fingerprint_mode"] != mode {
+			t.Fatalf("mode lost: %v", extra)
+		}
+		if _, exists := extra["codex_fingerprint_seed"]; exists {
+			t.Fatal("shared fingerprint seed")
+		}
 	}
 }

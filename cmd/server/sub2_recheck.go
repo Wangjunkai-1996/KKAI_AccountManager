@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -126,6 +127,14 @@ func (s *sub2RecoveryService) processRecheck(check store.AccountRecoveryRecheck)
 		return
 	}
 	failure := classifyRecoveryError(err)
+	if workspaceIssue(failure.Code) {
+		if err := s.store.RecordWorkspaceProbe(ctx, task, binding, failure.Code, fmt.Sprintf("workspace:sub2:%d:%d:recheck:%d", task.ID, task.ResultCredentialAttemptID, check.Round)); err != nil {
+			s.recheckFailure(check, err)
+			return
+		}
+		s.finishRecheck(check, "requires_action", failure.Error(), nil)
+		return
+	}
 	if accountDeactivationConfirmed(failure.Code) {
 		if err := s.handleOfficialSub2Probe(ctx, lease, binding, task.ResultCredentialAttemptID, failure); err != nil {
 			s.recheckFailure(check, err)

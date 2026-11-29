@@ -1884,9 +1884,22 @@
                 flex: 1 0 100%;
             }
         }
+        #historyMain[hidden], #freePanel[hidden], #freeCandidateLabel[hidden], #freePlanContent[hidden],
+        #imageSupplyList[hidden], #imageSupplyBackfill[hidden] { display: none; }
+        #freePanel .account-table-controls { flex-wrap: wrap; gap: .75rem; }
+        #freePanel .history-filter-toolbar { flex-wrap: wrap; }
+        #freeGrid, #imageSupplyRows { border-top: 1px solid #41494b; }
+        #freeGrid details, #imageSupplyRows details { padding: .65rem .25rem; border-bottom: 1px solid #343c3e; }
+        #freeGrid summary, #imageSupplyRows summary { cursor: pointer; overflow-wrap: anywhere; }
+        #freeGrid .history-meta, #imageSupplyRows .history-meta { margin: .5rem 1rem 0; overflow-wrap: anywhere; }
+        #freePanel .history-toolbar { flex-wrap: wrap; }
+        #freePanel .image-supply-actions { margin: .5rem 1rem 0; }
     </style>
 </head>
 <body>
+    <div id="adminSessionExpired" role="alert" hidden style="position:fixed;inset:0;z-index:10000;background:#101828;color:#fff;padding:15vh 24px;text-align:center">
+        <h2>登录已过期</h2><p>请重新登录，并在账号历史中核对刚才操作的结果。</p><a href="/login" style="color:#a5b4fc">重新登录</a>
+    </div>
     <div class="tab-shell">
         <nav class="tab-nav" aria-label="功能模块">
             <div class="tab-brand">
@@ -2023,7 +2036,7 @@
 
         <!-- ── 账号表 ── -->
         <div id="panel-history" class="tab-panel" data-tab="history" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden>
-            <div class="tab-history-inner">
+            <div class="tab-history-inner" id="historyMain">
                 <div class="card history-card">
             <div class="card-header">
                 <h2 class="card-title">账号表</h2>
@@ -2034,6 +2047,7 @@
                         <span>自动检测恢复</span>
                     </label>
                     <span class="history-setting-status" id="autoRecoveryStatus" role="status" aria-live="polite"></span>
+                    <button class="btn-secondary" id="openFreeAccounts" type="button">Free 账号</button>
                     <button class="btn-secondary" id="refreshHistoryBtn" type="button">刷新</button>
                 </div>
             </div>
@@ -2053,7 +2067,8 @@
                 <div class="history-filter-toolbar">
                 <label for="historyStatusFilter">状态
                     <select id="historyStatusFilter">
-                        <option value="all" selected>全部</option>
+                        <option value="common" selected>常用账号（排除官方删停及已废弃）</option>
+                        <option value="all">全部状态</option>
                         <option value="attention">需处理</option>
                         <option value="schedulable">可调度</option>
                         <option value="working">处理中</option>
@@ -2113,6 +2128,104 @@
             </div>
                 </div>
             </div>
+            <section class="tab-history-inner" id="freePanel" aria-labelledby="freeTitle" hidden>
+                <div class="card history-card">
+                    <div class="card-header">
+                        <h2 class="card-title" id="freeTitle" tabindex="-1">Free 账号</h2>
+                        <div class="history-toolbar">
+                            <button class="btn-secondary" id="freeRefresh" type="button">刷新</button>
+                            <button class="btn-secondary" id="freeBack" type="button">返回账号表</button>
+                        </div>
+                    </div>
+                    <div class="history-toolbar">
+                        <label for="imageSupplyView">管理视图
+                            <select id="imageSupplyView" aria-controls="freePlanContent imageSupplyList">
+                                <option value="free">Free 账号</option>
+                                <option value="bindings">生图供应</option>
+                                <option value="backfill">存量接入</option>
+                            </select>
+                        </label>
+                        <label class="history-setting-toggle">
+                            <input id="imageSupplyEnabled" type="checkbox" disabled>
+                            <span>自动供应 Free 到生图</span>
+                        </label>
+                    </div>
+                    <p class="history-setting-status" id="imageSupplySettings" role="status" aria-live="polite"></p>
+                    <div class="history-toolbar">
+                        <p class="history-refresh-status" id="imageSupplyNotice" role="status" aria-live="polite"></p>
+                        <button class="btn-secondary" id="imageSupplyRetry" type="button" hidden>重试原提交</button>
+                    </div>
+                    <p class="history-meta" id="imageSupplyProgress" role="status" aria-live="polite" hidden></p>
+                    <section id="imageSupplyList" aria-label="生图供应账号" hidden>
+                        <div class="account-table-controls">
+                            <div class="input-group">
+                                <label for="imageSupplySearch">搜索生图账号</label>
+                                <input id="imageSupplySearch" type="search" placeholder="邮箱或账号 ID" autocomplete="off" aria-controls="imageSupplyRows">
+                            </div>
+                        </div>
+                        <div class="history-toolbar" id="imageSupplyBackfill" hidden>
+                            <label><input id="imageSupplySelectPage" type="checkbox" disabled> 选择本页可接入账号</label>
+                            <span id="imageSupplySelection" role="status" aria-live="polite"></span>
+                            <button class="btn-secondary" id="imageSupplyClear" type="button" disabled>清空选择</button>
+                            <button class="btn-secondary" id="imageSupplySubmit" type="button" disabled>接入所选账号</button>
+                        </div>
+                        <p class="history-refresh-status" id="imageSupplyListNotice" role="status" aria-live="polite"></p>
+                        <div id="imageSupplyRows"></div>
+                        <div class="history-pagination" aria-label="生图供应分页">
+                            <span id="imageSupplyPageInfo"></span>
+                            <label>每页 <select id="imageSupplyPageSize"><option selected>25</option><option>50</option><option>100</option></select></label>
+                            <button class="btn-secondary" id="imageSupplyPrev" type="button" disabled>上一页</button>
+                            <button class="btn-secondary" id="imageSupplyNext" type="button" disabled>下一页</button>
+                        </div>
+                    </section>
+                    <div id="freePlanContent">
+                    <div class="account-table-controls">
+                        <div class="input-group">
+                            <label for="freeSearch">搜索账号</label>
+                            <input id="freeSearch" type="search" placeholder="邮箱或账号 ID" autocomplete="off" aria-controls="freeGrid">
+                        </div>
+                        <div class="history-filter-toolbar">
+                            <label>清单<select id="freeView"><option value="free">Free 库</option><option value="candidates">待确认候选</option></select></label>
+                            <label>状态<select id="freeStatus"><option value="available">可用</option><option value="needs_reconfirmation">待复核</option><option value="plan_unconfirmed">套餐未确认</option><option value="needs_credentials">需补资料</option><option value="all">全部状态</option></select></label>
+                            <label id="freeCandidateLabel" hidden>候选原因<select id="freeCandidate"><option value="all">全部原因</option><option value="historical_paid">历史付费</option><option value="workspace_issue">工作区异常</option></select></label>
+                            <label>排序<select id="freeSort"><option value="confirmed_desc">最近确认 Free</option><option value="expires_asc">访问令牌到期最早</option><option value="email_asc">邮箱 A-Z</option></select></label>
+                        </div>
+                    </div>
+                    <p class="history-setting-status" id="freeCounts"></p>
+                    <p class="history-refresh-status" id="freeNotice" role="status" aria-live="polite"></p>
+                    <div class="history-toolbar">
+                        <label><input id="freeSelectPage" type="checkbox"> 选择本页</label>
+                        <span id="freeSelection" role="status" aria-live="polite" aria-atomic="true"></span>
+                        <button class="btn-secondary" type="button" id="freeSubmit" disabled>批量确认套餐</button>
+                        <button class="btn-secondary" type="button" id="freeRetrySubmit" hidden>重试原提交</button>
+                    </div>
+                    <p id="freeSubmitNotice" class="history-refresh-status" role="status" aria-live="polite"></p>
+                    <div id="freeGrid" aria-label="账号和本地套餐证据"></div>
+                    <div class="history-pagination" aria-label="Free 账号分页">
+                        <span id="freePageInfo"></span>
+                        <label>每页<select id="freePageSize"><option selected>25</option><option>50</option><option>100</option></select></label>
+                        <button class="btn-secondary" type="button" id="freePrev" disabled>上一页</button>
+                        <button class="btn-secondary" type="button" id="freeNext" disabled>下一页</button>
+                    </div>
+                    <section aria-labelledby="freeBatchTitle">
+                        <div class="card-header">
+                            <h3 id="freeBatchTitle">套餐复核进度</h3>
+                            <button class="btn-secondary" type="button" id="freeBatchRefresh">刷新批次</button>
+                        </div>
+                        <div class="history-toolbar">
+                            <label>复核批次 <select id="freeBatchSelect" disabled><option>暂无批次</option></select></label>
+                            <button class="btn-secondary" type="button" id="freeBatchStop" disabled>停止批次</button>
+                        </div>
+                        <p id="freeBatchNotice" class="history-refresh-status" role="status" aria-live="polite"></p>
+                        <p id="freeBatchCounts" class="history-meta"></p>
+                        <details id="freeBatchDetails" hidden>
+                            <summary>逐号结果</summary>
+                            <ul id="freeBatchItems"></ul>
+                        </details>
+                    </section>
+                    </div>
+                </div>
+            </section>
             <div class="history-detail-overlay" id="historyDetail" hidden>
                 <div class="history-detail-backdrop" data-history-detail-close></div>
                 <section class="history-detail-panel" role="dialog" aria-modal="true" aria-labelledby="historyDetailTitle" tabindex="-1">
@@ -2230,6 +2343,7 @@
                 <div class="control-group"><label for="deliveryConcurrency">Sub2 账号并发</label><input type="number" id="deliveryConcurrency" min="1" max="10000" step="1" required></div>
             </div>
             <p class="hint">数值越小优先级越高。选择出口时，并发数应用到每个出口，与批量登录并发独立；已有 Sub2 账号保留原配置。</p>
+            <div class="input-group"><label for="deliveryFingerprintMode">指纹收敛</label><select id="deliveryFingerprintMode" name="fingerprint_mode"><option value="device" selected>仅设备</option><option value="session">设备与会话</option><option value="full">完全收敛</option><option value="off">关闭</option></select><p class="hint">用于新建 Sub2 账号与导出；已有账号保留原配置。</p></div>
             <label class="history-setting-toggle"><input type="checkbox" id="deliverySaveDefault"><span>同时保存为平台默认参数</span></label>
             <p class="form-status" id="deliveryOptionsStatus" role="status" aria-live="polite"></p>
             <div class="action-confirm-buttons"><button class="btn-secondary" id="deliveryOptionsCancel" type="button">取消</button><button class="btn-secondary" id="deliveryOptionsApply" type="submit">用于本批</button></div>
@@ -2250,5 +2364,7 @@
 
     <script src="/api/client.js"></script>
     <script src="/api/account-checks.js"></script>
+    <script src="/api/free-image-supply.js"></script>
+    <script src="/api/free-accounts.js"></script>
 </body>
 </html>

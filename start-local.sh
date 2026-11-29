@@ -21,6 +21,12 @@ if [ -z "$PLAYWRIGHT_NODEJS_PATH" ]; then
 fi
 export PLAYWRIGHT_NODEJS_PATH
 
+if [ -z "${OPENAI_LOGIN_ADMIN_CONFIG:-}" ]; then
+    echo "❌ 请先配置管理员：python3 scripts/auth-admin-config.py --output data/admin.json --origin http://localhost:8080 --username admin" >&2
+    echo "然后设置 OPENAI_LOGIN_ADMIN_CONFIG 为该文件的绝对路径（origin 须与实际访问地址一致）。" >&2
+    exit 1
+fi
+
 echo "🔧 编译中..."
 
 # 编译 Mac 版本

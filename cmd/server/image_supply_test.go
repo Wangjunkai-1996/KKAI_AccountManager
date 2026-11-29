@@ -1,0 +1,178 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
+)
+
+func TestImageSupplyRecoversLostReceiptAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	db := filepath.Join(t.TempDir(), "accounts.db")
+	history, err := store.Open(db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = history.Close() }()
+	if err := history.ConfigureImageSupply(ctx, "auth-test", "image-test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := history.SetImageSupplyEnabled(ctx, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, plan := range []string{"team", "free"} {
+		_, attempt, err := history.BeginAttempt(ctx, store.Credentials{Email: "fixture@example.test", Password: "fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = history.FinishAttempt(ctx, attempt.ID, true, &store.Result{PlanType: plan, AccessToken: "codex-at", RefreshToken: "codex-rt"}, nil)
+		attempt.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	task, err := history.ClaimImageTask(ctx, "login")
+	if err != nil || task == nil {
+		t.Fatalf("login task missing: %v", err)
+	}
+	if err = history.MarkImageLoginStarted(ctx, *task); err != nil {
+		t.Fatal(err)
+	}
+	if err = history.SaveImageLoginResult(ctx, *task, store.ImageCredentials{AccessToken: "web-at", RefreshToken: "web-rt", ExpectedEmail: "fixture@example.test"}); err != nil {
+		t.Fatal(err)
+	}
+	task, err = history.ClaimImageTask(ctx, "control")
+	if err != nil || task == nil {
+		t.Fatalf("delivery task missing: %v", err)
+	}
+
+	var remote atomic.Pointer[store.ImageRemoteAccount]
+	var writes atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			writes.Add(1)
+			var body struct {
+				OperationID string                 `json:"operation_id"`
+				Credentials store.ImageCredentials `json:"credentials"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.OperationID != task.OperationID || body.Credentials.RefreshToken != "web-rt" {
+				t.Error("unexpected frozen delivery payload")
+				w.WriteHeader(422)
+				return
+			}
+			webID := "fixture-web-user"
+			now := time.Now().UTC()
+			remote.Store(&store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: task.AccountID,
+				OperationID: task.OperationID, AcceptedRevision: task.ManagedRevision, ActiveRevision: task.ManagedRevision,
+				CredentialRevision: 1, DesiredState: "active", State: "ready", WebUserID: &webID, CheckedAt: &now})
+			// The target committed, but the response was lost before AUTH received it.
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: remote.Load()})
+	}))
+	defer target.Close()
+	client := &imageSupplyClient{base: target.URL, source: "auth-test", target: "image-test", http: target.Client()}
+	if err = history.MarkImageTaskSent(ctx, *task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.put(ctx, *task); err == nil {
+		t.Fatal("first delivery should lose its response")
+	}
+	if err = history.Close(); err != nil {
+		t.Fatal(err)
+	}
+	history, err = store.Open(db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := history.ClaimImageTask(ctx, "control")
+	if err != nil || recovered == nil || !recovered.Sent || recovered.OperationID != task.OperationID || recovered.Credentials == nil {
+		t.Fatalf("missing durable delivery checkpoint: %v", err)
+	}
+	service := &imageSupplyService{store: history, ctx: ctx, client: client}
+	service.executeControl(*recovered)
+	if writes.Load() != 1 || service.storageFailed.Load() {
+		t.Fatalf("delivery was repeated or storage stopped: writes=%d", writes.Load())
+	}
+	listing, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{View: "bindings"})
+	if err != nil || len(listing.Rows) != 1 || listing.Rows[0].ImageSupply.State != "ready" {
+		t.Fatalf("read-back did not settle the task: %+v %v", listing, err)
+	}
+
+	// A 401 attributed to the just-installed generation should enqueue one
+	// recovery, even when the same target observation is read repeatedly.
+	row := *remote.Load()
+	endpoint, status := "web_poll", http.StatusUnauthorized
+	row.State = "reauth_required"
+	row.Observation = &store.ImageObservation{ID: "47cdbcd0-8885-4a6b-a300-e428d44e006a", Kind: "auth_invalid", Stage: "poll", SourceEndpoint: &endpoint,
+		ObservedWebUserID: row.WebUserID, HTTPStatus: &status, Code: "upstream_401", ManagedRevision: row.ActiveRevision, CredentialRevision: row.CredentialRevision, CheckedAt: time.Now().UTC()}
+	for range 2 {
+		if err = history.ReconcileImageAccount(ctx, "image-test", row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recovery, err := history.ClaimImageTask(ctx, "login")
+	if err != nil || recovery == nil || recovery.Reason != "reauthorize" || recovery.ManagedRevision <= task.ManagedRevision || recovery.Credentials != nil {
+		t.Fatalf("missing recovery for current 401: %v", err)
+	}
+	duplicate, err := history.ClaimImageTask(ctx, "login")
+	if err != nil || duplicate != nil {
+		t.Fatal("duplicated recovery")
+	}
+	_, original, err := history.GetOAuthResultByID(ctx, task.AccountID)
+	if err != nil || original.RefreshToken != "codex-rt" {
+		t.Fatal("web delivery changed the Codex credentials")
+	}
+}
+
+func TestImageSupplyClientRejectsRedirectsAndInvalidPointReceipts(t *testing.T) {
+	var redirected atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirected":
+			redirected.Store(true)
+		case "/internal/accounts":
+			if r.URL.Query().Get("account_id") == "1" {
+				http.Redirect(w, r, "/redirected", http.StatusTemporaryRedirect)
+				return
+			}
+			_, _ = w.Write([]byte(`{"target_instance":"image-test"}`))
+		}
+	}))
+	defer target.Close()
+	keyFile := filepath.Join(t.TempDir(), "image.key")
+	if err := os.WriteFile(keyFile, []byte("fixture-only-management-key-01234567"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENAI_LOGIN_IMAGE_URL", target.URL)
+	t.Setenv("OPENAI_LOGIN_IMAGE_SOURCE_INSTANCE", "auth-test")
+	t.Setenv("OPENAI_LOGIN_IMAGE_TARGET_INSTANCE", "image-test")
+	t.Setenv("OPENAI_LOGIN_IMAGE_KEY_FILE", keyFile)
+	client, err := loadImageSupplyClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{1, 2} {
+		_, err = client.point(context.Background(), id)
+		var code *imageManagementError
+		if !errors.As(err, &code) || code.code != "invalid_response" {
+			t.Fatalf("bad response was mistakenly usable: %v", err)
+		}
+	}
+	if redirected.Load() {
+		t.Fatal("management client followed a redirect")
+	}
+}

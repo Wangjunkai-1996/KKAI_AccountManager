@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · KKAI AUTH</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#f4f6fa;color:#172033;font:16px/1.6 system-ui,-apple-system,"PingFang SC",sans-serif}main{width:100%;max-width:400px;padding:36px;background:white;border:1px solid #e0e5ee;border-radius:18px;box-shadow:0 14px 45px #1e315510}.brand{font-size:13px;font-weight:700;letter-spacing:.12em;color:#596984}h1{margin:8px 0 26px;font-size:27px}label{display:block;margin:16px 0 6px;font-weight:600;font-size:14px}input,button{width:100%;min-height:46px;border-radius:8px;font:inherit}input{padding:10px 12px;border:1px solid #aab6c7;background:#fff;color:#172033}input:focus{outline:3px solid #c9dcff;border-color:#3266b8}button{margin-top:26px;border:0;background:#245cc0;color:white;font-weight:600;cursor:pointer}button:hover{background:#1d4d9f}button:focus-visible{outline:3px solid #9abaf0;outline-offset:3px}.error{padding:10px 12px;background:#fff0f0;color:#a22028;border-radius:8px;font-size:14px}@media(max-width:420px){main{padding:26px}}
+  </style>
+</head>
+<body><main>
+  <div class="brand">KKAI AUTH</div>
+  <h1>登录管理平台</h1>
+  {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+  <form action="/login" method="post" autocomplete="on">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label for="username">用户名</label>
+    <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="128" required autofocus>
+    <label for="password">密码</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+    <button type="submit">登录</button>
+  </form>
+</main></body></html>

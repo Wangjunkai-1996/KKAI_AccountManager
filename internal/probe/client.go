@@ -299,6 +299,32 @@ func classifyHTTP(status int, body []byte) Result {
 // classifyError uses exact known codes and two narrowly scoped model messages.
 // Upstream free text is never returned or persisted.
 func classifyError(item upstreamError) Result {
+	// A personal terminal result is authoritative even when another field
+	// describes a workspace or credential failure.
+	message := strings.ToLower(strings.Join(strings.Fields(item.Message), " "))
+	if strings.Contains(message, "you do not have an account because it has been deleted or deactivated.") {
+		r := failure("account_unavailable", "")
+		r.ErrorCode = "deleted_or_deactivated"
+		return r
+	}
+	for _, raw := range []string{item.Code, item.Type} {
+		code := strings.ToLower(strings.TrimSpace(raw))
+		var outcome string
+		switch accountstate.OfficialStatus(code) {
+		case "deleted":
+			outcome = "account_deleted"
+		case "deactivated":
+			outcome = "account_disabled"
+		}
+		if code == "deleted_or_deactivated" {
+			outcome = "account_unavailable"
+		}
+		if outcome != "" {
+			r := failure(outcome, "")
+			r.ErrorCode = code
+			return r
+		}
+	}
 	for _, code := range []string{item.Code, item.Type} {
 		code = strings.ToLower(strings.TrimSpace(code))
 		outcome := ""
@@ -309,8 +335,8 @@ func classifyError(item upstreamError) Result {
 			outcome = "credential_revoked"
 		case "invalid_token", "invalid_api_key", "authentication_error", "unauthorized":
 			outcome = "unauthorized"
-		case "deleted_or_deactivated":
-			outcome = "account_unavailable"
+		case "payment_required", "subscription_expired", "deactivated_workspace":
+			outcome = "workspace_issue"
 		case "unsupported_country_region_territory":
 			outcome = "region_restricted"
 		case "rate_limit_exceeded", "rate_limit_error", "too_many_requests":
@@ -321,25 +347,12 @@ func classifyError(item upstreamError) Result {
 			outcome = "model_unavailable"
 		case "server_error", "internal_server_error", "server_is_overloaded", "service_unavailable":
 			outcome = "upstream_error"
-		default:
-			switch accountstate.OfficialStatus(code) {
-			case "deleted":
-				outcome = "account_deleted"
-			case "deactivated":
-				outcome = "account_disabled"
-			}
 		}
 		if outcome != "" {
 			r := failure(outcome, "")
 			r.ErrorCode = code
 			return r
 		}
-	}
-	message := strings.ToLower(strings.Join(strings.Fields(item.Message), " "))
-	if strings.Contains(message, "you do not have an account because it has been deleted or deactivated.") {
-		r := failure("account_unavailable", "")
-		r.ErrorCode = "deleted_or_deactivated"
-		return r
 	}
 	if strings.Contains(message, "model") && (strings.Contains(message, "is not supported when using codex with a chatgpt account") || strings.Contains(message, "does not exist or you do not have access to it")) {
 		r := failure("model_unavailable", "")
@@ -371,7 +384,7 @@ func failure(outcome, stage string) Result {
 	messages := map[string]string{
 		"ok": "本次模型调用正常", "credential_missing": "缺少访问令牌，请重新登录", "credential_incomplete": "本地凭据信息不完整",
 		"access_token_expired": "访问令牌已过期，凭据待更新", "unauthorized": "当前访问令牌鉴权失败", "credential_revoked": "当前访问令牌已撤销或失效",
-		"account_disabled": "上游报告账号停用", "account_deleted": "上游报告账号已删除", "account_unavailable": "上游报告账号删除或停用，未明确区分",
+		"workspace_issue": "上游报告工作区或订阅不可用", "account_disabled": "上游报告账号停用", "account_deleted": "上游报告账号已删除", "account_unavailable": "上游报告账号删除或停用，未明确区分",
 		"upstream_challenge": "上游要求安全验证，无法判断账号是否失效", "forbidden": "请求被拒绝，原因待确认", "region_restricted": "上游报告地区限制",
 		"rate_limited": "当前请求受到限流", "quota_exhausted": "当前额度不足", "model_unavailable": "此账号无法调用指定模型",
 		"request_rejected": "检测请求被拒绝，请检查协议兼容性", "upstream_error": "上游暂时异常", "proxy_error": "代理连接或认证失败",

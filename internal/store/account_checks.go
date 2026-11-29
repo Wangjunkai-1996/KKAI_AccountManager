@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/accountstate"
 )
 
 const AccountCheckModel = "gpt-5.6-luna"
@@ -133,6 +135,11 @@ func requiredActionForCheck(check *AccountCheck) string {
 	evidence := AccountCheckResult{ErrorCode: check.ErrorCode, StreamErrorCode: check.StreamErrorCode, Outcome: check.Outcome}
 	if status, _ := lifecycleStatusForAccountCheck(evidence); status != "" {
 		return ""
+	}
+	for _, value := range []string{check.ErrorCode, check.StreamErrorCode} {
+		if accountstate.IsWorkspaceIssueCode(value) {
+			return "workspace_issue"
+		}
 	}
 	for _, value := range []string{check.ErrorCode, check.StreamErrorCode, check.Outcome} {
 		switch strings.ToLower(strings.TrimSpace(value)) {
@@ -638,6 +645,11 @@ func (s *Store) FinishAccountCheck(ctx context.Context, id int64, result Account
 			}
 		}
 	}
+	if state == "finished" {
+		if err = recordWorkspaceCheckTx(ctx, tx, item, result); err != nil {
+			return batch, err
+		}
+	}
 	if batch.State == "active" && state == "finished" && result.Outcome == "proxy_error" && result.ProxyHTTPStatus != nil && *result.ProxyHTTPStatus == 407 {
 		if _, err = tx.ExecContext(ctx, `UPDATE account_check_batches SET state='stopping',stop_reason='shared_proxy_failure' WHERE id=? AND state='active'`, batch.ID); err != nil {
 			return batch, err
@@ -649,7 +661,7 @@ func (s *Store) FinishAccountCheck(ctx context.Context, id int64, result Account
 	if err = settleCheckBatch(ctx, tx, batch.ID, now); err != nil {
 		return batch, err
 	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE request_key=?`, fmt.Sprintf("account_check:%d", id)); err != nil {
+	if _, err = tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE request_key IN (?1,'quarantine:'||?1)`, fmt.Sprintf("account_check:%d", id)); err != nil {
 		return batch, err
 	}
 	batch, err = readCheckBatch(ctx, tx, batch.ID)

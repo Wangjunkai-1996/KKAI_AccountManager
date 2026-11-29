@@ -4,7 +4,6 @@ package login
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -134,16 +133,19 @@ type loginRetryBudgetKey struct{}
 
 // LoginResult contains the result of a successful login
 type LoginResult struct {
-	AccountID        int64 `json:"account_id,omitempty"`
-	Delivery         any   `json:"delivery,omitempty"`
-	AccessToken      string
-	RefreshToken     string
-	ChatGPTAccountID string
-	OrganizationID   string
-	PlanType         string
-	Email            string
-	ExpiresAt        int64
-	ExpiresIn        int
+	PlanRetries          int    `json:"plan_retries,omitempty"`
+	PlanRetryMessage     string `json:"plan_retry_message,omitempty"`
+	AccountID            int64  `json:"account_id,omitempty"`
+	Delivery             any    `json:"delivery,omitempty"`
+	AccessToken          string
+	RefreshToken         string
+	ChatGPTAccountID     string
+	OrganizationID       string
+	PlanType             string
+	Email                string
+	ExpiresAt            int64
+	ExpiresIn            int
+	AccessTokenExpiresAt *int64 `json:"-"`
 }
 
 // NewService creates a new login service
@@ -654,22 +656,19 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 	if err != nil {
 		return nil, fmt.Errorf("生成 PKCE verifier 失败: %w", err)
 	}
-	challenge := sha256.Sum256([]byte(codeVerifier))
-	params := url.Values{
-		"response_type":              {"code"},
-		"client_id":                  {oauthClientID},
-		"redirect_uri":               {oauthRedirectURI},
-		"scope":                      {"openid profile email offline_access"},
-		"state":                      {state},
-		"code_challenge":             {base64.RawURLEncoding.EncodeToString(challenge[:])},
-		"code_challenge_method":      {"S256"},
-		"id_token_add_organizations": {"true"},
-		"codex_cli_simplified_flow":  {"true"},
+	profile := oauthProfileFor(ctx)
+	authorizeURL, err := profile.authorizeURL(state, codeVerifier)
+	if err != nil {
+		return nil, err
 	}
-	authorizeURL := oauthAuthorize + "?" + params.Encode()
 	callbackURLCh := make(chan string, 1)
 	cloudflareChallengeCh := make(chan struct{}, 1)
 	authStatusCh := make(chan error, 4)
+	if profile == webImageOAuth {
+		if err := captureWebImageCallback(page, callbackURLCh); err != nil {
+			return nil, err
+		}
+	}
 	page.OnRequest(func(request playwright.Request) {
 		requestURL := request.URL()
 		if request.Method() != http.MethodGet || request.IsNavigationRequest() {
@@ -677,7 +676,7 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 				log.Printf("   🌐 OpenAI 请求: %s %s", request.Method(), requestPath)
 			}
 		}
-		if strings.HasPrefix(requestURL, oauthRedirectURI+"?") || requestURL == oauthRedirectURI {
+		if profile == codexOAuth && profile.matchesCallback(requestURL) {
 			select {
 			case callbackURLCh <- requestURL:
 			default:
@@ -710,6 +709,9 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 		return nil, fmt.Errorf("邮箱输入框未找到: %w", err)
 	}
 
+	if profile == webImageOAuth && !webImageAuthPage(page.URL()) {
+		return nil, ErrUnexpectedAuthPage
+	}
 	if err := page.Fill("input[name='username'], input[type='email']", email); err != nil {
 		return nil, fmt.Errorf("填写邮箱失败: %w", err)
 	}
@@ -732,6 +734,9 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 		return nil, err
 	}
 
+	if profile == webImageOAuth && !webImageAuthPage(page.URL()) {
+		return nil, ErrUnexpectedAuthPage
+	}
 	if err := page.Fill("input[name='password'], input[type='password']", password); err != nil {
 		return nil, fmt.Errorf("填写密码失败: %w", err)
 	}
@@ -752,7 +757,7 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 		return nil, err
 	}
 
-	code, err := oauthCallbackCode(callbackURL, state)
+	code, err := profile.callbackCode(callbackURL, state)
 	if err != nil {
 		return nil, err
 	}
@@ -769,12 +774,23 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 		return nil, errors.New("OAuth token 响应缺少 refresh_token")
 	}
 
+	if profile == webImageOAuth {
+		// The image service verifies the identity and plan with the upstream.
+		return &LoginResult{AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken}, nil
+	}
+
 	identity, err := parseOAuthIdentity(tokens.AccessToken, tokens.IDToken)
 	if err != nil {
 		return nil, fmt.Errorf("解析 OAuth 身份信息失败: %w", err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(email), identity.Email) {
 		return nil, errors.New("OAuth 返回的账号与本次登录账号不一致")
+	}
+	if identity.AccessTokenExpiresAt == nil && tokens.ExpiresIn > 0 {
+		expiresAt := time.Now().Unix() + tokens.ExpiresIn
+		if expiresAt > 0 {
+			identity.AccessTokenExpiresAt = &expiresAt
+		}
 	}
 	if identity.ExpiresAt <= 0 && tokens.ExpiresIn > 0 {
 		identity.ExpiresAt = time.Now().Unix() + tokens.ExpiresIn
@@ -786,14 +802,15 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 
 	log.Printf("   ✅ OAuth token 交换成功")
 	return &LoginResult{
-		AccessToken:      tokens.AccessToken,
-		RefreshToken:     tokens.RefreshToken,
-		ChatGPTAccountID: identity.ChatGPTAccountID,
-		OrganizationID:   identity.OrganizationID,
-		PlanType:         identity.PlanType,
-		Email:            identity.Email,
-		ExpiresAt:        identity.ExpiresAt,
-		ExpiresIn:        expiresIn,
+		AccessToken:          tokens.AccessToken,
+		RefreshToken:         tokens.RefreshToken,
+		ChatGPTAccountID:     identity.ChatGPTAccountID,
+		OrganizationID:       identity.OrganizationID,
+		PlanType:             identity.PlanType,
+		Email:                identity.Email,
+		ExpiresAt:            identity.ExpiresAt,
+		ExpiresIn:            expiresIn,
+		AccessTokenExpiresAt: identity.AccessTokenExpiresAt,
 	}, nil
 }
 
@@ -899,7 +916,7 @@ func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbac
 				mfaSubmitted = true
 				continue
 			}
-			if u.Path != "/sign-in-with-chatgpt/codex/consent" || consentSubmitted {
+			if oauthProfileFor(ctx) != codexOAuth || u.Path != "/sign-in-with-chatgpt/codex/consent" || consentSubmitted {
 				continue
 			}
 			emitProgress(ctx, "consent", "正在确认授权")
@@ -1082,6 +1099,11 @@ func (s *Service) LoginWithProxies(email, password, totpSecret, proxy, upstream 
 // LoginWithProxiesContext applies one deadline across browser attempts, proxy fallback,
 // and token exchange. Cancellation waits for browser cleanup before returning.
 func (s *Service) LoginWithProxiesContext(ctx context.Context, email, password, totpSecret, proxy, upstream string) (*LoginResult, error) {
+	return s.loginForProfile(ctx, codexOAuth, email, password, totpSecret, proxy, upstream)
+}
+
+func (s *Service) loginForProfile(ctx context.Context, profile oauthProfile, email, password, totpSecret, proxy, upstream string) (*LoginResult, error) {
+	ctx = context.WithValue(ctx, oauthProfileKey{}, profile)
 	config, err := s.loginConfig(proxy, upstream)
 	if err != nil {
 		return nil, err
@@ -1153,27 +1175,24 @@ type oauthTokenResponse struct {
 }
 
 type oauthIdentity struct {
-	ChatGPTAccountID string
-	OrganizationID   string
-	PlanType         string
-	Email            string
-	ExpiresAt        int64
+	AccessTokenExpiresAt *int64
+	ChatGPTAccountID     string
+	OrganizationID       string
+	PlanType             string
+	Email                string
+	ExpiresAt            int64
 }
 
 func (s *Service) exchangeCode(ctx context.Context, code, verifier string) (*oauthTokenResponse, error) {
-	form := url.Values{
-		"grant_type":    {"authorization_code"},
-		"client_id":     {oauthClientID},
-		"code":          {code},
-		"redirect_uri":  {oauthRedirectURI},
-		"code_verifier": {verifier},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, oauthToken, strings.NewReader(form.Encode()))
+	profile := oauthProfileFor(ctx)
+	req, err := profile.tokenRequest(ctx, code, verifier)
 	if err != nil {
-		return nil, fmt.Errorf("创建 OAuth token 请求失败: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	client := &http.Client{Timeout: s.config.Timeout}
+	if profile == webImageOAuth {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	if s.config.Proxy != "" {
 		proxyURL, err := parseHTTPProxy(s.config.Proxy)
 		if err != nil {
@@ -1188,12 +1207,18 @@ func (s *Service) exchangeCode(ctx context.Context, code, verifier string) (*oau
 		return nil, fmt.Errorf("请求 OAuth token 失败: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
 	if err != nil {
 		return nil, fmt.Errorf("读取 OAuth token 响应失败: %w", err)
 	}
+	if len(body) > 64<<10 {
+		return nil, errors.New("OAuth token 响应超过大小限制")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		code, message := authResponseDetails(body)
+		if profile == webImageOAuth {
+			message = ""
+		}
 		var cause error
 		if strings.EqualFold(resp.Header.Get("cf-mitigated"), "challenge") {
 			cause = ErrCloudflareChallenge
@@ -1203,7 +1228,7 @@ func (s *Service) exchangeCode(ctx context.Context, code, verifier string) (*oau
 			Cause:        cause,
 			Status:       resp.StatusCode,
 			StatusText:   resp.Status,
-			Path:         "auth.openai.com/oauth/token",
+			Path:         strings.TrimPrefix(profile.tokenEndpoint(), "https://"),
 			Stage:        LoginStageToken,
 			UpstreamCode: code,
 			Message:      message,
@@ -1498,6 +1523,7 @@ func parseOAuthIdentity(accessToken, idToken string) (*oauthIdentity, error) {
 		// only a fallback when the access token has no usable expiry claim.
 		if access.ExpiresAt > 0 {
 			identity.ExpiresAt = access.ExpiresAt
+			identity.AccessTokenExpiresAt = &access.ExpiresAt
 		}
 	}
 	if identity.ExpiresAt == 0 {
@@ -1750,25 +1776,7 @@ func detectAccessBlock(page playwright.Page, cloudflareChallengeCh <-chan struct
 }
 
 func oauthCallbackCode(rawURL, expectedState string) (string, error) {
-	callback, err := url.Parse(rawURL)
-	if err != nil {
-		return "", errors.New("解析 OAuth 回调失败")
-	}
-	query := callback.Query()
-	if query.Get("state") != expectedState {
-		return "", errors.New("OAuth state 校验失败")
-	}
-	if code := query.Get("error"); code != "" {
-		normalized := normalizeAuthCode(code)
-		if normalized == "" {
-			normalized = LoginErrorOAuth
-		}
-		return "", &authRejectionError{Code: normalized, Message: sanitizeLoginText(query.Get("error_description")), Stage: "oauth"}
-	}
-	if code := query.Get("code"); code != "" {
-		return code, nil
-	}
-	return "", errors.New("OAuth 回调缺少 authorization code")
+	return codexOAuth.callbackCode(rawURL, expectedState)
 }
 
 func authFailureWithPage(page playwright.Page, failure error) error {

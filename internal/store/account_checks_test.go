@@ -538,7 +538,7 @@ func TestRequiredActionPrefersExplicitCredentialCodeOverHTTPStatus(t *testing.T)
 		{name: "token expired", errorCode: "token_expired", want: "verify_remote_refresh"},
 		{name: "specific expiry beats generic unauthorized", outcome: "unauthorized", streamCode: "access_token_expired", want: "verify_remote_refresh"},
 		{name: "specific revocation beats generic expiry", outcome: "access_token_expired", errorCode: "token_revoked", want: "reauthorize"},
-		{name: "terminal evidence beats unauthorized", outcome: "unauthorized", streamCode: "subscription_expired"},
+		{name: "workspace evidence beats unauthorized", outcome: "unauthorized", streamCode: "subscription_expired", want: "workspace_issue"},
 		{name: "token revoked", streamCode: "token_revoked", want: "reauthorize"},
 		{name: "bare unauthorized", outcome: "", want: "reauthorize"},
 	} {

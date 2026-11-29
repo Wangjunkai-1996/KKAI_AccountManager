@@ -429,7 +429,6 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 		return run(ctx)
 	}
 	var options store.DeliveryOptions
-	importer := sub2Importer
 	if req.AutoDeliver {
 		requested := req.DeliveryOptions
 		if requested == nil && accountID > 0 {
@@ -452,8 +451,62 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 		return nil, err
 	}
 	defer attempt.Release()
+	if !attempt.NewAccount {
+		return finishHistoryLogin(ctx, attempt, req.AutoDeliver, options, run)
+	}
+	// New-account qualification is owned by this request, not by a historical
+	// status flag. Each OAuth invocation gets one browser attempt and shares
+	// the same deadline, so nested transport retries cannot multiply the cap.
+	ctx, cancelLogin := context.WithTimeout(ctx, *loginTimeout)
+	defer cancelLogin()
+	ctx = login.WithSingleAttempt(ctx)
+	continuation := attempt.ContinueFirstLogin
+	for retries := 0; ; retries++ {
+		result, err := finishHistoryLogin(ctx, attempt, req.AutoDeliver, options, run)
+		if err != nil || result == nil {
+			return result, err
+		}
+		result.PlanRetries = retries
+		if !store.IsFreePlan(result.PlanType) {
+			return result, nil
+		}
+		if retries == 3 {
+			result.PlanRetryMessage = "已重新登录 3 次，仍为 Free，仅保留在 AUTH"
+			return result, nil
+		}
+		if err := waitFirstFreeRetry(ctx, retries+1); err != nil {
+			return nil, err
+		}
+		next, err := continuation(ctx)
+		if err != nil {
+			return nil, err
+		}
+		attempt = next
+	}
+}
+
+func waitFirstFreeRetry(ctx context.Context, retry int) error {
+	login.ReportProgress(ctx, "plan_retry", fmt.Sprintf("套餐仍为 Free，等待后第 %d/3 次重新登录", retry))
+	timer := time.NewTimer(firstFreeRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+var firstFreeRetryDelay = 10 * time.Second
+
+func finishHistoryLogin(ctx context.Context, attempt store.Attempt, autoDeliver bool, options store.DeliveryOptions, run func(context.Context) (*login.LoginResult, error)) (*login.LoginResult, error) {
+	persistCtx := ctx
 	expectedCredentialVersion, versionErr := loginHistory.GetAccountCredentialVersion(persistCtx, attempt.AccountID)
-	result, loginErr := run(ctx)
+	var result *login.LoginResult
+	loginErr := ctx.Err()
+	if loginErr == nil {
+		result, loginErr = run(ctx)
+	}
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer finishCancel()
 	if loginErr == nil && result != nil {
@@ -492,11 +545,12 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 		}
 		return nil, fmt.Errorf("login returned no result")
 	}
-	stored := &store.Result{AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ChatGPTAccountID: result.ChatGPTAccountID, OrganizationID: result.OrganizationID, PlanType: result.PlanType, ExpiresAt: result.ExpiresAt, ExpiresIn: result.ExpiresIn}
+	stored := &store.Result{AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ChatGPTAccountID: result.ChatGPTAccountID, OrganizationID: result.OrganizationID, PlanType: result.PlanType, ExpiresAt: result.ExpiresAt, ExpiresIn: result.ExpiresIn, AccessTokenExpiresAt: result.AccessTokenExpiresAt}
 	result.AccountID = attempt.AccountID
 	var delivery store.AccountDelivery
-	if req.AutoDeliver {
-		delivery, err = loginHistory.FinishAttemptAndQueueDelivery(finishCtx, attempt.ID, stored, importer.destinationKey, options)
+	var err error
+	if autoDeliver {
+		delivery, err = loginHistory.FinishAttemptAndQueueDelivery(finishCtx, attempt.ID, stored, sub2Importer.destinationKey, options)
 	} else {
 		err = loginHistory.FinishAttempt(finishCtx, attempt.ID, true, stored, nil)
 	}

@@ -62,15 +62,16 @@ type sub2RecoveryRequest struct {
 }
 
 type recoveryOAuthCredentials struct {
-	AccessToken      string `json:"access_token"`
-	RefreshToken     string `json:"refresh_token"`
-	ClientID         string `json:"client_id"`
-	Email            string `json:"email"`
-	ChatGPTAccountID string `json:"chatgpt_account_id"`
-	OrganizationID   string `json:"organization_id"`
-	PlanType         string `json:"plan_type"`
-	ExpiresAt        int64  `json:"expires_at"`
-	ExpiresIn        int    `json:"expires_in"`
+	AccessTokenExpiresAt *int64 `json:"-"`
+	AccessToken          string `json:"access_token"`
+	RefreshToken         string `json:"refresh_token"`
+	ClientID             string `json:"client_id"`
+	Email                string `json:"email"`
+	ChatGPTAccountID     string `json:"chatgpt_account_id"`
+	OrganizationID       string `json:"organization_id"`
+	PlanType             string `json:"plan_type"`
+	ExpiresAt            int64  `json:"expires_at"`
+	ExpiresIn            int    `json:"expires_in"`
 }
 
 type sub2APIError struct {
@@ -525,6 +526,16 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 	if currentTask.State == store.RecoveryCompleted || currentTask.State == store.RecoveryCanceled || currentTask.ErrorCode == store.RecoveryPlanUnconfirmed {
 		return
 	}
+	workspacePaused := func() bool {
+		paused, err := s.store.PauseWorkspaceRecoveryIfDisabled(ctx, task.ID)
+		if err != nil {
+			s.pauseRecovery(task.ID, err)
+		}
+		return paused || err != nil
+	}
+	if workspacePaused() {
+		return
+	}
 
 	if failure, err := s.recoveryAutomationFailure(ctx, task.AccountID, task.ID); err != nil {
 		s.pauseRecovery(task.ID, err)
@@ -631,13 +642,23 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 			return
 		}
 	}
+	var pauseStamp string
 	if scheduled {
 		if !s.setState(task.ID, store.RecoveryDisablingSchedule, "正在暂时关闭 Sub2 调度") {
 			return
 		}
-		if err := s.setSchedulable(ctx, task.Sub2AccountID, false); err != nil {
+		var pause map[string]any
+		if err := s.setSchedulableReceipt(ctx, task.Sub2AccountID, false, &pause); err != nil {
 			fail(store.RecoveryDisablingSchedule, err)
 			return
+		}
+		oldStamp, _ := detail["updated_at"].(string)
+		newStamp, _ := pause["updated_at"].(string)
+		oldTime, oldErr := time.Parse(time.RFC3339Nano, oldStamp)
+		newTime, newErr := time.Parse(time.RFC3339Nano, newStamp)
+		if value, known := boolField(pause, "schedulable"); known && !value && toFloat(pause["id"]) == float64(task.Sub2AccountID) &&
+			oldErr == nil && newErr == nil && newTime.After(oldTime) {
+			pauseStamp = newStamp
 		}
 	}
 	var oauth recoveryOAuthCredentials
@@ -656,6 +677,30 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		}
 		oauth, err = s.loginAgain(ctx, task.ID, account, lease)
 		if err != nil {
+			var observation *workspaceLoginObservation
+			if errors.As(err, &observation) && task.OriginalSchedulable && pauseStamp != "" {
+				latest, readErr := s.sub2Account(withSub2StatusFresh(ctx), task.Sub2AccountID)
+				currentStamp, _ := latest["updated_at"].(string)
+				scheduled, known := boolField(latest, "schedulable")
+				extra, _ := latest["extra"].(map[string]any)
+				_, hasMarker := extra["kkai_auth_recovery"]
+				if readErr == nil && known && !scheduled && !hasMarker && currentStamp == pauseStamp &&
+					verifySub2AccountIdentity(latest, task.Sub2AccountID, task.AccountID, account) == nil && boundImportMarkerMatches(latest, binding) {
+					key := fmt.Sprintf("workspace:login:%d", observation.attemptID)
+					held, holdErr := s.store.HoldWorkspaceRecovery(ctx, task.AccountID, task.SourceCredentialAttemptID, binding, key, store.WorkspaceRecoveryCheckpoint{TaskID: task.ID, RemoteUpdatedAt: pauseStamp})
+					if holdErr != nil {
+						fail(store.RecoveryLoggingIn, holdErr)
+						return
+					}
+					if held {
+						return
+					}
+				}
+			}
+			if observation != nil {
+				require(store.RecoveryLoggingIn, describeLoginError(observation.error).Code)
+				return
+			}
 			if !s.paused.Load() {
 				fail(store.RecoveryLoggingIn, classifyRecoveryLoginError(err))
 			}
@@ -741,6 +786,11 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		return
 	}
 	if !alreadyApplied {
+		if special, _, _, fenceErr := s.store.WorkspaceRecoveryFence(ctx, task, currentBinding); fenceErr != nil ||
+			special && s.verifyRecoveryRetry(ctx, task, beforeApply, account, currentBinding) != nil {
+			require(store.RecoveryIdentityVerified, "checkpoint_unconfirmed")
+			return
+		}
 		if !s.setState(task.ID, store.RecoveryApplyingCredentials, "正在写回原 Sub2 账号") {
 			return
 		}
@@ -754,6 +804,9 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 				require(store.RecoveryApplyingCredentials, "checkpoint_unconfirmed")
 				return
 			}
+		}
+		if workspacePaused() {
+			return
 		}
 		if err := s.applyCredentials(ctx, task, oauth); err != nil {
 			fail(store.RecoveryApplyingCredentials, err)
@@ -780,8 +833,35 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 	if !s.setState(task.ID, store.RecoveryCredentialsApplied, "凭据已写回，正在通过 Sub2 检测可用性") {
 		return
 	}
+	if workspacePaused() {
+		return
+	}
 	if err := s.verifySub2AccountProbe(ctx, task.Sub2AccountID); err != nil {
 		failure := classifyRecoveryError(err)
+		if workspaceIssue(failure.Code) {
+			key := fmt.Sprintf("workspace:sub2:%d:%d:writeback:0", task.ID, task.ResultCredentialAttemptID)
+			if err := s.store.RecordWorkspaceProbe(ctx, task, binding, failure.Code, key); err != nil {
+				fail(store.RecoveryCredentialsApplied, err)
+				return
+			}
+			// Confirm the same paused revision on both sides of the probe.
+			latest, readErr := s.sub2Account(withSub2StatusFresh(ctx), task.Sub2AccountID)
+			oldStamp, _ := after["updated_at"].(string)
+			newStamp, _ := latest["updated_at"].(string)
+			paused, known := boolField(latest, "schedulable")
+			if readErr == nil && known && !paused && oldStamp != "" && oldStamp == newStamp && recoveryMarkerMatches(latest, task) && verifySub2RecoveryMetadata(latest, task.Sub2AccountID, task.AccountID, account, binding) == nil {
+				held, holdErr := s.store.HoldWorkspaceRecovery(ctx, task.AccountID, task.ResultCredentialAttemptID, binding, key, store.WorkspaceRecoveryCheckpoint{TaskID: task.ID, RemoteUpdatedAt: newStamp})
+				if holdErr != nil {
+					fail(store.RecoveryCredentialsApplied, holdErr)
+					return
+				}
+				if held {
+					return
+				}
+			}
+			require(store.RecoveryCredentialsApplied, failure.Code)
+			return
+		}
 		if accountDeactivationConfirmed(failure.Code) {
 			if err := s.handleOfficialSub2Probe(ctx, lease, binding, task.ResultCredentialAttemptID, failure); err != nil {
 				fail(store.RecoveryCredentialsApplied, err)
@@ -834,6 +914,16 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		return
 	}
 	if !s.setState(task.ID, store.RecoveryEnablingSchedule, "检测成功，正在开启 Sub2 调度") {
+		return
+	}
+	if workspacePaused() {
+		return
+	}
+	if failure, err := s.automationFailure(ctx, task.AccountID); err != nil {
+		fail(store.RecoveryEnablingSchedule, err)
+		return
+	} else if failure != nil {
+		fail(store.RecoveryEnablingSchedule, failure)
 		return
 	}
 	if err := s.setSchedulable(ctx, task.Sub2AccountID, true); err != nil {
@@ -905,6 +995,13 @@ func (s *sub2RecoveryService) pauseSchedule(id int64) {
 	}
 }
 
+type workspaceLoginObservation struct {
+	error
+	attemptID int64
+}
+
+func (e *workspaceLoginObservation) Unwrap() error { return e.error }
+
 func (s *sub2RecoveryService) loginAgain(ctx context.Context, taskID int64, account store.Account, lease *store.AccountRecoveryLease) (recoveryOAuthCredentials, error) {
 	var out recoveryOAuthCredentials
 	if failure, err := s.recoveryAutomationFailure(ctx, account.ID, taskID); err != nil {
@@ -961,6 +1058,9 @@ func (s *sub2RecoveryService) loginAgain(ctx context.Context, taskID int64, acco
 				log.Printf("检测确认账号已停用，但清理 Sub2 账号失败: account_id=%d", account.ID)
 			}
 		}
+		if workspaceIssue(info.Code) {
+			return out, &workspaceLoginObservation{error: loginErr, attemptID: attempt.ID}
+		}
 		return out, loginErr
 	}
 	if result == nil || strings.TrimSpace(result.AccessToken) == "" || strings.TrimSpace(result.RefreshToken) == "" {
@@ -972,7 +1072,7 @@ func (s *sub2RecoveryService) loginAgain(ctx context.Context, taskID int64, acco
 		}
 		return out, errors.New("login returned incomplete credentials")
 	}
-	out = recoveryOAuthCredentials{AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ClientID: recoveryClientID, Email: result.Email, ChatGPTAccountID: result.ChatGPTAccountID, OrganizationID: result.OrganizationID, PlanType: result.PlanType, ExpiresAt: result.ExpiresAt, ExpiresIn: result.ExpiresIn}
+	out = recoveryOAuthCredentials{AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ClientID: recoveryClientID, Email: result.Email, ChatGPTAccountID: result.ChatGPTAccountID, OrganizationID: result.OrganizationID, PlanType: result.PlanType, ExpiresAt: result.ExpiresAt, ExpiresIn: result.ExpiresIn, AccessTokenExpiresAt: result.AccessTokenExpiresAt}
 	if err := verifyOAuthIdentity(out, account); err != nil {
 		if err := lease.FinishAttempt(finishCtx, taskID, attempt.ID, false, nil, &store.Failure{Stage: login.LoginStageToken, Code: "identity_mismatch", Message: "新登录账号身份与原账号不一致"}); err != nil {
 			if !recoveryTaskGone(err) {
@@ -982,7 +1082,7 @@ func (s *sub2RecoveryService) loginAgain(ctx context.Context, taskID int64, acco
 		}
 		return recoveryOAuthCredentials{}, &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
 	}
-	stored := &store.Result{AccessToken: out.AccessToken, RefreshToken: out.RefreshToken, ChatGPTAccountID: out.ChatGPTAccountID, OrganizationID: out.OrganizationID, PlanType: out.PlanType, ExpiresAt: out.ExpiresAt, ExpiresIn: out.ExpiresIn}
+	stored := &store.Result{AccessToken: out.AccessToken, RefreshToken: out.RefreshToken, ChatGPTAccountID: out.ChatGPTAccountID, OrganizationID: out.OrganizationID, PlanType: out.PlanType, ExpiresAt: out.ExpiresAt, ExpiresIn: out.ExpiresIn, AccessTokenExpiresAt: out.AccessTokenExpiresAt}
 	if err := lease.FinishAttempt(finishCtx, taskID, attempt.ID, true, stored, nil); err != nil {
 		if !recoveryTaskGone(err) {
 			s.pauseRecovery(taskID, err)
@@ -1066,16 +1166,27 @@ func (s *sub2RecoveryService) sub2Account(ctx context.Context, id int64) (map[st
 }
 
 func (s *sub2RecoveryService) setSchedulable(ctx context.Context, id int64, enabled bool) error {
+	return s.setSchedulableReceipt(ctx, id, enabled, nil)
+}
+
+func (s *sub2RecoveryService) setSchedulableReceipt(ctx context.Context, id int64, enabled bool, out *map[string]any) error {
 	bindings, err := s.store.ListSub2ImportsForRemoteID(ctx, s.sub2.destinationKey, id)
 	if err != nil {
 		return err
 	}
 	for _, binding := range bindings {
+		if binding.State == store.Sub2CleanupQuarantined {
+			return store.ErrSub2CleanupQuarantined
+		}
 		if binding.State == store.Sub2RemoteMissing {
 			return &recoveryOperationError{Code: "sub2_account_missing", RequiresAction: true}
 		}
 	}
-	return s.sub2JSONBody(ctx, http.MethodPost, "/admin/accounts/"+strconv.FormatInt(id, 10)+"/schedulable", map[string]any{"schedulable": enabled}, nil)
+	var response any
+	if out != nil {
+		response = out
+	}
+	return s.sub2JSONBody(ctx, http.MethodPost, "/admin/accounts/"+strconv.FormatInt(id, 10)+"/schedulable", map[string]any{"schedulable": enabled}, response)
 }
 
 func (s *sub2RecoveryService) applyCredentials(ctx context.Context, task store.AccountRecoveryTask, credentials recoveryOAuthCredentials) error {
@@ -1336,6 +1447,25 @@ func (s *sub2RecoveryService) verifyRecoveryRetry(ctx context.Context, task stor
 	}
 	scheduled, ok := boolField(detail, "schedulable")
 	if !ok {
+		return &recoveryOperationError{Code: "checkpoint_unconfirmed", RequiresAction: true}
+	}
+	if special, previous, stamp, err := s.store.WorkspaceRecoveryFence(ctx, task, binding); err != nil {
+		return &recoveryOperationError{Code: "checkpoint_unconfirmed", RequiresAction: true}
+	} else if special {
+		if scheduled || !boundImportMarkerMatches(detail, binding) {
+			return &recoveryOperationError{Code: "checkpoint_unconfirmed", RequiresAction: true}
+		}
+		if recoveryMarkerMatches(detail, task) {
+			return verifySub2RecoveryMetadata(detail, task.Sub2AccountID, task.AccountID, account, binding)
+		}
+		old := task
+		old.ResultCredentialAttemptID = previous
+		remoteStamp, _ := detail["updated_at"].(string)
+		extra, _ := detail["extra"].(map[string]any)
+		_, hasMarker := extra["kkai_auth_recovery"]
+		if remoteStamp == stamp && (previous == 0 && !hasMarker || recoveryMarkerMatches(detail, old)) {
+			return nil
+		}
 		return &recoveryOperationError{Code: "checkpoint_unconfirmed", RequiresAction: true}
 	}
 	if s.delayedRecheckRetryOwned(ctx, task, detail) {

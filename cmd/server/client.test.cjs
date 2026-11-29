@@ -73,7 +73,7 @@ el('historyClearSelectionBtn').parentElement = el('historyActionBar');
 for (const id of ['historyBatchReloginBtn', 'historyBatchImportBtn', 'historyBatchDeleteBtn']) el(id).parentElement = el('historyActionBar');
 for (const id of ['actionConfirmCancel', 'actionConfirmAccept']) el(id).parentElement = el('actionConfirmDialog');
 el('historyDetail').hidden = true;
-for (const [id, value] of Object.entries({ historyStatusFilter: 'all', historySort: 'email_asc', historyPageSize: '20', modeSelect: 'sequential', concurrency: '1' })) el(id).value = value;
+for (const [id, value] of Object.entries({ historyStatusFilter: 'common', historySort: 'email_asc', historyPageSize: '20', modeSelect: 'sequential', concurrency: '1' })) el(id).value = value;
 const document = new Element();
 document.getElementById = el;
 document.querySelectorAll = selector => selector.startsWith('.tab-btn') ? tabs : selector.startsWith('.tab-panel') ? panels : [];
@@ -89,7 +89,7 @@ let sub2Statuses = {
 let recoverySettings = { auto_recovery_enabled: false, interval_seconds: 60 };
 let checks = {}, recoveries = {}, recoveryCheckFailure = false, settingsFailure = false;
 let deliveries = {}, rechecks = {}, repairs = {}, sub2Configured = true, loginStreamGate = null, loginFailures = 0;
-let importSettings = { defaults: { group_ids: [], priority: 1, concurrency: 3 }, groups: [{id: 7, name: '稳定池'}, {id: 8, name: '<img unsafe>测试池'}], groups_available: true };
+let importSettings = { defaults: { fingerprint_mode: 'device', group_ids: [], priority: 1, concurrency: 3 }, groups: [{id: 7, name: '稳定池'}, {id: 8, name: '<img unsafe>测试池'}], groups_available: true };
 let settingsReadFailure = false, settingsReadGate = null, importSettingsSaveFailure = false, credentialsFailure = false;
 const intervals = [];
 let imports = [], lifecycleEvents = {}, historyFailure = false, historyGate = null, deleteGate = null;
@@ -420,7 +420,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     const officialDeletedRow = el('historyGrid').innerHTML.match(/<article[^>]*data-history-card="4"[^>]*>.*?<\/article>/s)?.[0];
     assert.match(officialDeletedRow || '', /官方删除/, 'AUTH deletion is shown as an official deletion source');
     assert.doesNotMatch(el('historyGrid').innerHTML, /成功复活 0 次/, 'accounts without recovery records do not show empty history buttons');
-    assert.match(el('accountTableSummary').textContent, /全部 25 · 可调度 1 · 需处理 \d+ · 处理中 \d+/);
+    assert.match(el('accountTableSummary').textContent, /常用 25 · 可调度 1 · 需处理 \d+ · 处理中 \d+/);
     await change('historyStatusFilter', 'schedulable');
     assert.match(el('historyGrid').innerHTML, /data-history-card="1"/);
     assert.doesNotMatch(el('historyGrid').innerHTML, /data-history-card="2"/, 'unschedulable accounts are excluded');
@@ -955,6 +955,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     const parameters = run('chooseDeliveryOptions()'); await flush();
     assert.match(el('deliveryGroups').innerHTML, /&lt;img unsafe&gt;/);
     assert.doesNotMatch(el('deliveryGroups').innerHTML, /<img/);
+    el('deliveryFingerprintMode').value = 'session';
     el('deliveryPriority').value = '4'; el('deliveryConcurrency').value = '12'; el('deliverySaveDefault').checked = true;
     el('deliveryMerchant').value = '  主池🌙  ';
     el('deliveryDeadline').value = '  2026-12-31  ';
@@ -965,7 +966,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal(run('deliveryBatchOptions.priority'), 1, 'failed save does not silently apply the requested defaults');
     importSettingsSaveFailure = false;
     await el('deliveryOptionsForm').emit('submit'); await parameters;
-    assert.deepEqual(importSettings.defaults, { group_ids: [7], priority: 4, concurrency: 12, merchant: '主池🌙', deadline: '2026-12-31' });
+    assert.deepEqual(importSettings.defaults, { fingerprint_mode: 'session', group_ids: [7], priority: 4, concurrency: 12, merchant: '主池🌙', deadline: '2026-12-31' });
     assert.match(el('deliveryOptionsSummary').textContent, /稳定池.*优先级 4.*账号并发 12/);
     const unavailable = run('chooseDeliveryOptions()'); settingsReadFailure = true; await flush();
     // The already-running read may have completed before this flag; a fresh open exercises failure.
@@ -983,7 +984,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     const savedChooserBatch = run('JSON.stringify(deliveryBatchOptions)');
     run('deliveryBatchOptions = null');
     importSettings.groups_available = false;
-    const isolatedOptions = { group_ids: [], priority: 6, concurrency: 2, merchant: '独立账号', deadline: '2026-12-31' };
+    const isolatedOptions = { fingerprint_mode: 'device', group_ids: [], priority: 6, concurrency: 2, merchant: '独立账号', deadline: '2026-12-31' };
     const isolatedChooser = run(`chooseDeliveryOptions('重新导入参数', true, ${JSON.stringify(isolatedOptions)}, false)`); await flush();
     assert.equal(el('deliveryOptionsApply').disabled, false, 'empty historical groups may submit even when the group catalog is unavailable');
     assert.equal(el('deliverySaveDefault').disabled, true, 'account reimport cannot change platform defaults');
@@ -1294,11 +1295,11 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     loginFailures = 1;
     await run('runAccounts(accounts)');
     selectedLogin = JSON.parse(requests.filter(item => item.url === '/api/login/stream').at(-1).options.body);
-    assert.deepEqual(selectedLogin.delivery_options, { group_ids: [], priority: 1, concurrency: 3 }, 'an empty selection is sent explicitly instead of inheriting server defaults');
+    assert.deepEqual(selectedLogin.delivery_options, { fingerprint_mode: 'device', group_ids: [], priority: 1, concurrency: 3 }, 'an empty selection is sent explicitly instead of inheriting server defaults');
     run('deliveryBatchOptions = {group_ids:[],priority:1,concurrency:3,egress_route_ids:[104]}');
     await window.retryAccount(0);
     selectedLogin = JSON.parse(requests.filter(item => item.url === '/api/login/stream').at(-1).options.body);
-    assert.deepEqual(selectedLogin.delivery_options, { group_ids: [], priority: 1, concurrency: 3 }, 'retry keeps its empty selection after the next batch chooses an exit');
+    assert.deepEqual(selectedLogin.delivery_options, { fingerprint_mode: 'device', group_ids: [], priority: 1, concurrency: 3 }, 'retry keeps its empty selection after the next batch chooses an exit');
     // Login-only batches do not depend on Sub2 settings; import asks for identity fields later.
     await change('autoDeliverToggle', false);
     run("deliveryBatchOptions = null; deliverySettings = null; accounts = [{id:0,email:'first@example.test',password:'synthetic-only',totp_secret:'fixture'}]; results=[]");
@@ -1314,9 +1315,11 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     const offlineImport = run('importLoginResultsToSub2()'); await flush();
     el('deliveryMerchant').value = '手动号商';
     el('deliveryDeadline').value = '2026-12-31';
+    deliveries = { 9001: { state: 'completed', delivery_options: { fingerprint_mode: 'off' } } };
     await el('deliveryOptionsForm').emit('submit'); await offlineImport;
+    assert.equal(run('results[0].fingerprint_mode'), 'off', 'manual import exports the server frozen choice, including an earlier task');
     assert.deepEqual(JSON.parse(requests.filter(item => item.url === '/api/sub2/import').at(-1).options.body).delivery_options, {
-        group_ids: [7], priority: 4, concurrency: 12, merchant: '手动号商', deadline: '2026-12-31'
+        fingerprint_mode: 'session', group_ids: [7], priority: 4, concurrency: 12, merchant: '手动号商', deadline: '2026-12-31'
     }, 'manual confirmation submits merchant and deadline');
     // The Start handler owns the batch before its asynchronous settings read.
     await change('autoDeliverToggle', true);
@@ -1571,6 +1574,36 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     });
     await run("resolveGroupConflict(historyDeliveries.get('9010'), 'apply_target')");
     assert.deepEqual(groupActions.at(-1).body, { action: 'apply_target', current_group_ids: [12, 13], target_group_ids: [12, 44] });
+    assert.match(indexHTML, /id="historyStatusFilter">\s*<option value="common" selected>/);
+    rows = [
+        { id: 9080, email: 'official@example.test', status: 'deactivated', sub2_policy: 'official_unavailable' },
+        { id: 9081, email: 'old@example.test', status: 'deactivated', sub2_policy: 'unknown' },
+        { id: 9082, email: 'discarded@example.test', status: 'discarded', sub2_policy: 'discarded' },
+        { id: 9083, email: 'no-policy@example.test', status: 'active' }
+    ];
+    await change('historySearchInput', '');
+    await change('historyStatusFilter', 'all');
+    await run('loadHistory()');
+    run("historySelectedIDs.clear(); historySelectedIDs.add('9080'); historySelectedIDs.add('9082')");
+    await change('historyStatusFilter','common');
+    assert.match(el('accountTableSummary').textContent,/常用 2 ·/);
+    assert.doesNotMatch(el('historyGrid').innerHTML,/data-history-card="(?:9080|9082)"/);
+    assert.deepEqual(selected(),[],'official and discarded accounts leave bulk selection on filter switch');
+    await change('historySelectAll',true);
+    assert.deepEqual(selected(),['9081','9083']);
+    rows[3].sub2_policy = 'official_unavailable';
+    await run('loadHistory()');
+    assert.deepEqual(selected(),['9081'],'newly confirmed terminal is excluded after a refresh');
+    await change('historyStatusFilter','deactivated');
+    for (const id of ['9080','9081','9083']) assert.match(el('historyGrid').innerHTML,new RegExp('data-history-card="'+id+'"'));
+    await change('historyStatusFilter','common');
+    rows[1].status = 'discarded';
+    await run('loadHistory()');
+    assert.deepEqual(selected(),[],'newly discarded account is excluded after a refresh');
+    await change('historyStatusFilter','discarded');
+    assert.deepEqual(Array.from(run('getFilteredHistoryAccounts().map(a => a.id)')).sort(),['9081','9082']);
+    await change('historyStatusFilter','all');
+    assert.equal(run('getFilteredHistoryAccounts().length'),4);
     // Account identity and plan filtering preserve selection and unfamiliar raw plans.
     rows = [
         { id: 9101, email: 'prefix@example.test', status: 'active', plan_type: 'plus' },
@@ -1616,7 +1649,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     };
     imports = [{ account_id: 9201, state: 'remote_missing', sub2_account_id: 5201 }];
     checks = { 9201: { eligible: true }, 9202: { eligible: true }, 9203: { eligible: true } };
-    deliveries = { 9201: { state: 'retry_wait', next_retry_at: '2020-01-01T00:00:00Z', delivery_options: { group_ids: [], priority: 1, concurrency: 3 } }, 9203: { state: 'retry_wait', next_retry_at: '2020-01-01T00:00:00Z' } };
+    deliveries = { 9201: { state: 'retry_wait', next_retry_at: '2020-01-01T00:00:00Z', delivery_options: { fingerprint_mode: 'device', group_ids: [], priority: 1, concurrency: 3 } }, 9203: { state: 'retry_wait', next_retry_at: '2020-01-01T00:00:00Z' } };
     recoveries = { 9201: { state: 'unknown', resumable: true }, 9203: { id: 6301, retry_count: 2, state: 'unknown', resumable: true } };
     await run('loadHistory()');
     for (const id of ['9201', '9202', '9203']) {
@@ -1658,6 +1691,32 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await run("checkAndRecoverHistory('9201')");
     assert.equal(requests.length, stoppedRequests, 'missing association cannot start recovery');
 
+    // A quarantined binding has a dedicated, explicit reconciliation action.
+    const ordinaryImportRows = imports;
+    imports = [...imports, { id: 8302, account_id: 9202, sub2_account_id: 5202, state: 'cleanup_quarantined',
+        operation_id: 'original-operation', credential_version: 3 }];
+    const quarantinePosts = () => requests.filter(r => r.url === '/api/sub2/import/8302/reconcile');
+    const initialPosts = quarantinePosts().length;
+    await run('loadHistory()');
+    assert.equal(quarantinePosts().length, initialPosts, 'render must not reconcile');
+    assert.match(costRow('9202'), /data-history-action="reconcile"[^>]*>核对原绑定/);
+    assert.match(costRow('9202'), /原 Sub2 绑定已隔离/);
+    assert.doesNotMatch(costRow('9202'), /data-history-action="(?:import|reimport|relogin-deliver)"/);
+    assert.equal(run('canImportToSub2(historyAccounts.find(a => a.id === "9202"))'), false);
+    run("historySelectedIDs.add('9202');renderHistory()");
+    assert.equal(el('historyBatchImportBtn').disabled,true);
+    run("historySelectedIDs.delete('9202')");
+    confirmResult = false;
+    await run("reconcileHistoryImport('9202')");
+    assert.equal(quarantinePosts().length,initialPosts);
+    assert.match(confirmations.at(-1),/不创建交付，也不启用调度/);
+    confirmResult = true;
+    await run("reconcileHistoryImport('9202')");
+    assert.equal(quarantinePosts().length,initialPosts+1);
+    assert.equal(quarantinePosts().at(-1).options.method,'POST');
+    imports = ordinaryImportRows;
+    await run('loadHistory()');
+
     // One parameter confirmation authorizes login followed by explicit reimport.
     // Ordinary import and background recovery remain blocked for this binding.
     const normalHistoryFetch = context.fetch;
@@ -1667,7 +1726,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     const savedMissingDelivery = structuredClone(deliveries[9201]);
     const savedMissingImports = structuredClone(imports);
     const savedAcceptedImports = acceptedImportIDs;
-    const reimportOptions = { group_ids: [8], priority: 9, concurrency: 4, merchant: '旧号商', deadline: '2026-12-31' };
+    const reimportOptions = { fingerprint_mode: 'device', group_ids: [8], priority: 9, concurrency: 4, merchant: '旧号商', deadline: '2026-12-31' };
     deliveries[9201].delivery_options = reimportOptions;
     imports[0].operation_id = 'missing-operation-9201';
     await run('loadHistory()');
@@ -1945,9 +2004,22 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await click('exportBtn');
     const exported = JSON.parse(await exportedBlob.text());
     assert.equal(downloadClicks, 1);
-    assert.equal(exported.accounts[0].extra.codex_fingerprint_mode, 'full', 'exported accounts default to full fingerprint convergence');
+    assert.equal(exported.accounts[0].extra.codex_fingerprint_mode, 'device', 'exported accounts default to device fingerprint convergence');
     assert.equal(Object.hasOwn(exported.accounts[0].extra, 'codex_fingerprint_seed'), false, 'Sub2 generates each account fingerprint seed');
-    console.log('Export checks passed: default full fingerprint convergence without a shared seed.');
+    run("results[0].fingerprint_mode = 'off'; deliveryBatchOptions = { fingerprint_mode: 'full' }");
+    await click('exportBtn');
+    assert.equal(JSON.parse(await exportedBlob.text()).accounts[0].extra.codex_fingerprint_mode, 'off', 'export retains each account mode after defaults change');
+    const realFetch = context.fetch;
+    let expiredCalls = 0;
+    context.fetch = async () => { expiredCalls++; return { status: 401, clone: () => ({ json: async () => ({ code: 'admin_auth_required' }) }) }; };
+    run('loginBatchController = new AbortController()');
+    await run("adminFetch('/api/login/stream', { method: 'POST' })");
+    assert.equal(run('loginBatchController.signal.aborted'), true);
+    assert.equal(el('adminSessionExpired').hidden, false);
+    await assert.rejects(run("adminFetch('/api/sub2/import', { method: 'POST' })"), /登录已过期/);
+    assert.equal(expiredCalls, 1, 'expired operations are never replayed');
+    context.fetch = realFetch;
+    console.log('Export checks passed: default device fingerprint convergence without a shared seed.');
     console.log('Account management checks passed: trusted names, plan intersections/zero refresh, canonical Sub2 absence, deterministic stop actions, single-field reveal, metadata-only defaults and close/switch/hide races.');
     console.log('Recent cost checks passed: page-only reads, cache deduplication, zero/unknown, deleted account history, stale values, binding changes, late responses and details.');
     console.log('Group conflict checks passed: redacted task diagnostics, explicit choices, confirmation and snapshot-bound requests.');

@@ -9,19 +9,34 @@ import (
 	"time"
 )
 
+// officialCleanupGrant is evaluated against one frozen sub2_imports row i.
+const officialCleanupGrant = "(" + legacyOfficialCleanupGrant + ` OR (i.create_acknowledged=1 AND i.state='cleanup_pending'
+	AND i.credential_version=(SELECT MAX(id) FROM login_attempts WHERE account_id=i.account_id AND status='success')
+	AND EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=i.account_id
+	AND e.source_credential_version=i.credential_version AND ` + quarantinePersonalGrant + `)))`
+
+const legacyOfficialCleanupGrant = `i.create_acknowledged=1 AND i.credential_version=(SELECT MAX(id) FROM login_attempts WHERE account_id=i.account_id AND status='success')
+    AND EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=i.account_id AND e.source IN ('official','cleanup_authorization') AND (lower(trim(e.code)) IN
+		('deleted','account_deleted','user_deleted','deactivated','account_deactivated','user_deactivated','account_disabled','user_disabled','deleted_or_deactivated')
+			OR (e.source='cleanup_authorization' AND e.status='deleted_or_deactivated'
+          AND EXISTS(SELECT 1 FROM account_lifecycle_events origin JOIN login_attempts la
+            ON origin.dedupe_key='login_attempt:'||la.id AND la.account_id=origin.account_id
+            WHERE origin.account_id=e.account_id AND origin.source='official'
+              AND origin.status='deleted_or_deactivated' AND origin.observed_at=e.observed_at
+              AND la.finished_at=origin.observed_at AND la.status='failed'
+              AND COALESCE(origin.code,'')=COALESCE(e.code,'')
+              AND lower(trim(COALESCE(e.code,''))) NOT IN ('payment_required','deactivated_workspace','subscription_expired')
+              AND lower(trim(COALESCE(origin.reason,''))) LIKE '%you do not have an account because it has been deleted or deactivated.%')))
+          AND NOT EXISTS(SELECT 1 FROM account_lifecycle_events corrected WHERE corrected.source='workspace_correction' AND corrected.parent_event_id=e.id)
+		AND e.dedupe_key='sub2-official:' || i.id || ':' || i.sub2_account_id || ':' || i.credential_version || ':' || i.operation_id
+		AND e.observed_at >= (SELECT finished_at FROM login_attempts WHERE id=i.credential_version))`
+
 func (s *Store) HasOfficialSub2CleanupEvidence(ctx context.Context, binding Sub2Import) (bool, error) {
 	var authorized bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM sub2_imports i JOIN account_lifecycle_events e ON e.account_id=i.account_id
-		WHERE i.id=? AND i.account_id=? AND i.destination_key=? AND i.sub2_account_id=? AND i.operation_id=?
-		AND i.credential_version=? AND i.state=? AND i.create_acknowledged=1
-		AND i.credential_version=(SELECT MAX(id) FROM login_attempts WHERE account_id=i.account_id AND status='success')
-		AND e.source IN ('official','cleanup_authorization') AND (lower(trim(e.code)) IN
-		('deleted','account_deleted','user_deleted','deactivated','account_deactivated','user_deactivated','account_disabled','user_disabled','payment_required','subscription_expired','deactivated_workspace','deleted_or_deactivated')
-			OR (e.source='cleanup_authorization' AND e.status='deleted_or_deactivated'))
-		AND e.dedupe_key='sub2-official:' || i.id || ':' || i.sub2_account_id || ':' || i.credential_version || ':' || i.operation_id
-		AND e.observed_at >= (SELECT finished_at FROM login_attempts WHERE id=i.credential_version)
-	)`, binding.ID, binding.AccountID, binding.DestinationKey, binding.Sub2AccountID, binding.OperationID, binding.CredentialVersion, binding.State).Scan(&authorized)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sub2_imports i WHERE i.id=? AND i.account_id=?
+        AND i.destination_key=? AND i.sub2_account_id=? AND i.operation_id=? AND i.credential_version=? AND i.state=?
+        AND `+officialCleanupGrant+`)`, binding.ID, binding.AccountID, binding.DestinationKey, binding.Sub2AccountID,
+		binding.OperationID, binding.CredentialVersion, binding.State).Scan(&authorized)
 	return authorized, err
 }
 
@@ -65,12 +80,23 @@ func (s *Store) HasFreeSub2CleanupEvidence(ctx context.Context, binding Sub2Impo
 
 func (s *Store) Sub2CleanupWorkspace(ctx context.Context, binding Sub2Import, free bool) (string, error) {
 	var workspace string
+	args := []any{binding.AccountID, binding.CredentialVersion}
 	query := `SELECT COALESCE(chatgpt_account_id,'') FROM login_attempts WHERE account_id=? AND status='success' AND id=?`
 	if free {
 		query = `SELECT COALESCE(chatgpt_account_id,'') FROM login_attempts WHERE account_id=? AND status='success'
 			AND id<? AND trim(COALESCE(plan_type,''))<>'' ORDER BY id DESC LIMIT 1`
+	} else if binding.State == "cleanup_pending" {
+		// An independently confirmed terminal account can have moved to a
+		// different workspace since the original quarantine. Delete only the
+		// workspace verified during resolution of this exact binding.
+		query = `SELECT COALESCE(chatgpt_account_id,'') FROM login_attempts WHERE account_id=?1 AND status='success'
+			AND id=COALESCE((SELECT binding_version FROM account_lifecycle_events WHERE account_id=?1
+				AND source='sub2_quarantine' AND status='cleanup_pending' AND code='official'
+				AND source_credential_version=?2 AND binding_id=?3 AND destination_key=?4
+				AND remote_id=?5 AND operation_id=?6 ORDER BY id DESC LIMIT 1),?2)`
+		args = append(args, binding.ID, binding.DestinationKey, binding.Sub2AccountID, binding.OperationID)
 	}
-	err := s.db.QueryRowContext(ctx, query, binding.AccountID, binding.CredentialVersion).Scan(&workspace)
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&workspace)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -90,6 +116,9 @@ func (s *Store) DeferFrozenSub2Cleanup(ctx context.Context, binding Sub2Import, 
 }
 
 func (s *Store) DeleteFrozenSub2ImportBinding(ctx context.Context, binding Sub2Import) error {
+	if binding.State == Sub2CleanupQuarantined {
+		return ErrSub2CleanupQuarantined
+	}
 	result, err := s.db.ExecContext(ctx, `DELETE FROM sub2_imports WHERE id=? AND destination_key=? AND account_id=?
 		AND sub2_account_id=? AND operation_id=? AND credential_version=? AND state=?`,
 		binding.ID, binding.DestinationKey, binding.AccountID, binding.Sub2AccountID, binding.OperationID, binding.CredentialVersion, binding.State)
@@ -144,6 +173,9 @@ func (s *Store) LinkSub2Account(ctx context.Context, destinationKey string, acco
 	item, err := scanSub2Import(tx.QueryRowContext(ctx, sub2ImportSelect+` WHERE i.destination_key=? AND i.account_id=?`, destinationKey, accountID))
 	if err != nil {
 		return Sub2Import{}, err
+	}
+	if item.State == Sub2CleanupQuarantined {
+		return Sub2Import{}, ErrSub2CleanupQuarantined
 	}
 	return item, tx.Commit()
 }

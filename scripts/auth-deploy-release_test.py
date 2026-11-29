@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regressions for AUTH release safety gates and redacted error counting."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -12,6 +13,7 @@ path = Path(__file__).with_name('auth-deploy-release.py')
 spec = importlib.util.spec_from_file_location('auth_deploy_release', path)
 deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
+real_call = deploy.call
 deploy.call = lambda *args, **kwargs: SimpleNamespace(stdout=(
     'OAuth token: 耗时 574ms\n'
     'OAuth failed HTTP 503\n'
@@ -32,14 +34,21 @@ for counters in ({'login': None}, {'login': 1}):
         raise AssertionError(f'unsafe task counts accepted: {counters}')
 
 
-def failed_release(counts, fail_start=False):
+def failed_release(counts, fail_start=False, fail_migration=False):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         old, new = root / 'releases' / 'old', root / 'releases' / 'new'
         old.mkdir(parents=True); new.mkdir()
         (root / 'current').symlink_to(old)
         (new / 'openai-login-web').write_bytes(b'test binary')
-        (new / 'CANDIDATE_ACCEPTANCE.json').write_text(json.dumps({'rollback_release': str(old)}))
+        acceptance = {'rollback_release': str(old)}
+        if fail_migration:
+            migration = new / 'auth-reclassify-workspace-events.py'
+            migration.write_text('# local fixture')
+            acceptance['workspace_migration'] = {'migration_id': 'workspace-reclassification-v1',
+                'mode': 'rehearsed', 'script_sha256': deploy.sha(migration)}
+            (root / 'accounts.key').write_bytes(b'local-only-key')
+        (new / 'CANDIDATE_ACCEPTANCE.json').write_text(json.dumps(acceptance))
         db = root / 'accounts.db'
         with sqlite3.connect(db) as connection:
             connection.execute('CREATE TABLE test(id INTEGER)')
@@ -49,6 +58,8 @@ def failed_release(counts, fail_start=False):
             commands.append(argv)
             if fail_start and argv[:2] == ['systemctl', 'start']:
                 raise RuntimeError('simulated new release startup failure')
+            if fail_migration and '--preview' in argv:
+                raise RuntimeError('simulated migration failure')
 
         argv = ['deploy', '--release-id', 'new', '--source-commit', 'test',
                 '--binary-sha256', deploy.sha(new / 'openai-login-web')]
@@ -59,7 +70,7 @@ def failed_release(counts, fail_start=False):
                 return root / 'backups'
             return real_path(value)
 
-        with patch('sys.argv', argv), patch.object(deploy.os, 'geteuid', return_value=0), \
+        with patch('sys.argv', argv), patch.object(deploy.os, 'geteuid', return_value=0), patch.object(deploy, 'admin_config'), \
                 patch.object(deploy, 'ROOT', root), patch.object(deploy, 'DB', db), \
                 patch.object(deploy, 'Path', side_effect=local_path), \
                 patch.object(deploy, 'counts', side_effect=counts), \
@@ -72,6 +83,11 @@ def failed_release(counts, fail_start=False):
                 pass
             else:
                 raise AssertionError('unsafe deployment was accepted')
+        if fail_migration:
+            private = root / 'backups' / 'workspace-new'
+            assert json.loads((private / 'deployment-failure.json').read_text())['service'] == 'stopped'
+            assert (private / 'accounts.key').stat().st_mode & 0o777 == 0o600
+            assert (private / 'accounts.key').read_bytes() == (root / 'accounts.key').read_bytes()
         return commands, (root / 'current').resolve().name
 
 
@@ -84,3 +100,77 @@ commands, active = failed_release([{'login': 0}] * 3, fail_start=True)
 assert commands == [['systemctl', 'stop', deploy.SERVICE], ['systemctl', 'start', deploy.SERVICE]], commands
 assert active == 'new', active
 print('PASS: unknown/busy counters block; fresh work prevents stop; pre-switch failure restarts; no automatic rollback')
+
+commands, active = failed_release([{'login': 0}] * 3, fail_migration=True)
+assert active == 'new' and all(argv[:2] != ['systemctl', 'start'] for argv in commands), commands
+print('PASS: migration failure preserves stopped service, new release and private verified key backup')
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    db = root / 'fixture.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE sub2_imports(state TEXT)")
+        conn.execute("INSERT INTO sub2_imports VALUES('cleanup_pending')")
+    assert deploy.counts(db)['sub2_imports_active'] == 0
+    assert deploy.counts(db)['plan_confirmation_items_active'] == 0
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE plan_confirmation_items(state TEXT)")
+    assert deploy.counts(db)['plan_confirmation_batches_active'] is None
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""CREATE TABLE plan_confirmation_batches(state TEXT);
+            INSERT INTO plan_confirmation_batches VALUES('active'),('stopping'),('completed');
+            INSERT INTO plan_confirmation_items VALUES('queued'),('running'),('retry_wait'),('completed');""")
+    counters = deploy.counts(db)
+    assert (counters['plan_confirmation_batches_active'], counters['plan_confirmation_items_active']) == (2, 3)
+print('PASS: legacy and partial schemas, pending cleanups, active and waiting confirmations')
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    db = root / 'accounts.db'
+    with sqlite3.connect(db) as conn:
+        conn.executescript("""CREATE TABLE accounts(id INTEGER PRIMARY KEY, status TEXT, sub2_policy TEXT,
+            password_cipher BLOB, access_token_cipher BLOB, refresh_token_cipher BLOB);
+            CREATE TABLE account_lifecycle_events(id INTEGER PRIMARY KEY);""")
+    script = path.with_name('auth-reclassify-workspace-events.py').resolve()
+    staged = {'mode': 'rehearsed', 'script_sha256': deploy.sha(script)}
+    with patch.object(deploy, 'DB', db), patch.object(deploy, 'call', real_call):
+        summary = deploy.migrate_workspace(script, root, staged)
+        assert set(summary) == {'migration_id','counts','preview_sha256','backup_sha256','applied_at'}
+        assert summary['counts'] == {'correct': 0, 'locked': 0, 'isolate_bindings': 0}
+        replay = dict(staged, mode='already_applied', **summary)
+        assert deploy.migrate_workspace(script, root, replay) == summary
+        try:
+            deploy.migrate_workspace(script, root, dict(replay, backup_sha256='f'*64))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('accepted a changed staged receipt')
+print('PASS: offline SQLite migration, redacted receipt, already-applied stage and mismatched receipt')
+
+
+def public_probe(statuses=(303, 200, 401), challenge=False):
+    replies = []
+    for status, body in zip(statuses, (b'', b'autocomplete="current-password"', b'{"code":"admin_auth_required"}')):
+        reply = io.BytesIO(body)
+        reply.code = status
+        reply.headers = {'Location': '/login'}
+        if challenge:
+            reply.headers['WWW-Authenticate'] = 'Basic realm="legacy"'
+        replies.append(reply)
+    opener = SimpleNamespace(open=lambda *args, **kwargs: replies.pop(0))
+    with patch.object(deploy, 'admin_config', return_value={'origin': 'https://auth.example.com'}), \
+            patch.object(deploy.urllib.request, 'build_opener', return_value=opener):
+        return deploy.public_session_guard()
+
+
+assert public_probe() == '401'
+for arguments in ({'statuses': (403, 200, 401)}, {'statuses': (303, 200, 200)}, {'challenge': True}):
+    try:
+        public_probe(**arguments)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('invalid public session boundary accepted')
+print('PASS: public session gate requires login redirect, native form and protected API without Basic challenge')

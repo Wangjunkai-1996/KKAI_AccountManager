@@ -278,7 +278,7 @@ func (s *sub2ImportService) buildPayloadWithOperation(accountID int64, operation
 	}
 	extra := map[string]any{
 		"email":                  email,
-		"codex_fingerprint_mode": "full",
+		"codex_fingerprint_mode": opt.FingerprintMode,
 		"kkai_auth_import": map[string]any{
 			"source_instance_id": strings.TrimSpace(os.Getenv("AUTH_INSTANCE_ID")),
 			"source_account_id":  accountID,
@@ -360,6 +360,9 @@ func (s *sub2ImportService) processQueued(ctx context.Context, task store.Sub2Im
 	}
 	if current.OperationID != task.OperationID || current.State != "queued" || current.CredentialVersion != task.CredentialVersion {
 		return store.ErrAccountRecoveryStale
+	}
+	if task.State == store.Sub2CleanupQuarantined {
+		return store.ErrSub2CleanupQuarantined
 	}
 	if task.DestinationKey != s.destinationKey {
 		return &recoveryOperationError{Code: "configuration", RequiresAction: true}
@@ -652,6 +655,10 @@ func (s *sub2ImportService) syncAccountStatuses(ctx context.Context) ([]store.Su
 			statuses[account.ID] = sub2AccountStatus{CheckedAt: checkedAt, Status: status, AssociationStatus: "unmatched"}
 			continue
 		}
+		if bound && task.State == store.Sub2CleanupQuarantined {
+			statuses[account.ID] = quarantinedStatus(task, checkedAt)
+			continue
+		}
 		if bound && task.State == store.Sub2RemoteMissing {
 			statuses[account.ID] = missingSub2Status(task, checkedAt)
 			continue
@@ -690,6 +697,10 @@ func (s *sub2ImportService) syncAccountStatuses(ctx context.Context) ([]store.Su
 				mu.Unlock()
 				var snapshot sub2AccountStatus
 				mu.Lock()
+				if statuses[account.ID].AssociationStatus == store.Sub2CleanupQuarantined {
+					mu.Unlock()
+					continue
+				}
 				stopped := statuses[account.ID].AssociationStatus == "missing"
 				mu.Unlock()
 				if stopped {
@@ -850,6 +861,10 @@ func (s *sub2ImportService) linkExistingAccount(ctx context.Context, account sto
 // listSub2AccountStatuses fetches the details for imported accounts in
 // parallel. The endpoint is deliberately read-only and does not call Sub2's
 // account test action, which can mutate error/scheduling state.
+func quarantinedStatus(task store.Sub2Import, at time.Time) sub2AccountStatus {
+	return sub2AccountStatus{Sub2AccountID: task.Sub2AccountID, CheckedAt: at, AssociationStatus: store.Sub2CleanupQuarantined, Unknown: true, Error: store.ErrSub2CleanupQuarantined.Error()}
+}
+
 func (s *sub2ImportService) listSub2AccountStatuses(ctx context.Context, imports []store.Sub2Import) map[int64]sub2AccountStatus {
 	statuses := make(map[int64]sub2AccountStatus)
 	if s == nil || !s.configured() || len(imports) == 0 {
@@ -871,8 +886,15 @@ func (s *sub2ImportService) listSub2AccountStatuses(ctx context.Context, imports
 		}
 		// Include acknowledged tasks as well, so an import that is waiting for
 		// reconciliation remains visible in the history response.
-		if current, err := s.store.GetSub2Import(ctx, s.destinationKey, task.AccountID); err == nil && current.State == store.Sub2RemoteMissing {
-			statuses[task.AccountID] = missingSub2Status(current, checkedAt)
+		if current, err := s.store.GetSub2Import(ctx, s.destinationKey, task.AccountID); err == nil {
+			task = current
+		}
+		if task.State == store.Sub2CleanupQuarantined {
+			statuses[task.AccountID] = quarantinedStatus(task, checkedAt)
+			continue
+		}
+		if task.State == store.Sub2RemoteMissing {
+			statuses[task.AccountID] = missingSub2Status(task, checkedAt)
 			continue
 		}
 		status := sub2AccountStatus{Imported: task.State == "imported", Sub2AccountID: task.Sub2AccountID, CheckedAt: checkedAt}
@@ -939,6 +961,9 @@ func (s *sub2ImportService) sub2AccountStatus(ctx context.Context, id int64, che
 		return status
 	}
 	for _, binding := range bindings {
+		if binding.State == store.Sub2CleanupQuarantined {
+			return quarantinedStatus(binding, checkedAt)
+		}
 		if binding.State == store.Sub2RemoteMissing {
 			return missingSub2Status(binding, checkedAt)
 		}
@@ -1528,6 +1553,8 @@ func (s *sub2ImportService) deleteDeletedAccount(ctx context.Context, accountID,
 	return s.deleteDeletedAccountWithLease(ctx, lease, accountID, expectedCredentialAttemptID)
 }
 
+func workspaceIssue(code string) bool { return accountstate.IsWorkspaceIssueCode(code) }
+
 func accountDeactivationConfirmed(code string) bool {
 	return accountstate.OfficialStatus(code) != ""
 }
@@ -1717,6 +1744,9 @@ func (s *sub2ImportService) reconcile(ctx context.Context, id int64) error {
 	task, err := s.store.GetSub2ImportByID(ctx, id)
 	if err != nil {
 		return err
+	}
+	if task.State == store.Sub2CleanupQuarantined {
+		return store.ErrSub2CleanupQuarantined
 	}
 	if task.DestinationKey != s.destinationKey {
 		return &recoveryOperationError{Code: "configuration", RequiresAction: true}
@@ -2016,6 +2046,9 @@ func (s *sub2ImportService) ensureDeliveryTask(ctx context.Context, accountID in
 			}
 			return s.store.GetSub2Import(ctx, s.destinationKey, accountID)
 		}
+		if existing.State == store.Sub2CleanupQuarantined {
+			return existing, store.ErrSub2CleanupQuarantined
+		}
 		if existing.State == "cleanup_pending" {
 			return existing, errors.New("Sub2 账号清理仍在重试，请稍后再试")
 		}
@@ -2079,12 +2112,43 @@ func (s *sub2ImportService) handleAction(w http.ResponseWriter, r *http.Request)
 		respondJSONStatus(w, 404, LoginResponse{Message: "导入任务不存在"})
 		return
 	}
+	var expectedVersion int64
+	if item.State == store.Sub2CleanupQuarantined || r.ContentLength != 0 {
+		values, ok := confirmationBody(w, r, "expected_operation_id", "expected_remote_id", "expected_binding_version", "expected_credential_version")
+		if !ok {
+			return
+		}
+		if len(values) > 0 || item.State == store.Sub2CleanupQuarantined {
+			var operation string
+			var remote, bindingVersion int64
+			if len(values) != 4 || json.Unmarshal(values["expected_operation_id"], &operation) != nil || json.Unmarshal(values["expected_remote_id"], &remote) != nil ||
+				json.Unmarshal(values["expected_binding_version"], &bindingVersion) != nil || json.Unmarshal(values["expected_credential_version"], &expectedVersion) != nil ||
+				expectedVersion < 0 || item.State != store.Sub2CleanupQuarantined || operation != item.OperationID || remote != item.Sub2AccountID || bindingVersion != item.CredentialVersion {
+				respondJSONStatus(w, 409, LoginResponse{Message: "原绑定已经变化，请刷新后重新核对", Code: "sub2_quarantine_pending"})
+				return
+			}
+		}
+	}
 	lease, err := s.store.AcquireAccountRecovery(r.Context(), item.AccountID)
 	if err != nil {
 		respondJSONStatus(w, 409, LoginResponse{Message: "账号正在处理"})
 		return
 	}
 	defer lease.Release()
+	if item.State == store.Sub2CleanupQuarantined {
+		currentVersion, err := s.store.GetAccountCredentialVersion(r.Context(), item.AccountID)
+		if err != nil || currentVersion != expectedVersion {
+			respondJSONStatus(w, 409, LoginResponse{Message: "账号版本已经变化，请刷新后重新核对", Code: "sub2_quarantine_pending"})
+			return
+		}
+		task, err := s.reconcileQuarantinedBinding(r.Context(), item)
+		if err != nil {
+			respondJSONStatus(w, http.StatusConflict, LoginResponse{Message: "原绑定核对尚未通过，请检查账号、版本及归属", Code: "sub2_quarantine_pending"})
+			return
+		}
+		respondJSON(w, map[string]any{"success": true, "import": task})
+		return
+	}
 	if err := s.reconcile(r.Context(), id); err != nil {
 		respondJSONStatus(w, http.StatusConflict, LoginResponse{Message: err.Error(), Code: "sub2_reconcile_pending"})
 		return

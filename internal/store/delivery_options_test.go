@@ -170,3 +170,50 @@ func TestQueueAccountDeliveryRejectsBlockedExistingIntent(t *testing.T) {
 		})
 	}
 }
+
+func TestFingerprintDefaultsAndLegacySnapshot(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	for _, mode := range []string{"", "off", "device", "session", "full", "invalid"} {
+		opt := DefaultDeliveryOptions()
+		opt.FingerprintMode = mode
+		err := opt.Validate()
+		if (err != nil) != (mode == "invalid") {
+			t.Fatalf("mode=%s err=%v", mode, err)
+		}
+		if mode == "" && opt.FingerprintMode != "device" {
+			t.Fatal("missing mode not default device")
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO sub2_delivery_defaults(destination_key,options_json) VALUES('legacy','{"group_ids":[],"priority":1,"concurrency":3}')`); err != nil {
+		t.Fatal(err)
+	}
+	defaults, err := s.GetDeliveryDefaults(ctx, "legacy")
+	if err != nil || defaults.FingerprintMode != "device" {
+		t.Fatalf("legacy defaults: %+v %v", defaults, err)
+	}
+	account, attempt, err := s.BeginAttempt(ctx, Credentials{Email: "fingerprint@example.test", Password: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attempt.Release()
+	delivery, err := s.FinishAttemptAndQueueDelivery(ctx, attempt.ID, &Result{AccessToken: "at", RefreshToken: "rt", PlanType: "team"}, "legacy", defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE account_deliveries SET options_json='{"group_ids":[],"priority":1,"concurrency":3}' WHERE id=?`, delivery.ID); err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := s.GetAccountDelivery(ctx, delivery.ID)
+	if err != nil || frozen.AccountID != account.ID || frozen.Options.FingerprintMode != "full" {
+		t.Fatalf("legacy task: %+v %v", frozen, err)
+	}
+	defaults.FingerprintMode = "session"
+	if err := s.SaveDeliveryDefaults(ctx, "legacy", defaults); err != nil {
+		t.Fatal(err)
+	}
+	frozen, err = s.GetAccountDelivery(ctx, delivery.ID)
+	if err != nil || frozen.Options.FingerprintMode != "full" {
+		t.Fatal("defaults rewrote snapshot")
+	}
+}

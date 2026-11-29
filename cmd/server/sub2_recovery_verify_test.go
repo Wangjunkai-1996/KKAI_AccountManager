@@ -170,7 +170,7 @@ func TestRecoveryVerifyWrappedError(t *testing.T) {
 		{"revoked_malformed_status", "Token revoked (0401): at-secret", "probe_failed", 0, false, false},
 		{"empty_body", "API returned 401:", "credential_invalid", 401, true, false},
 		{"subscription without code", "API returned 402: Payment Required", "probe_failed", 402, false, false},
-		{"deactivated workspace", `API returned 402: {"error":{"code":"deactivated_workspace"}}`, "deactivated_workspace", 402, false, false},
+		{"deactivated workspace", `API returned 402: {"error":{"code":"deactivated_workspace"}}`, "deactivated_workspace", 402, false, true},
 		{"other_billing_reason", `API returned 402: {"error":{"code":"insufficient_quota"}}`, "probe_failed", 402, false, false},
 		{"no_space_body", "API returned 401:unauthorized", "credential_invalid", 401, true, false},
 		{"disabled", `API returned 401: {"error":{"code":"account_disabled","status":503}}`, "account_disabled", 401, false, false},
@@ -198,9 +198,9 @@ func TestRecoveryVerifyWrappedError(t *testing.T) {
 	}
 }
 
-func TestRecoveryProbePaymentRequiredIsOfficialUnavailable(t *testing.T) {
+func TestWorkspaceAvailabilityRecoveryProbePaymentRequired(t *testing.T) {
 	failure := recoveryProbeEventError([]byte(`{"type":"error","error":{"code":"payment_required","status":402}}`))
-	if failure.Code != "payment_required" || failure.HTTPStatus != http.StatusPaymentRequired || !accountDeactivationConfirmed(failure.Code) {
+	if failure.Code != "payment_required" || failure.HTTPStatus != http.StatusPaymentRequired || accountDeactivationConfirmed(failure.Code) {
 		t.Fatalf("payment-required probe = %+v", failure)
 	}
 	for _, payload := range []string{

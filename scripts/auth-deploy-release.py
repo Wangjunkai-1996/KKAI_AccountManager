@@ -11,10 +11,12 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from auth_ops import admin_config, NoRedirect, open_local, verify_admin_boundary
 
 ROOT = Path("/opt/openai-login")
 DB = Path("/var/lib/openai-login/data/accounts.db")
@@ -37,7 +39,7 @@ def sha(path: Path):
 
 
 def json_get(url: str, *, timeout=8):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+    with open_local(url, timeout=timeout) as r:
         return r.status, json.loads(r.read())
 
 
@@ -87,6 +89,14 @@ def counts(path: Path):
     }
     out = {}
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+        db.execute("BEGIN")
+        plan_tables = db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+            AND name IN ('plan_confirmation_batches','plan_confirmation_items')""").fetchone()[0]
+        if plan_tables == 2:
+            queries["plan_confirmation_batches_active"] = "SELECT count(*) FROM plan_confirmation_batches WHERE state IN ('active','stopping')"
+            queries["plan_confirmation_items_active"] = "SELECT count(*) FROM plan_confirmation_items WHERE state IN ('queued','running','retry_wait')"
+        else:
+            out["plan_confirmation_batches_active"] = out["plan_confirmation_items_active"] = 0 if plan_tables == 0 else None
         for key, query in queries.items():
             try:
                 out[key] = db.execute(query).fetchone()[0]
@@ -149,7 +159,7 @@ def runtime_smoke(release: Path, pid: int, output: Path):
 def static_hashes():
     result = {}
     for route in ("/", "/api/client.js"):
-        with urllib.request.urlopen("http://127.0.0.1:18082" + route, timeout=10) as r:
+        with open_local("http://127.0.0.1:18082" + route, timeout=10) as r:
             body = r.read()
             result[route] = {"status": r.status, "sha256": hashlib.sha256(body).hexdigest()}
     return result
@@ -160,9 +170,36 @@ def socket_health():
     return json.loads(result.stdout)
 
 
-def public_guard():
-    result = call(["curl", "--silent", "--show-error", "--insecure", "--max-time", "10", "-o", "/dev/null", "-w", "%{http_code}", "https://auth.kkrich.ltd/"], timeout=15, check=False, capture=True)
-    return result.stdout.strip()
+def public_guard(mode="basic"):
+    if mode == "session":
+        return public_session_guard()
+    result = call(["curl", "--silent", "--show-error", "--max-time", "10", "-o", "/dev/null", "-w", "%{http_code}", "https://auth.kkrich.ltd/"], timeout=15, check=False, capture=True)
+    status = result.stdout.strip()
+    if status != "401":
+        raise RuntimeError(f"public Basic Auth guard failed: HTTP {status}")
+    return status
+
+
+def public_session_guard():
+    origin = admin_config()['origin']
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    for route, expected in (('/', 303), ('/login', 200), ('/api/history', 401)):
+        request = urllib.request.Request(origin + route, headers={'User-Agent': 'KKAI-AUTH-Release-Check/1.0'})
+        try:
+            response = opener.open(request, timeout=10)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            body = response.read()
+            if response.code != expected or response.headers.get('WWW-Authenticate'):
+                raise RuntimeError(f'public session guard failed: {route} HTTP {response.code}')
+            if route == '/' and response.headers.get('Location') != '/login':
+                raise RuntimeError('public login redirect missing')
+            if route == '/login' and b'autocomplete="current-password"' not in body:
+                raise RuntimeError('public native login form missing')
+            if route == '/api/history' and json.loads(body).get('code') != 'admin_auth_required':
+                raise RuntimeError('public API is not protected by administrator sessions')
+    return '401'
 
 
 def journal(since):
@@ -188,6 +225,61 @@ def atomic_switch(link: Path, target: Path, name: str):
     os.replace(temporary, link)
 
 
+def backup_workspace_key(key, dest):
+    with key.open("rb") as source, os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        shutil.copyfileobj(source, out)
+        out.flush()
+        os.fsync(out.fileno())
+    if not dest.stat().st_size or dest.stat().st_mode & 0o777 != 0o600 or sha(dest) != sha(key):
+        raise RuntimeError("database key backup failed verification")
+
+
+def stored_workspace_receipt():
+    with sqlite3.connect(f"file:{DB}?mode=ro", uri=True) as db:
+        return db.execute("""SELECT preview_sha256,backup_sha256,applied_at,receipt_json FROM workspace_reclassification_runs
+            WHERE migration_id='workspace-reclassification-v1'""").fetchone()
+
+
+def workspace_summary(result, saved):
+    count_fields = ("correct", "locked", "isolate_bindings")
+    if (not saved or result != json.loads(saved[3]) or result.get("format_version") != 1 or
+            result.get("migration_id") != "workspace-reclassification-v1" or result.get("preview_sha256") != saved[0] or
+            result.get("backup_sha256") != saved[1] or result.get("applied_at") != saved[2] or
+            any(not re.fullmatch(r"[0-9a-f]{64}", str(d)) for d in saved[:2]) or
+            any(type(result["counts"].get(k)) is not int or result["counts"][k] < 0 for k in count_fields)):
+        raise RuntimeError("workspace migration receipt failed verification")
+    return {"migration_id": result["migration_id"], "preview_sha256": saved[0], "backup_sha256": saved[1],
+            "applied_at": saved[2], "counts": {k: result["counts"][k] for k in count_fields}}
+
+
+def migrate_workspace(script, folder, staged):
+    if sha(script) != staged["script_sha256"]:
+        raise RuntimeError("workspace migration script changed after staging")
+    if staged["mode"] == "already_applied":
+        saved = stored_workspace_receipt()
+        if not saved:
+            raise RuntimeError("staged workspace migration receipt is missing")
+        summary = workspace_summary(json.loads(saved[3]), saved)
+        if any(summary[k] != staged.get(k) for k in ("migration_id", "preview_sha256", "backup_sha256", "counts")):
+            raise RuntimeError("existing workspace migration differs from staging")
+        return summary
+    preview = folder / "final-preview.json"
+    backup = folder / "before-migration.db"
+    receipt = folder / "receipt.json"
+    command = [sys.executable, "-B", str(script), "--db", str(DB)]
+    call(command + ["--preview", str(preview)], timeout=240)
+    call(command + ["--apply", str(preview), "--backup", str(backup), "--receipt", str(receipt)], timeout=240)
+    expected = json.loads(preview.read_text())
+    result = json.loads(receipt.read_text())
+    summary = workspace_summary(result, stored_workspace_receipt())
+    digest = expected.pop("preview_sha256")
+    computed = hashlib.sha256(json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    if (computed != digest or summary["preview_sha256"] != digest or summary["backup_sha256"] != sha(backup) or
+            integrity(backup) != "ok" or summary["counts"] != expected["counts"]):
+        raise RuntimeError("workspace migration receipt failed verification")
+    return summary
+
+
 def evidence(release, args, old, backup, before, started, ready, health, smoke, errors, phase):
     settings = {}
     try:
@@ -198,7 +290,8 @@ def evidence(release, args, old, backup, before, started, ready, health, smoke, 
             "phase": phase, "started_at": started, "active_release": str(release), "rollback_release": str(old),
             "backup_db": str(backup), "backup_integrity": integrity(backup), "before_counts": before,
             "after_counts": counts(DB), "ready": ready, "health": health, "socket_health": socket_health(),
-            "public_unauthenticated_status": public_guard(), "static_hashes": static_hashes(),
+            "auth_mode": args.auth_mode, "admin_guard": verify_admin_boundary(18082),
+            "public_unauthenticated_status": public_guard(args.auth_mode), "static_hashes": static_hashes(),
             "runtime_smoke": smoke, "recovery_settings": settings, "journal_errors": errors,
             "service_state": subprocess.check_output(["systemctl", "is-active", SERVICE], text=True).strip(),
             "nrestarts": subprocess.check_output(["systemctl", "show", "-p", "NRestarts", "--value", SERVICE], text=True).strip()}
@@ -218,7 +311,10 @@ def main():
     p.add_argument("--source-commit", required=True)
     p.add_argument("--binary-sha256", required=True)
     p.add_argument("--delay-seconds", type=int, default=120)
+    p.add_argument("--workspace-migration", metavar="SCRIPT", help="run the offline workspace correction before starting the new release")
+    p.add_argument("--auth-mode", choices=("basic", "session"), default="basic", help="basic during first adoption; session after the gateway switch")
     args = p.parse_args()
+    admin_config()
     if os.geteuid() != 0:
         raise SystemExit("deploy must run as root")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", args.release_id):
@@ -231,6 +327,13 @@ def main():
     if sha(release / "openai-login-web") != args.binary_sha256:
         raise SystemExit("staged binary hash does not match local build")
     acceptance = json.loads((release / "CANDIDATE_ACCEPTANCE.json").read_text(encoding="utf-8"))
+    staged = acceptance.get("workspace_migration")
+    script = None
+    if args.workspace_migration or staged:
+        script = Path(args.workspace_migration).resolve() if args.workspace_migration else release / "auth-reclassify-workspace-events.py"
+        if (not isinstance(staged, dict) or staged.get("migration_id") != "workspace-reclassification-v1" or
+                staged.get("mode") not in ("rehearsed", "already_applied") or not script.is_file() or sha(script) != staged.get("script_sha256")):
+            raise SystemExit("workspace migration script is missing or differs from staged acceptance")
     if Path(acceptance.get("rollback_release", "")) != old:
         raise SystemExit(f"rollback target changed since staging: {old}")
     before = counts(DB); assert_idle(before)
@@ -240,6 +343,7 @@ def main():
     started = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     switched = False
     stopped = False
+    migration = None
     try:
         assert_idle(counts(DB))
         call(["systemctl", "stop", SERVICE], timeout=45); wait_service(False, 45)
@@ -254,7 +358,19 @@ def main():
         finally: source.close(); target.close()
         os.chmod(backup, 0o600)
         if integrity(backup) != "ok": raise RuntimeError("production backup integrity failed")
+        if script:
+            private = backup.parent / f"workspace-{args.release_id}"
+            private.mkdir(mode=0o700)
+            backup_workspace_key(DB.with_suffix(".key"), private / "accounts.key")
         atomic_switch(link, release, args.release_id); switched = True
+        if script:
+            try:
+                migration = migrate_workspace(script, private, staged)
+            except BaseException as exc:
+                (private / "deployment-failure.json").write_text(json.dumps({
+                    "phase": "workspace_migration", "service": "stopped", "release_id": args.release_id,
+                    "failure_type": type(exc).__name__}) + "\n")
+                raise
         call(["systemctl", "start", SERVICE], timeout=45); wait_service(True, 60)
         ready, health = wait_http(90)
         if Path(os.path.realpath(link)) != release: raise RuntimeError("current symlink changed unexpectedly")
@@ -267,8 +383,11 @@ def main():
             raise RuntimeError(f"static resources differ from staged candidate: {static} != {expected}")
         errors = journal(started)
         if any(errors.values()): raise RuntimeError(f"startup journal errors: {errors}")
-        if public_guard() != "401": raise RuntimeError("public unauthenticated guard is not HTTP 401")
+        verify_admin_boundary(18082)
+        if public_guard(args.auth_mode) != "401": raise RuntimeError("public unauthenticated guard failed")
         immediate = evidence(release, args, old, backup, before, started, ready, health, smoke, errors, "immediate")
+        if migration is not None:
+            immediate["workspace_migration"] = migration
         require_recovery_running(immediate)
         if immediate["nrestarts"] != "0": raise RuntimeError(f"service restarted during deployment: {immediate['nrestarts']}")
         (release / "ACCEPTANCE.json").write_text(json.dumps(immediate, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -279,6 +398,8 @@ def main():
         delayed_ready, delayed_health = wait_http(45)
         delayed_errors = journal(started)
         delayed = evidence(release, args, old, backup, before, started, delayed_ready, delayed_health, smoke, delayed_errors, "delayed")
+        if migration is not None:
+            delayed["workspace_migration"] = migration
         delayed["delay_seconds"] = args.delay_seconds
         require_recovery_running(delayed, delayed=True)
         if delayed["nrestarts"] != "0" or any(delayed_errors.values()): raise RuntimeError(f"delayed acceptance failed: {delayed_errors}")

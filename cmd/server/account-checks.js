@@ -1,5 +1,6 @@
 (() => {
     'use strict';
+    const freeViewOpen = () => location.hash === '#free-accounts';
     const names = ['Panel', 'Refresh', 'Search', 'Filter', 'Route', 'Concurrency', 'Model', 'SelectAll', 'Selection', 'Clear', 'Start', 'Notice', 'Progress', 'BatchTitle', 'Stop', 'Retry', 'ProgressBar', 'BatchCounts', 'BatchRoute', 'ListStatus', 'ApplyFilter', 'Grid', 'PageInfo', 'PageSize', 'Prev', 'Next', 'Details', 'DetailsTitle', 'DetailsClose', 'DetailsStatus', 'DetailsBody'];
     const ui = Object.fromEntries(names.map(name => [name, document.getElementById(name === 'Panel' ? 'accountChecksPanel' : `check${name}`)]));
     if (!ui.Panel) return;
@@ -136,6 +137,7 @@
         recoveryTimers.set(key, setTimeout(() => { recoveryTimers.delete(key); void pollRecovery(key); }, delay));
     }
     async function pollRecovery(id) {
+        if (freeViewOpen()) return;
         const key = String(id), current = recoveryStates.get(key);
         if (!current || automationBlocked(accounts.get(key)) || !recoveryActiveStates.has(String(current.state))) return;
         try {
@@ -213,7 +215,7 @@
         const { timeoutMs = 15000, ...requestOptions } = options;
         const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            const response = await fetch(path, { ...requestOptions, cache: 'no-store', signal: controller.signal,
+            const response = await (window.adminFetch || fetch)(path, { ...requestOptions, cache: 'no-store', signal: controller.signal,
                 headers: { Accept: 'application/json', ...(requestOptions.body ? { 'Content-Type': 'application/json' } : {}), ...requestOptions.headers } });
             const payload = await response.json().catch(() => ({}));
             if (!response.ok || payload.success === false) {
@@ -367,6 +369,7 @@
         if (detailID && ui.Details.open) void refreshDetails();
     }
     async function refreshAccounts({ reapply = false, invalidate = false } = {}) {
+        if (freeViewOpen()) return;
         if (historyRequest) {
             if (invalidate) { historyGeneration++; historyAgain = true; historyReapply ||= reapply; }
             return historyRequest;
@@ -440,10 +443,10 @@
         } finally { recovering = false; render(); schedulePoll(); }
     }
     function schedulePoll(delay = document.hidden ? 5000 : 1000) {
-        clearTimeout(timer); timer = activeID ? setTimeout(poll, delay) : null;
+        clearTimeout(timer); timer = activeID && !freeViewOpen() ? setTimeout(poll, delay) : null;
     }
     async function poll() {
-        if (polling || !activeID) return;
+        if (polling || !activeID || freeViewOpen()) return;
         polling = true;
         try {
             await readBatch(activeID);
@@ -567,6 +570,7 @@
         } catch (error) { if (generation === detailGeneration) put(ui.DetailsStatus, `详情未更新，旧记录仅供参考：${error.message || '读取失败'}`); }
     }
     function refreshAll() {
+        if (freeViewOpen()) return;
         if (refreshRequest) return refreshRequest;
         ui.Refresh.disabled = true;
         refreshRequest = (async () => {
@@ -607,6 +611,7 @@
     ui.DetailsClose.addEventListener('click', () => ui.Details.close());
     ui.Details.addEventListener('close', () => { detailID = ''; detailGeneration++; restoreDetailsFocus(); });
     document.addEventListener('auth-history-changed', event => {
+        if (freeViewOpen()) return;
         credentialGeneration++;
         if (!event.detail?.history) return refreshAccounts({ invalidate: true });
         // Reuse the history page's snapshot instead of querying every Sub2 account twice.

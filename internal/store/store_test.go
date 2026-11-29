@@ -59,7 +59,7 @@ func TestDeleteAccountByIDRejectsBusy(t *testing.T) {
 	if err = s.DeleteAccountByID(ctx, a.ID); !errors.Is(err, ErrAccountBusy) {
 		t.Fatalf("delete active login = %v", err)
 	}
-	if err = s.FinishAttempt(ctx, attempt.ID, false, nil, nil); err != nil {
+	if err = s.FinishAttempt(ctx, attempt.ID, true, &Result{PlanType: "plus", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The attempt still owns its lock until Release, even after persistence.
@@ -140,6 +140,16 @@ func TestDeleteAccountByIDConcurrentWork(t *testing.T) {
 				a, err := s.UpsertCredentials(ctx, Credentials{Email: "concurrent@example.test", Password: "pw"})
 				if err != nil {
 					t.Fatal(err)
+				}
+				if operation == "import" {
+					seed, seedErr := s.StartAttempt(ctx, a.Email)
+					if seedErr != nil {
+						t.Fatal(seedErr)
+					}
+					if seedErr = s.FinishAttempt(ctx, seed.ID, true, &Result{PlanType: "plus", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil); seedErr != nil {
+						t.Fatal(seedErr)
+					}
+					seed.Release()
 				}
 				var deleted, started error
 				var attempt Attempt

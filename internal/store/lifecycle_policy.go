@@ -231,14 +231,14 @@ func (s *Store) convergeTerminalCredentials(ctx context.Context) error {
 	rows, err := tx.QueryContext(ctx, `SELECT a.id FROM accounts a
 		WHERE (length(a.password_cipher)>0 OR a.totp_cipher IS NOT NULL OR a.proxy_cipher IS NOT NULL
 			OR a.access_token_cipher IS NOT NULL OR a.refresh_token_cipher IS NOT NULL OR a.expires_at<>0)
-		AND (a.sub2_policy=? OR EXISTS (
+		AND EXISTS (
 			SELECT 1 FROM account_lifecycle_events e
 			WHERE e.account_id=a.id AND e.email=a.email AND e.source='official'
+			AND NOT EXISTS(SELECT 1 FROM account_lifecycle_events corrected WHERE corrected.parent_event_id=e.id AND corrected.source='workspace_correction')
 			AND e.status=CASE lower(trim(e.code))
 				WHEN 'deleted' THEN 'deleted' WHEN 'account_deleted' THEN 'deleted' WHEN 'user_deleted' THEN 'deleted'
 				WHEN 'deactivated' THEN 'deactivated' WHEN 'account_deactivated' THEN 'deactivated' WHEN 'user_deactivated' THEN 'deactivated'
 				WHEN 'account_disabled' THEN 'deactivated' WHEN 'user_disabled' THEN 'deactivated'
-				WHEN 'payment_required' THEN 'deactivated' WHEN 'subscription_expired' THEN 'deactivated' WHEN 'deactivated_workspace' THEN 'deactivated'
 				WHEN 'deleted_or_deactivated' THEN 'deleted_or_deactivated' END
 			AND (EXISTS (
 				SELECT 1 FROM login_attempts failed
@@ -257,7 +257,7 @@ func (s *Store) convergeTerminalCredentials(ctx context.Context) error {
 				AND credential.account_id=a.id AND credential.status='success'
 				AND credential.id=(SELECT MAX(id) FROM login_attempts WHERE account_id=a.id AND status='success')
 			))
-		))`, Sub2PolicyOfficialUnavailable)
+		)`)
 	if err != nil {
 		return err
 	}
@@ -306,14 +306,17 @@ func ensureSub2Eligible(ctx context.Context, s *Store, accountID int64) error {
 func freezeLifecycleBindingsTx(ctx context.Context, tx *sql.Tx, request string, accountID int64) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO lifecycle_request_bindings
 		(request_key,binding_id,account_id,sub2_id,destination,operation,binding_version,source_version)
-		SELECT ?,id,account_id,sub2_account_id,destination_key,operation_id,credential_version,
+		SELECT CASE WHEN state='cleanup_quarantined' THEN 'quarantine:' ELSE '' END||?,id,account_id,sub2_account_id,destination_key,operation_id,credential_version,
 		(SELECT COALESCE(MAX(id),0) FROM login_attempts WHERE account_id=i.account_id AND status='success')
-		FROM sub2_imports i WHERE account_id=? AND state='imported' AND create_acknowledged=1
+		FROM sub2_imports i WHERE account_id=? AND state IN ('imported','cleanup_quarantined') AND create_acknowledged=1
 		AND sub2_account_id>0 AND operation_id<>''`, request, accountID)
 	return err
 }
 
 func authorizeFrozenCleanupTx(ctx context.Context, tx *sql.Tx, request string) error {
+	if err := recordQuarantinePersonalGrantTx(ctx, tx, request); err != nil {
+		return err
+	}
 	const matched = ` FROM lifecycle_request_bindings b JOIN sub2_imports i
 		ON i.id=b.binding_id AND i.account_id=b.account_id AND i.destination_key=b.destination
 		AND i.sub2_account_id=b.sub2_id AND i.operation_id=b.operation AND i.credential_version=b.binding_version
@@ -352,6 +355,9 @@ func finalizeTerminalUnavailableTx(ctx context.Context, tx *sql.Tx, accountID in
 			message = "账号已退役"
 		}
 	}
+	if err := retireImageBindingsTx(ctx, tx, accountID, "official_terminal"); err != nil {
+		return err
+	}
 	stage, code := "official", "account_official_unavailable"
 	if policy == Sub2PolicyDiscarded {
 		stage, code = "discarded", "account_discarded"
@@ -386,12 +392,15 @@ func finalizeTerminalUnavailableTx(ctx context.Context, tx *sql.Tx, accountID in
 	if _, err := tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE account_id=?`, accountID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE sub2_imports SET state=CASE WHEN state IN ('remote_missing','imported','cleanup_pending') THEN state ELSE 'failed' END,last_error=?,updated_at=? WHERE account_id=?`, message, now, accountID)
+	_, err := tx.ExecContext(ctx, `UPDATE sub2_imports SET state=CASE WHEN state IN ('remote_missing','imported','cleanup_pending','cleanup_quarantined') THEN state ELSE 'failed' END,last_error=?,updated_at=? WHERE account_id=?`, message, now, accountID)
 	if err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE accounts SET status=CASE WHEN ?='discarded' THEN 'discarded' WHEN status IN ('deleted','deactivated','deleted_or_deactivated') THEN status ELSE 'deleted_or_deactivated' END,sub2_policy=?,password_cipher=X'',totp_cipher=NULL,proxy_cipher=NULL,access_token_cipher=NULL,refresh_token_cipher=NULL,expires_at=0,updated_at=? WHERE id=?`, policy, policy, now, accountID)
-	return err
+	if err != nil {
+		return err
+	}
+	return cancelPlanConfirmationsTx(ctx, tx, accountID, currentAttemptID)
 }
 
 func markOfficialUnavailableTx(ctx context.Context, tx *sql.Tx, accountID, credentialVersion int64, binding Sub2Import, event LifecycleEvent) error {
@@ -408,12 +417,13 @@ func markOfficialUnavailableTx(ctx context.Context, tx *sql.Tx, accountID, crede
 	if credentialVersion <= 0 || currentVersion != credentialVersion {
 		return ErrAccountRecoveryVersionChanged
 	}
+	quarantined := binding.State == Sub2CleanupQuarantined
 	if binding.AccountID != 0 || binding.Sub2AccountID != 0 || binding.OperationID != "" || binding.DestinationKey != "" {
 		if binding.AccountID != accountID || binding.Sub2AccountID <= 0 || strings.TrimSpace(binding.DestinationKey) == "" || strings.TrimSpace(binding.OperationID) == "" {
 			return ErrAccountRecoveryStale
 		}
 		var matches bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sub2_imports WHERE id=? AND account_id=? AND destination_key=? AND sub2_account_id=? AND operation_id=? AND credential_version=? AND state IN ('imported','cleanup_pending'))`, binding.ID, accountID, binding.DestinationKey, binding.Sub2AccountID, binding.OperationID, binding.CredentialVersion).Scan(&matches); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sub2_imports WHERE id=? AND account_id=? AND destination_key=? AND sub2_account_id=? AND operation_id=? AND credential_version=? AND (state IN ('imported','cleanup_pending') AND NOT ? OR state='cleanup_quarantined' AND ?))`, binding.ID, accountID, binding.DestinationKey, binding.Sub2AccountID, binding.OperationID, binding.CredentialVersion, quarantined, quarantined).Scan(&matches); err != nil {
 			return err
 		}
 		if !matches {
@@ -432,10 +442,16 @@ func markOfficialUnavailableTx(ctx context.Context, tx *sql.Tx, accountID, crede
 	if strings.TrimSpace(event.DedupeKey) == "" {
 		return errors.New("lifecycle event dedupe key is required")
 	}
+	if quarantined {
+		// A probe may independently confirm the local terminal state. A legacy
+		// binding key may already identify a corrected workspace observation.
+		// Only an independently frozen request can grant quarantined cleanup.
+		event.DedupeKey = "quarantine-probe:" + event.DedupeKey + ":" + strings.ToLower(strings.TrimSpace(event.Code))
+	}
 	if err := recordLifecycleEventTx(ctx, tx, event); err != nil {
 		return err
 	}
-	if binding.ID > 0 && event.DedupeKey == binding.OfficialCleanupEvidenceKey(credentialVersion) {
+	if !quarantined && binding.ID > 0 && event.DedupeKey == binding.OfficialCleanupEvidenceKey(credentialVersion) {
 		if _, err := tx.ExecContext(ctx, `UPDATE sub2_imports SET credential_version=?,state='cleanup_pending' WHERE id=? AND credential_version=? AND state IN ('imported','cleanup_pending')`, credentialVersion, binding.ID, binding.CredentialVersion); err != nil {
 			return err
 		}
