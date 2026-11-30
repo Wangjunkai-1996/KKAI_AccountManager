@@ -1,0 +1,23 @@
+{
+  "phase": "candidate",
+  "assets_match": true,
+  "counter_column_present": true,
+  "diagnostics_preserved": true,
+  "sort_requests": [
+    {
+      "sort": "generated_desc",
+      "rows": 77,
+      "total": 77
+    },
+    {
+      "sort": "generated_asc",
+      "rows": 77,
+      "total": 77
+    },
+    {
+      "sort": "last_used_desc",
+      "rows": 77,
+      "total": 77
+    }
+  ]
+}

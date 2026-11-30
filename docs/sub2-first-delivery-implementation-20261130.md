@@ -1,6 +1,6 @@
 # AUTH 首次交付修复实施与验收
 
-2026-11-30。对应 [已批准方案](sub2-first-delivery-repair-plan-20261130.md)。本记录说明本地实现和模拟验收，不代表生产发布完成。
+2026-11-30。对应 [已批准方案](sub2-first-delivery-repair-plan-20261130.md)。本文保留本地实现和模拟验收记录；随后已发布 `20261130T092741Z-first-delivery`，生产结果、完整门禁证据及仍需自然新账号样本验证的边界见 [发布记录](evidence/20261130T092741Z-first-delivery/verification.md)。
 
 ## 已实现
 

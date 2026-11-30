@@ -1,0 +1,12 @@
+{
+  "release_id": "20261130T092741Z-first-delivery",
+  "baseline_release": "20261130T084500Z-account-cards",
+  "prior_enabled": true,
+  "prior_revision": 11,
+  "paused_revision": 12,
+  "phase": "restored",
+  "pause_started_at": "2026-11-30T09:36:56.262116+00:00",
+  "paused_at": "2026-11-30T09:36:56.331554+00:00",
+  "restored_revision": 13,
+  "restored_at": "2026-11-30T09:39:16.967283+00:00"
+}
