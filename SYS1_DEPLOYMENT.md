@@ -1,5 +1,14 @@
 # sys1 线上部署说明
 
+## 当前线上：生图批量直登（2026-11-30 22:44）
+
+sys1 当前 release 为 `20261130T143549Z-image-batch-login`，来源 `d5ed1a9`，代码已推送 `origin/main`。候选、服务身份浏览器 smoke、7 项资源、实际旧程序受保护降级回滚、即时/60 秒延迟及最终检查通过；active/running、NRestarts=0，12 类错误均为 0，39 个远端 ID 独立盘点一致。DB/key 0600 备份与前版 `20261130T142244Z-inspection-hardening` 保留，临时材料已清理。
+
+用户选择上线后自行验收真实账号，本轮未触发真实 OAuth、测试号接入或出图。旧程序仅支持停用生图集成并冻结直登写入的降级回退，禁止直接切回原配置。详见[发布记录](docs/evidence/20261130T143549Z-image-batch-login/release-result.md)、[最终证据](docs/evidence/20261130T143549Z-image-batch-login/FINAL_ACCEPTANCE.json)及[回退约束](docs/evidence/20261130T143549Z-image-batch-login/rollback.md)。完整套件跳过；精确验证命令在发布记录中。
+
+下方其他“当前”措辞均属于更早时间的历史快照，不代表本次在线版本。
+
+
 ## 当前线上：自动巡检与恢复调度修复（2026-11-30）
 
 sys1 AUTH 已发布 `20261129T180546Z-inspection`，巡检代码 `6000c71` 已推送 `origin/main`。构建保留此前已上线的 Free/image/quota 工作树基线，完整来源指纹见[发布记录](docs/evidence/20261129T180546Z-inspection/release-result.md)。隔离候选、旧版读取兼容、候选及正式 OAuth、即时/60 秒延迟/登录后有效巡检通过；9 个目标全部新鲜，未知和未尝试为 0。最终 active/running、NRestarts=0、12 类错误均为 0，生图对账推进，四项资源哈希一致，旧版和 0600 备份完整，临时材料已清理。完整套件跳过；本轮没有真实自动恢复写回事件，相关行为由定向回归覆盖。

@@ -1,0 +1,16 @@
+{
+  "release_id": "20261130T143549Z-image-batch-login",
+  "checked_at": "2026-11-30T14:45:13.462636+00:00",
+  "removed_uploads": [
+    "20261130T143549Z-image-batch-login"
+  ],
+  "candidate_removed": true,
+  "current_and_rollback_retained": true,
+  "database_and_key_backups_retained": true,
+  "service": {
+    "NRestarts": "0",
+    "ActiveState": "active",
+    "SubState": "running"
+  },
+  "final_verifier_sha256": "fc1441d8136d2fa1e93f1932f57c364dc7d3d0d608d00f9e8f5f2a31fd13e94a"
+}
