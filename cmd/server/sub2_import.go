@@ -30,7 +30,10 @@ type sub2ImportService struct {
 	adminAPIKey    string
 	destinationKey string
 	client         *http.Client
-	workerMu       sync.Mutex
+	workerMu       deliveryGate
+	delivery       *accountDeliveryService
+	deliveryWake   chan struct{}
+	scheduler      deliveryScheduler
 	lifecycleOnce  sync.Once
 	startOnce      sync.Once
 	stopOnce       sync.Once
@@ -110,6 +113,7 @@ func (s *sub2ImportService) initLifecycle() {
 	}
 	s.lifecycleOnce.Do(func() {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
+		s.deliveryWake = make(chan struct{}, 1)
 	})
 }
 
@@ -147,11 +151,17 @@ func (s *sub2ImportService) Start() {
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for {
+				if s.ctx.Err() != nil {
+					return
+				}
+				if s.nextDeliveryWork(s.ctx) {
+					continue
+				}
 				select {
 				case <-s.ctx.Done():
 					return
+				case <-s.deliveryWake:
 				case <-ticker.C:
-					s.runOnce(s.ctx)
 				}
 			}
 		}()
@@ -239,6 +249,10 @@ func (s *sub2ImportService) buildPayload(accountID int64, options ...store.Deliv
 }
 
 func (s *sub2ImportService) buildPayloadWithOperation(accountID int64, operationID string, options ...store.DeliveryOptions) ([]byte, string, string, error) {
+	return s.buildPayloadForContext(context.Background(), accountID, operationID, options...)
+}
+
+func (s *sub2ImportService) buildPayloadForContext(ctx context.Context, accountID int64, operationID string, options ...store.DeliveryOptions) ([]byte, string, string, error) {
 	opt := store.DefaultDeliveryOptions()
 	if len(options) > 0 {
 		opt = options[0]
@@ -248,7 +262,7 @@ func (s *sub2ImportService) buildPayloadWithOperation(accountID int64, operation
 	}
 	var routes []resolvedEgressRoute
 	if len(opt.EgressRouteIDs) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		var err error
 		routes, err = s.resolveEgressRoutes(ctx, opt.EgressRouteIDs)
@@ -256,7 +270,7 @@ func (s *sub2ImportService) buildPayloadWithOperation(accountID int64, operation
 			return nil, "", "", err
 		}
 	}
-	email, result, err := s.store.GetOAuthResultByID(context.Background(), accountID)
+	email, result, err := s.store.GetOAuthResultByID(ctx, accountID)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -319,35 +333,7 @@ func (s *sub2ImportService) buildPayloadWithOperation(accountID int64, operation
 }
 
 func (s *sub2ImportService) runOnce(ctx context.Context) {
-	if !s.configured() || !s.workerMu.TryLock() {
-		return
-	}
-	defer s.workerMu.Unlock()
-	cleanupTasks, err := s.store.ListPendingSub2Cleanup(ctx, s.destinationKey, 1)
-	if err != nil {
-		return
-	}
-	if len(cleanupTasks) > 0 {
-		lease, leaseErr := s.store.AcquireAccountRecovery(ctx, cleanupTasks[0].AccountID)
-		if leaseErr == nil {
-			task := cleanupTasks[0]
-			if err := s.deleteDeletedAccountWithLease(ctx, lease, task.AccountID, task.CredentialVersion, task); err != nil {
-				s.markSub2CleanupPending(ctx, task, err)
-			}
-			lease.Release()
-			return
-		}
-	}
-	tasks, err := s.store.ListQueuedSub2ImportsForDestination(ctx, s.destinationKey, 1)
-	if err != nil || len(tasks) == 0 {
-		return
-	}
-	lease, err := s.store.AcquireAccountRecovery(ctx, tasks[0].AccountID)
-	if err != nil {
-		return
-	}
-	defer lease.Release()
-	_ = s.processQueued(ctx, tasks[0])
+	s.nextDeliveryWork(ctx)
 }
 
 func (s *sub2ImportService) processQueued(ctx context.Context, task store.Sub2Import) error {
@@ -386,6 +372,11 @@ func (s *sub2ImportService) processQueued(ctx context.Context, task store.Sub2Im
 	}
 	if currentVersion != task.CredentialVersion {
 		if err := s.refreshSub2ImportCredentials(ctx, task); err != nil {
+			if errors.Is(err, store.ErrAccountRecoveryStale) {
+				if saveErr := s.store.FailQueuedSub2Import(ctx, task, currentVersion, "新凭据未授权接续旧导入，请核对交付任务"); saveErr != nil {
+					return saveErr
+				}
+			}
 			return err
 		}
 		task, err = s.store.GetSub2ImportByID(ctx, task.ID)
@@ -420,8 +411,14 @@ func (s *sub2ImportService) processQueued(ctx context.Context, task store.Sub2Im
 		return failure
 	}
 	var result sub2CreateDataResult
-	if len(response.Data) > 0 {
-		_ = json.Unmarshal(response.Data, &result)
+	decodeErr := json.Unmarshal(response.Data, &result)
+	if decodeErr != nil || result.AccountCreated == 0 && result.AccountFailed == 0 {
+		// A successful HTTP exchange with an incomplete receipt does not prove
+		// rejection. Keep the original operation reachable for reconciliation.
+		if err := s.store.UpdateSub2ImportForOperation(ctx, task, "unknown", false, 0, "Sub2 创建回执不完整，等待核对原操作"); err != nil {
+			return err
+		}
+		return s.reconcile(ctx, task.ID)
 	}
 	if result.AccountFailed > 0 || result.AccountCreated < 1 {
 		failure := &recoveryOperationError{Code: "request_rejected", RequiresAction: true}
@@ -515,7 +512,7 @@ func (s *sub2ImportService) refreshSub2ImportCredentials(ctx context.Context, ta
 	if !store.IsSub2PaidPlan(plan) {
 		return store.ErrSub2PlanIneligible
 	}
-	return s.store.RefreshSub2ImportPayloadForVersion(ctx, task.ID, version, true, refreshed)
+	return s.store.RefreshSub2ImportForOperation(ctx, task, version, refreshed)
 }
 
 func (s *sub2ImportService) postImport(ctx context.Context, task store.Sub2Import, payload []byte) (int, sub2ImportEnvelope, error) {
@@ -1986,9 +1983,17 @@ func toFloat(value any) float64 {
 	}
 }
 
+type importExpectation struct {
+	AccountID         int64  `json:"account_id"`
+	DeliveryID        *int64 `json:"delivery_id"`
+	CredentialVersion int64  `json:"credential_version"`
+	IntentRevision    *int64 `json:"intent_revision"`
+}
+
 type sub2ImportRequest struct {
-	DeliveryOptions *store.DeliveryOptions `json:"delivery_options,omitempty"`
-	Reimport        bool                   `json:"reimport"`
+	ExpectedDeliveries []importExpectation    `json:"expected_deliveries"`
+	DeliveryOptions    *store.DeliveryOptions `json:"delivery_options,omitempty"`
+	Reimport           bool                   `json:"reimport"`
 	// ExpectedCredentialVersion binds an explicit remote-missing reimport to
 	// the successful login that immediately preceded it.
 	ExpectedCredentialVersion int64 `json:"expected_credential_version,omitempty"`
@@ -1996,6 +2001,33 @@ type sub2ImportRequest struct {
 	// before the login, preventing delayed requests from reviving a later one.
 	ExpectedImportOperationID string  `json:"expected_import_operation_id,omitempty"`
 	AccountIDs                []int64 `json:"account_ids"`
+}
+
+// A guarded request must cover every distinct account. Never silently downgrade
+// a missing or mismatched expectation to the legacy unguarded request.
+func (r sub2ImportRequest) expectations() (map[int64]store.DeliveryExpectation, bool) {
+	if r.ExpectedDeliveries == nil {
+		return nil, true
+	}
+	expected := make(map[int64]store.DeliveryExpectation, len(r.ExpectedDeliveries))
+	for _, e := range r.ExpectedDeliveries {
+		if e.AccountID <= 0 || e.CredentialVersion <= 0 || e.DeliveryID == nil || *e.DeliveryID < 0 ||
+			e.IntentRevision == nil || *e.IntentRevision < 0 || (*e.DeliveryID == 0 && *e.IntentRevision != 0) {
+			return nil, false
+		}
+		if _, exists := expected[e.AccountID]; exists {
+			return nil, false
+		}
+		expected[e.AccountID] = store.DeliveryExpectation{ID: *e.DeliveryID, CredentialVersion: e.CredentialVersion, IntentRevision: *e.IntentRevision}
+	}
+	ids := make(map[int64]bool, len(r.AccountIDs))
+	for _, id := range r.AccountIDs {
+		if _, ok := expected[id]; !ok {
+			return nil, false
+		}
+		ids[id] = true
+	}
+	return expected, len(ids) == len(expected) && !r.Reimport
 }
 
 func (s *sub2ImportService) handleImport(w http.ResponseWriter, r *http.Request) {
@@ -2016,6 +2048,11 @@ func (s *sub2ImportService) handleImport(w http.ResponseWriter, r *http.Request)
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Message: "请求只能包含一个 JSON 对象"})
+		return
+	}
+	expected, valid := request.expectations()
+	if !valid {
+		respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Code: "invalid_delivery_expectation", Message: "账号与交付票据不匹配"})
 		return
 	}
 	options, err := s.loadOptions(r.Context(), request.DeliveryOptions)
@@ -2039,9 +2076,13 @@ func (s *sub2ImportService) handleImport(w http.ResponseWriter, r *http.Request)
 		respondJSONStatus(w, 409, LoginResponse{Message: "正在处理导入，请稍后重试"})
 		return
 	}
+	defer s.notifyDelivery()
 	defer s.workerMu.Unlock()
 	created := make([]store.Sub2Import, 0, len(request.AccountIDs))
 	var reimportErr error
+	var stale, needsAuthorization bool
+	var readFailed []int64
+	receipts := make([]deliveryReceipt, 0, len(request.AccountIDs))
 	discarded := false
 	seen := make(map[int64]struct{}, len(request.AccountIDs))
 	for _, accountID := range request.AccountIDs {
@@ -2054,20 +2095,29 @@ func (s *sub2ImportService) handleImport(w http.ResponseWriter, r *http.Request)
 		seen[accountID] = struct{}{}
 		account, err := s.store.GetAccountByID(r.Context(), accountID)
 		if err != nil {
+			if !errors.Is(err, store.ErrAccountNotFound) {
+				readFailed = append(readFailed, accountID)
+			}
 			continue
 		}
 		if errors.Is(account.Sub2EligibilityError(), store.ErrAccountDiscarded) {
 			discarded = true
 			continue
 		}
-		if account.IsTerminalUnavailable() || account.Status != "active" {
+		if account.IsTerminalUnavailable() || account.Status != "active" || account.CredentialVersion <= 0 {
 			continue
 		}
 		lease, err := s.store.AcquireAccountRecovery(r.Context(), accountID)
 		if err != nil {
+			if !errors.Is(err, store.ErrAccountBusy) && !errors.Is(err, store.ErrAccountNotFound) {
+				readFailed = append(readFailed, accountID)
+			}
 			continue
 		}
 		if _, active, checkErr := s.store.GetActiveAccountRecoveryTaskForDestination(r.Context(), accountID, s.destinationKey); checkErr != nil || active {
+			if checkErr != nil {
+				readFailed = append(readFailed, accountID)
+			}
 			lease.Release()
 			continue
 		}
@@ -2079,24 +2129,52 @@ func (s *sub2ImportService) handleImport(w http.ResponseWriter, r *http.Request)
 			}
 			if task, err := s.store.GetSub2Import(r.Context(), s.destinationKey, accountID); err == nil {
 				created = append(created, task)
+				if d, readErr := s.store.GetLatestAccountDelivery(r.Context(), accountID, s.destinationKey); readErr != nil {
+					readFailed = append(readFailed, accountID)
+				} else if d.CredentialVersion == request.ExpectedCredentialVersion && d.ImportOperationID == task.OperationID {
+					receipts = append(receipts, newDeliveryReceipt(d))
+				}
+			} else {
+				readFailed = append(readFailed, accountID)
 			}
 			lease.Release()
 			continue
 		}
 		// Commit the delivery intent first: process death cannot strand a newly queued import.
-		_, queueErr := s.store.QueueAccountDelivery(r.Context(), accountID, s.destinationKey, options)
-		err = queueErr
-		if err == nil {
+		var guard []store.DeliveryExpectation
+		if ticket, ok := expected[accountID]; ok {
+			guard = append(guard, ticket)
+		}
+		delivery, err := s.store.QueueAccountDeliveryFromReceipt(r.Context(), accountID, s.destinationKey, options, guard...)
+		switch {
+		case errors.Is(err, store.ErrFirstImportAuthorizationRequired):
+			needsAuthorization = true
+		case errors.Is(err, store.ErrAccountDeliverySettled):
+			stale = true
+		case err == nil:
+			receipts = append(receipts, newDeliveryReceipt(delivery))
 			task, taskErr := s.store.GetSub2Import(r.Context(), s.destinationKey, accountID)
 			if taskErr == nil {
 				created = append(created, task)
+			} else if errors.Is(taskErr, store.ErrSub2ImportNotFound) {
+				created = append(created, store.Sub2Import{AccountID: accountID, State: delivery.State})
 			} else {
-				created = append(created, store.Sub2Import{AccountID: accountID, State: "queued"})
+				readFailed = append(readFailed, accountID)
 			}
+		case errors.Is(err, store.ErrAccountDeliveryRequiresAction), errors.Is(err, store.ErrSub2AccountMissing),
+			errors.Is(err, store.ErrAccountDiscarded), errors.Is(err, store.ErrAccountOfficialUnavailable), errors.Is(err, store.ErrSub2PlanIneligible),
+			errors.Is(err, store.ErrOAuthCredentialsMissing), errors.Is(err, store.ErrAccountNotFound):
+			// These accounts have no eligible manual delivery.
+		default:
+			readFailed = append(readFailed, accountID)
 		}
 		lease.Release()
 	}
-	if len(created) == 0 {
+	if len(created) == 0 && len(receipts) == 0 {
+		if len(readFailed) > 0 {
+			respondJSONStatus(w, http.StatusServiceUnavailable, LoginResponse{Code: "delivery_read_failed", Message: "本地交付记录暂时无法核对，请刷新后查看"})
+			return
+		}
 		if discarded {
 			respondJSONStatus(w, http.StatusGone, LoginResponse{Message: "账号已在本地退役", Code: "account_discarded"})
 			return
@@ -2105,10 +2183,18 @@ func (s *sub2ImportService) handleImport(w http.ResponseWriter, r *http.Request)
 			respondJSONStatus(w, http.StatusConflict, LoginResponse{Message: "登录资料已变化或重导入请求已失效，请重新登录后重试", Code: "reimport_credential_version_stale"})
 			return
 		}
+		if needsAuthorization {
+			respondJSONStatus(w, http.StatusConflict, LoginResponse{Code: store.FirstImportAuthorizationRequiredCode, Message: store.ErrFirstImportAuthorizationRequired.Error()})
+			return
+		}
+		if stale {
+			respondJSONStatus(w, http.StatusConflict, LoginResponse{Code: "delivery_stale", Message: "交付任务已变化，请刷新后核对"})
+			return
+		}
 		respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Message: "没有可导入的认证成功账号", Code: "no_importable_accounts"})
 		return
 	}
-	respondJSON(w, map[string]any{"success": true, "imports": created})
+	respondJSON(w, map[string]any{"success": true, "imports": created, "deliveries": receipts, "read_failed_account_ids": readFailed})
 }
 
 func (s *sub2ImportService) ensureTask(ctx context.Context, accountID int64, options ...store.DeliveryOptions) (store.Sub2Import, error) {
@@ -2179,7 +2265,11 @@ func (s *sub2ImportService) ensureDeliveryTask(ctx context.Context, accountID in
 	if err != nil {
 		return store.Sub2Import{}, err
 	}
-	payload, operationID, idempotencyKey, err := s.buildPayload(accountID, checked)
+	operationID, err := newOperationID()
+	if err != nil {
+		return store.Sub2Import{}, err
+	}
+	payload, operationID, idempotencyKey, err := s.buildPayloadForContext(ctx, accountID, operationID, checked)
 	if err != nil {
 		return store.Sub2Import{}, err
 	}
@@ -2211,8 +2301,13 @@ func (s *sub2ImportService) handleAction(w http.ResponseWriter, r *http.Request)
 		respondJSONStatus(w, 409, LoginResponse{Message: "正在处理导入，请稍后重试"})
 		return
 	}
+	defer s.notifyDelivery()
 	defer s.workerMu.Unlock()
 	item, err := s.store.GetSub2ImportByID(r.Context(), id)
+	if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
+		respondJSONStatus(w, http.StatusServiceUnavailable, LoginResponse{Code: "delivery_read_failed", Message: "导入状态读取失败，请刷新后核对"})
+		return
+	}
 	if err != nil || item.DestinationKey != s.destinationKey {
 		respondJSONStatus(w, 404, LoginResponse{Message: "导入任务不存在"})
 		return
@@ -2254,6 +2349,11 @@ func (s *sub2ImportService) handleAction(w http.ResponseWriter, r *http.Request)
 		respondJSON(w, map[string]any{"success": true, "import": task})
 		return
 	}
+	waiting, err := s.store.GetLatestAccountDelivery(r.Context(), item.AccountID, s.destinationKey)
+	if err != nil && !errors.Is(err, store.ErrAccountDeliveryNotFound) {
+		respondJSONStatus(w, http.StatusServiceUnavailable, LoginResponse{Code: "delivery_read_failed", Message: "交付状态读取失败，请刷新后核对"})
+		return
+	}
 	if err := s.reconcile(r.Context(), id); err != nil {
 		respondJSONStatus(w, http.StatusConflict, LoginResponse{Message: err.Error(), Code: "sub2_reconcile_pending"})
 		return
@@ -2263,7 +2363,12 @@ func (s *sub2ImportService) handleAction(w http.ResponseWriter, r *http.Request)
 		respondJSONStatus(w, http.StatusInternalServerError, LoginResponse{Message: "读取导入任务失败"})
 		return
 	}
-	_ = s.store.WakeAccountDelivery(r.Context(), task.AccountID, s.destinationKey)
+	if item.OperationID == task.OperationID && item.CredentialVersion == task.CredentialVersion {
+		if err := s.store.WakeReconciledDelivery(r.Context(), waiting, task); err != nil {
+			respondJSONStatus(w, http.StatusServiceUnavailable, LoginResponse{Code: "delivery_wake_failed", Message: "导入已核对，交付任务状态更新失败，请刷新后查看"})
+			return
+		}
+	}
 	respondJSON(w, map[string]any{"success": true, "import": task})
 }
 

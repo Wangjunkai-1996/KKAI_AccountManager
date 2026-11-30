@@ -9,27 +9,38 @@ import (
 	"time"
 )
 
+const FirstImportAuthorizationRequiredCode = "first_import_authorization_required"
+
 var (
-	ErrAccountDeliveryNotFound       = errors.New("account delivery not found")
-	ErrAccountDeliverySettled        = errors.New("account delivery is already settled")
-	ErrAccountDeliveryRequiresAction = errors.New("account delivery requires manual action")
+	ErrFirstImportAuthorizationRequired = errors.New("首次导入授权需要人工核对")
+	ErrAccountDeliveryNotFound          = errors.New("account delivery not found")
+	ErrAccountDeliverySettled           = errors.New("account delivery is already settled")
+	ErrAccountDeliveryRequiresAction    = errors.New("account delivery requires manual action")
 )
 
 // AccountDelivery tracks a login's handoff without exposing its credentials or
 // counting first delivery as an account recovery.
 type AccountDelivery struct {
+	ReceiptCredentialVersion  int64               `json:"credential_version,omitempty"` // Runtime receipt; never a credential.
 	SourceCredentialAttemptID int64               `json:"source_credential_attempt_id,omitempty"`
 	ResultCredentialAttemptID int64               `json:"result_credential_attempt_id,omitempty"`
 	BoundApplyStarted         bool                `json:"-"`
 	OriginalBindingID         int64               `json:"-"`
 	OriginalRemoteID          int64               `json:"-"`
 	OriginalBindingVersion    int64               `json:"-"`
+	AccountBusyCount          int                 `json:"account_busy_count,omitempty"`
+	IntentRevision            int64               `json:"intent_revision"`
+	ReconcileOnly             bool                `json:"reconcile_only"`
+	ImportCredentialVersion   int64               `json:"-"`
+	FirstClaimedAt            *time.Time          `json:"first_claimed_at,omitempty"`
+	CheckingStartedAt         *time.Time          `json:"checking_started_at,omitempty"`
+	SupersededBy              int64               `json:"superseded_by,omitempty"`
 	ImportOperationID         string              `json:"-"`
 	BlockedReason             string              `json:"blocked_reason,omitempty"` // Runtime status; never persisted.
 	Options                   DeliveryOptions     `json:"delivery_options"`
 	ID                        int64               `json:"id"`
 	AccountID                 int64               `json:"account_id"`
-	AllowCreate               bool                `json:"-"`
+	AllowCreate               bool                `json:"allow_create"`
 	CredentialVersion         int64               `json:"-"`
 	DestinationKey            string              `json:"-"`
 	RecoveryTaskID            int64               `json:"recovery_task_id,omitempty"`
@@ -43,6 +54,7 @@ type AccountDelivery struct {
 	ManualAction              string              `json:"manual_action,omitempty"`
 	RequiresAction            bool                `json:"requires_action"`
 	RetryCount                int                 `json:"retry_count"`
+	QueuedAt                  time.Time           `json:"queued_at"`
 	CreatedAt                 time.Time           `json:"created_at"`
 	UpdatedAt                 time.Time           `json:"updated_at"`
 }
@@ -105,12 +117,12 @@ CREATE INDEX IF NOT EXISTS account_delivery_history ON account_deliveries(accoun
 	if err != nil {
 		return err
 	}
-	for _, column := range []string{"allow_create", "import_operation_id", "original_binding_id", "original_remote_id", "original_binding_version", "bound_handoff_state"} {
+	for _, column := range []string{"allow_create", "import_operation_id", "original_binding_id", "original_remote_id", "original_binding_version", "bound_handoff_state", "intent_revision", "first_claimed_at", "checking_started_at", "superseded_by", "error_code", "account_busy_count", "reconcile_only", "import_credential_version", "queued_at"} {
 		if columns[column] {
 			continue
 		}
 		declaration := " INTEGER NOT NULL DEFAULT 0"
-		if column == "import_operation_id" || column == "bound_handoff_state" {
+		if column == "import_operation_id" || column == "bound_handoff_state" || column == "error_code" {
 			declaration = " TEXT NOT NULL DEFAULT ''"
 		}
 		if _, err := s.db.Exec("ALTER TABLE account_deliveries ADD COLUMN " + column + declaration); err != nil {
@@ -120,14 +132,14 @@ CREATE INDEX IF NOT EXISTS account_delivery_history ON account_deliveries(accoun
 	return s.migrateDeliveryOptions()
 }
 
-const accountDeliverySelect = `SELECT id,account_id,credential_version,destination_key,recovery_task_id,state,last_error,next_retry_at,manual_action,retry_count,created_at,updated_at,options_json,allow_create,import_operation_id,original_binding_id,original_remote_id,original_binding_version,bound_handoff_state='apply_started' FROM account_deliveries`
+const accountDeliverySelect = `SELECT id,account_id,credential_version,destination_key,recovery_task_id,state,last_error,next_retry_at,manual_action,retry_count,created_at,updated_at,options_json,allow_create,import_operation_id,original_binding_id,original_remote_id,original_binding_version,bound_handoff_state='apply_started',intent_revision,first_claimed_at,checking_started_at,superseded_by,error_code,account_busy_count,reconcile_only,import_credential_version,queued_at FROM account_deliveries`
 
 func scanAccountDelivery(row scanner) (AccountDelivery, error) {
 	var delivery AccountDelivery
 	var options string
 	var next sql.NullInt64
-	var created, updated int64
-	if err := row.Scan(&delivery.ID, &delivery.AccountID, &delivery.CredentialVersion, &delivery.DestinationKey, &delivery.RecoveryTaskID, &delivery.State, &delivery.LastError, &next, &delivery.ManualAction, &delivery.RetryCount, &created, &updated, &options, &delivery.AllowCreate, &delivery.ImportOperationID, &delivery.OriginalBindingID, &delivery.OriginalRemoteID, &delivery.OriginalBindingVersion, &delivery.BoundApplyStarted); err != nil {
+	var created, updated, firstClaimed, checkingStarted, queued int64
+	if err := row.Scan(&delivery.ID, &delivery.AccountID, &delivery.CredentialVersion, &delivery.DestinationKey, &delivery.RecoveryTaskID, &delivery.State, &delivery.LastError, &next, &delivery.ManualAction, &delivery.RetryCount, &created, &updated, &options, &delivery.AllowCreate, &delivery.ImportOperationID, &delivery.OriginalBindingID, &delivery.OriginalRemoteID, &delivery.OriginalBindingVersion, &delivery.BoundApplyStarted, &delivery.IntentRevision, &firstClaimed, &checkingStarted, &delivery.SupersededBy, &delivery.ErrorCode, &delivery.AccountBusyCount, &delivery.ReconcileOnly, &delivery.ImportCredentialVersion, &queued); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return AccountDelivery{}, ErrAccountDeliveryNotFound
 		}
@@ -142,9 +154,21 @@ func scanAccountDelivery(row scanner) (AccountDelivery, error) {
 		at := time.UnixMilli(next.Int64)
 		delivery.NextRetryAt = &at
 	}
+	if firstClaimed != 0 {
+		at := time.UnixMilli(firstClaimed)
+		delivery.FirstClaimedAt = &at
+	}
+	if checkingStarted != 0 {
+		at := time.UnixMilli(checkingStarted)
+		delivery.CheckingStartedAt = &at
+	}
 	delivery.SourceCredentialAttemptID = delivery.CredentialVersion
 	delivery.RequiresAction = delivery.State == "requires_action" || delivery.ManualAction != ""
 	delivery.CreatedAt, delivery.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
+	if queued == 0 {
+		queued = created
+	}
+	delivery.QueuedAt = time.UnixMilli(queued)
 	return delivery, nil
 }
 
@@ -251,10 +275,6 @@ func (s *Store) finishAttemptAndQueueDelivery(ctx context.Context, attemptID int
 		}
 		return AccountDelivery{AccountID: accountID, DestinationKey: destination, CredentialVersion: attemptID, State: "canceled", LastError: Sub2MissingMessage}, nil
 	}
-	var bound bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sub2_imports WHERE destination_key=? AND account_id=?) OR EXISTS(SELECT 1 FROM account_deliveries WHERE destination_key=? AND account_id=?)`, destination, accountID, destination, accountID).Scan(&bound); err != nil {
-		return AccountDelivery{}, err
-	}
 	if bindingID == 0 {
 		var appeared bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sub2_imports WHERE account_id=? AND destination_key=? AND state='imported')`, accountID, destination).Scan(&appeared); err != nil {
@@ -267,17 +287,31 @@ func (s *Store) finishAttemptAndQueueDelivery(ctx context.Context, attemptID int
 			return AccountDelivery{AccountID: accountID, DestinationKey: destination, CredentialVersion: attemptID, State: "canceled", LastError: "登录期间 Sub2 绑定已变化，旧交付已取消"}, nil
 		}
 	}
-	allowCreate = allowCreate && !bound
-	now := time.Now().UnixMilli()
-	if _, err := tx.ExecContext(ctx, `UPDATE account_deliveries SET state='canceled',last_error='已有更新的登录结果，旧交付已取消',next_retry_at=NULL,manual_action='',updated_at=? WHERE account_id=? AND destination_key=? AND recovery_task_id=0 AND state NOT IN ('completed','canceled')`, now, accountID, destination); err != nil {
+	// The new login owns an existing create only while its exact intent and
+	// identity remain unchanged. An uncertain request can only be reconciled.
+	continuation, err := deliveryContinuation(ctx, tx, accountID, attemptID, destination, opt, allowCreate)
+	if err != nil {
 		return AccountDelivery{}, err
 	}
-	insert, err := tx.ExecContext(ctx, `INSERT INTO account_deliveries(account_id,credential_version,destination_key,state,created_at,updated_at,options_json,allow_create,import_operation_id,original_binding_id,original_remote_id,original_binding_version,bound_handoff_state) VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?,CASE WHEN ?>0 THEN 'ready' ELSE '' END)`, accountID, attemptID, destination, now, now, string(raw), boolInt(allowCreate), operationID, bindingID, remoteID, bindingVersion, bindingID)
+	allowCreate = continuation.AllowCreate
+	reconcileOnly, importVersion := continuation.ReconcileOnly, continuation.ImportCredentialVersion
+	state, code, message := continuation.State, continuation.ErrorCode, continuation.LastError
+	if bindingID > 0 {
+		allowCreate, reconcileOnly = false, false
+		state, code, message = "queued", "", ""
+	} else if continuation.ImportOperationID != "" {
+		operationID = continuation.ImportOperationID
+	}
+	now := time.Now().UnixMilli()
+	insert, err := tx.ExecContext(ctx, `INSERT INTO account_deliveries(account_id,credential_version,destination_key,state,created_at,updated_at,options_json,allow_create,import_operation_id,original_binding_id,original_remote_id,original_binding_version,bound_handoff_state,error_code,last_error,manual_action,reconcile_only,import_credential_version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CASE WHEN ?>0 THEN 'ready' ELSE '' END,?,?,?,?,?)`, accountID, attemptID, destination, state, now, now, string(raw), boolInt(allowCreate), operationID, bindingID, remoteID, bindingVersion, bindingID, code, message, message, reconcileOnly, importVersion)
 	if err != nil {
 		return AccountDelivery{}, err
 	}
 	id, err := insert.LastInsertId()
 	if err != nil {
+		return AccountDelivery{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE account_deliveries SET state='canceled',last_error='已有更新的登录结果，旧交付已取消',next_retry_at=NULL,manual_action='',updated_at=?,superseded_by=?,error_code='superseded' WHERE id<? AND account_id=? AND destination_key=? AND recovery_task_id=0 AND state NOT IN ('completed','canceled') AND NOT EXISTS (SELECT 1 FROM account_recovery_tasks t WHERE t.delivery_id=account_deliveries.id)`, now, id, id, accountID, destination); err != nil {
 		return AccountDelivery{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -349,10 +383,10 @@ func (s *Store) UpdateAccountDelivery(ctx context.Context, id int64, state, mess
 }
 
 func (s *Store) UpdateAccountDeliveryForOperation(ctx context.Context, task AccountDelivery, state, message, manualAction string, nextRetryAt *time.Time, recoveryTaskID int64) (AccountDelivery, error) {
-	return s.updateAccountDelivery(ctx, task.ID, &task.ImportOperationID, state, message, manualAction, nextRetryAt, recoveryTaskID)
+	return s.updateAccountDelivery(ctx, task.ID, &task, state, message, manualAction, nextRetryAt, recoveryTaskID)
 }
 
-func (s *Store) updateAccountDelivery(ctx context.Context, id int64, operation *string, state, message, manualAction string, nextRetryAt *time.Time, recoveryTaskID int64) (AccountDelivery, error) {
+func (s *Store) updateAccountDelivery(ctx context.Context, id int64, expected *AccountDelivery, state, message, manualAction string, nextRetryAt *time.Time, recoveryTaskID int64) (AccountDelivery, error) {
 	switch state {
 	case "queued", "checking", "importing", "verifying", "completed", "retry_wait", "requires_action", "canceled":
 	default:
@@ -381,7 +415,7 @@ func (s *Store) updateAccountDelivery(ctx context.Context, id int64, operation *
 	if err != nil {
 		return delivery, err
 	}
-	if operation != nil && delivery.ImportOperationID != *operation {
+	if expected != nil && !delivery.SameIntent(*expected) {
 		return delivery, ErrAccountDeliverySettled
 	}
 	if delivery.State == "completed" || delivery.State == "canceled" {
@@ -401,7 +435,13 @@ func (s *Store) updateAccountDelivery(ctx context.Context, id int64, operation *
 	} else {
 		recoveryTaskID = delivery.RecoveryTaskID
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE account_deliveries SET state=?,last_error=?,manual_action=?,next_retry_at=?,recovery_task_id=?,retry_count=retry_count+?,updated_at=? WHERE id=?`, state, strings.TrimSpace(message), manualAction, next, recoveryTaskID, boolInt(state == "retry_wait"), time.Now().UnixMilli(), id); err != nil {
+	code := ""
+	if expected != nil && (state == "retry_wait" || state == "requires_action" || state == "canceled" || state == "queued" && expected.ErrorCode == "account_busy") {
+		code = expected.ErrorCode
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE account_deliveries SET state=?1,last_error=?2,manual_action=?3,next_retry_at=?4,recovery_task_id=?5,retry_count=retry_count+?6,updated_at=?7,
+ checking_started_at=CASE WHEN checking_started_at=0 AND ?1='checking' THEN ?7 ELSE checking_started_at END,error_code=?8,
+ account_busy_count=account_busy_count+CASE WHEN ?1='queued' AND ?8='account_busy' THEN 1 ELSE 0 END WHERE id=?9`, state, strings.TrimSpace(message), manualAction, next, recoveryTaskID, boolInt(state == "retry_wait"), time.Now().UnixMilli(), code, id); err != nil {
 		return delivery, err
 	}
 	if err := tx.Commit(); err != nil {

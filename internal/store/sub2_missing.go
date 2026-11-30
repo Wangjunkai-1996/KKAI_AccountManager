@@ -218,6 +218,7 @@ func (s *Store) AuthorizeRemoteMissingReimport(ctx context.Context, binding Sub2
 	now := time.Now().UnixMilli()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO account_deliveries(account_id,credential_version,destination_key,state,created_at,updated_at,options_json,allow_create,import_operation_id)
  VALUES(?,?,?,'queued',?,?,?,1,?) ON CONFLICT(destination_key,account_id,credential_version) DO UPDATE SET
+ reconcile_only=0,import_credential_version=0,queued_at=excluded.updated_at,intent_revision=account_deliveries.intent_revision+1,error_code='',account_busy_count=0,first_claimed_at=0,checking_started_at=0,superseded_by=0,
  state='queued',recovery_task_id=0,last_error='',next_retry_at=NULL,manual_action='',retry_count=0,updated_at=excluded.updated_at,
  options_json=excluded.options_json,allow_create=1,import_operation_id=excluded.import_operation_id,original_binding_id=0,original_remote_id=0,original_binding_version=0,bound_handoff_state=''`, binding.AccountID, version, binding.DestinationKey, now, now, string(rawOptions), operation); err != nil {
 		return Sub2Import{}, err

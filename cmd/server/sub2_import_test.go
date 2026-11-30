@@ -380,7 +380,9 @@ func TestSub2ImportMissingPlanReleasesQueueAndHoldsDelivery(t *testing.T) {
 			}))
 			defer server.Close()
 			importer := &sub2ImportService{store: history, baseURL: server.URL, adminAPIKey: "fixture", destinationKey: "fixture", client: server.Client()}
-			importer.runOnce(ctx)
+			// Policy validation is shared by both schedulers; modern deliveries
+			// are deliberately excluded from the legacy queue.
+			_ = importer.processQueued(ctx, first)
 			held, err := history.GetSub2ImportByID(ctx, first.ID)
 			if err != nil || held.State != "failed" || held.LastError != tc.reason {
 				t.Fatalf("first task=%+v err=%v", held, err)
@@ -476,49 +478,75 @@ func TestSub2ImportPostsAndReconcilesUnGroupedAccount(t *testing.T) {
 	}
 }
 
-func TestSub2ImportRefreshesQueuedCredentialsBeforePost(t *testing.T) {
-	history, accountID := testOAuthStore(t)
-	ctx := context.Background()
-	var posted string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.NotFound(w, r)
-			return
-		}
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		posted = string(body)
-		http.Error(w, "temporary failure", http.StatusBadGateway)
-	}))
-	defer server.Close()
-	service := &sub2ImportService{store: history, baseURL: server.URL + "/api/v1", adminAPIKey: "secret", destinationKey: "test", client: server.Client()}
-	options := store.DeliveryOptions{Priority: 1, Concurrency: 3, Merchant: "测试号商", Deadline: "2026-12-31"}
-	payload, operationID, idempotencyKey, err := service.buildPayload(accountID, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	task, _, err := history.CreateOrGetSub2Import(ctx, "test", accountID, operationID, idempotencyKey, payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	attempt, err := history.StartAttempt(ctx, "sub2@example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := history.FinishAttempt(ctx, attempt.ID, true, &store.Result{AccessToken: "new-at", RefreshToken: "new-rt", ChatGPTAccountID: "chatgpt-1", PlanType: "plus"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	attempt.Release()
-	if err := service.processQueued(ctx, task); err == nil {
-		t.Fatal("temporary Sub2 failure unexpectedly succeeded")
-	}
-	if strings.Contains(posted, "\"access_token\":\"at\"") || strings.Contains(posted, "\"refresh_token\":\"rt\"") {
-		t.Fatalf("stale OAuth credentials were posted: %s", posted)
-	}
-	if !strings.Contains(posted, "\"access_token\":\"new-at\"") || !strings.Contains(posted, "\"refresh_token\":\"new-rt\"") {
-		t.Fatalf("current OAuth credentials were not posted: %s", posted)
+func TestSub2ImportRefreshRequiresLatestDeliveryAuthorization(t *testing.T) {
+	for _, authorized := range []bool{false, true} {
+		t.Run(fmt.Sprint(authorized), func(t *testing.T) {
+			history, accountID := testOAuthStore(t)
+			ctx := context.Background()
+			var posted string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					http.NotFound(w, r)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				posted = string(body)
+				http.Error(w, "temporary failure", http.StatusBadGateway)
+			}))
+			defer server.Close()
+			service := &sub2ImportService{store: history, baseURL: server.URL + "/api/v1", adminAPIKey: "fixture", destinationKey: "test", client: server.Client()}
+			options := store.DeliveryOptions{Priority: 1, Concurrency: 3, Merchant: "fixture", Deadline: "2026-12-31"}
+			if authorized {
+				if _, err := history.QueueAccountDelivery(ctx, accountID, "test", options); err != nil {
+					t.Fatal(err)
+				}
+			}
+			payload, operation, key, err := service.buildPayload(accountID, options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, _, err := history.CreateOrGetSub2Import(ctx, "test", accountID, operation, key, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt, err := history.StartAttempt(ctx, "sub2@example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := &store.Result{AccessToken: "new-at", RefreshToken: "new-rt", ChatGPTAccountID: "chatgpt-1", PlanType: "plus"}
+			if authorized {
+				_, err = history.FinishAttemptAndQueueDelivery(ctx, attempt.ID, result, "test", options)
+			} else {
+				err = history.FinishAttempt(ctx, attempt.ID, true, result, nil)
+			}
+			attempt.Release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := service.processQueued(ctx, task); err == nil {
+				t.Fatal("expected authorization hold or temporary failure")
+			}
+			current, err := history.GetSub2ImportByID(ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !authorized {
+				if posted != "" || current.State != "failed" {
+					t.Fatalf("AUTH-only login dispatched old import: state=%s", current.State)
+				}
+				return
+			}
+			var body sub2DataImportRequest
+			if json.Unmarshal([]byte(posted), &body) != nil || len(body.Data.Accounts) != 1 || body.Data.Accounts[0].Credentials["access_token"] != "new-at" || body.Data.Accounts[0].Credentials["refresh_token"] != "new-rt" {
+				t.Fatal("authorized latest credentials were not posted")
+			}
+			if current.OperationID != operation || current.IdempotencyKey != key {
+				t.Fatal("operation changed while refreshing")
+			}
+		})
 	}
 }
 

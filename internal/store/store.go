@@ -1076,19 +1076,19 @@ func (s *Store) UpdateSub2Import(ctx context.Context, id int64, state string, ac
 
 // Worker results carry the operation observed before making a remote request.
 func (s *Store) UpdateSub2ImportForOperation(ctx context.Context, binding Sub2Import, state string, acknowledged bool, sub2AccountID int64, lastError string) error {
-	return s.updateSub2Import(ctx, binding.ID, &binding.OperationID, state, acknowledged, sub2AccountID, lastError)
+	return s.updateSub2Import(ctx, binding.ID, &binding, state, acknowledged, sub2AccountID, lastError)
 }
 
-func (s *Store) updateSub2Import(ctx context.Context, id int64, operation *string, state string, acknowledged bool, sub2AccountID int64, lastError string) error {
+func (s *Store) updateSub2Import(ctx context.Context, id int64, expected *Sub2Import, state string, acknowledged bool, sub2AccountID int64, lastError string) error {
 	state = strings.TrimSpace(state)
 	if state == "" || state == Sub2RemoteMissing || state == Sub2CleanupQuarantined {
 		return errors.New("invalid sub2 import state")
 	}
 	query := `UPDATE sub2_imports SET state=?,create_acknowledged=?,sub2_account_id=CASE WHEN ? > 0 THEN ? ELSE sub2_account_id END,last_error=?,updated_at=? WHERE id=? AND state<>'remote_missing'` + sub2ImportNotDiscarded
 	args := []any{state, boolInt(acknowledged), sub2AccountID, sub2AccountID, strings.TrimSpace(lastError), time.Now().Unix(), id}
-	if operation != nil {
-		query += " AND operation_id=?"
-		args = append(args, *operation)
+	if expected != nil {
+		query += " AND operation_id=? AND credential_version=? AND (state NOT IN ('imported','cleanup_pending','cleanup_conflict') OR state=?)"
+		args = append(args, expected.OperationID, expected.CredentialVersion, state)
 	}
 	result, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {

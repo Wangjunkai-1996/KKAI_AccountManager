@@ -326,9 +326,9 @@ func (s *Store) StartRecoveryApply(ctx context.Context, task AccountRecoveryTask
 // PinDeliveryImportOperation records the selected local import before its
 // first remote dispatch. Later polls must reconcile that exact operation.
 func (s *Store) PinDeliveryImportOperation(ctx context.Context, d AccountDelivery, b Sub2Import) error {
-	updated, err := s.db.ExecContext(ctx, `UPDATE account_deliveries SET import_operation_id=? WHERE id=? AND account_id=? AND destination_key=? AND credential_version=? AND allow_create=1 AND original_binding_id=0 AND state='checking' AND recovery_task_id=0 AND import_operation_id='' AND EXISTS (
-       SELECT 1 FROM sub2_imports i WHERE i.id=? AND i.destination_key=account_deliveries.destination_key AND i.account_id=account_deliveries.account_id AND i.operation_id=? AND i.credential_version=account_deliveries.credential_version AND i.state IN ('imported','queued','failed','sending','unknown')
-    )`, b.OperationID, d.ID, d.AccountID, d.DestinationKey, d.CredentialVersion, b.ID, b.OperationID)
+	updated, err := s.db.ExecContext(ctx, `UPDATE account_deliveries SET import_operation_id=? WHERE id=? AND account_id=? AND destination_key=? AND credential_version=? AND allow_create=1 AND original_binding_id=0 AND state='checking' AND recovery_task_id=0 AND import_operation_id='' AND intent_revision=? AND EXISTS (
+       SELECT 1 FROM sub2_imports i WHERE i.id=? AND i.destination_key=account_deliveries.destination_key AND i.account_id=account_deliveries.account_id AND i.operation_id=? AND i.credential_version=account_deliveries.credential_version AND i.state IN ('imported','queued','failed','sending','confirming','unknown')
+    )`, b.OperationID, d.ID, d.AccountID, d.DestinationKey, d.CredentialVersion, d.IntentRevision, b.ID, b.OperationID)
 	if err != nil {
 		return err
 	}

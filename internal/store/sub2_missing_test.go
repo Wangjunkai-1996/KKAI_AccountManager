@@ -357,7 +357,7 @@ func TestAccountDeliveryNewLoginCannotRecreateHistoricalUnboundAccount(t *testin
 	}
 }
 
-func TestAccountDeliveryExplicitImportAfterUnboundRepair(t *testing.T) {
+func TestAccountDeliveryUnboundRepairExplicitFirstImport(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 	_, attempt, err := s.BeginAttempt(ctx, Credentials{Email: "repair-first-import@example.test", Password: "password"})
@@ -375,11 +375,11 @@ func TestAccountDeliveryExplicitImportAfterUnboundRepair(t *testing.T) {
 	options := DefaultDeliveryOptions()
 	options.Merchant = "merchant"
 	options.Deadline = "later"
-	fresh, err := s.QueueAccountDelivery(ctx, old.AccountID, "destination", options)
-	if err != nil || fresh.State != "queued" || !fresh.AllowCreate || fresh.ImportOperationID == old.ImportOperationID {
-		t.Fatalf("explicit import blocked: %+v %v", fresh, err)
+	receipt, err := s.QueueAccountDelivery(ctx, old.AccountID, "destination", options)
+	if err != nil || receipt.ID != old.ID || !receipt.AllowCreate || receipt.IntentRevision != old.IntentRevision+1 || receipt.ImportOperationID != "" {
+		t.Fatalf("manual first import: %+v %v", receipt, err)
 	}
-	if _, err = s.UpdateAccountDeliveryForOperation(ctx, old, "canceled", Sub2MissingMessage, "", nil, 0); !errors.Is(err, ErrAccountDeliverySettled) {
-		t.Fatalf("old repair overwrote intent: %v", err)
+	if _, err := s.UpdateAccountDeliveryForOperation(ctx, old, "checking", "", "", nil, 0); !errors.Is(err, ErrAccountDeliverySettled) {
+		t.Fatalf("old worker accepted: %v", err)
 	}
 }

@@ -180,7 +180,6 @@ func runServer() error {
 		}
 	}()
 	sub2Importer = newSub2ImportService(loginHistory)
-	sub2Importer.Start()
 	defer sub2Importer.Stop()
 	accountChecker = newAccountCheckService(loginHistory, *proxy, *upstreamProxy)
 
@@ -294,6 +293,9 @@ func runServer() error {
 	case sig := <-signals:
 		log.Printf("收到 %s，开始优雅停机", sig)
 		cancelRequests()
+		// Stop new background dispatch while HTTP handlers finish their checkpoints.
+		deliveryService.cancel()
+		sub2Importer.cancel()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		shutdownErr := server.Shutdown(shutdownCtx)
 		cancel()

@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -150,47 +149,50 @@ func (s *Store) SaveDeliveryDefaults(ctx context.Context, destination string, o 
 	_, err = s.db.ExecContext(ctx, `INSERT INTO sub2_delivery_defaults(destination_key,options_json) VALUES(?,?) ON CONFLICT(destination_key) DO UPDATE SET options_json=excluded.options_json`, destination, string(raw))
 	return err
 }
-func (s *Store) WakeAccountDelivery(ctx context.Context, accountID int64, destinations ...string) error {
-	destination := deliveryDestination(destinations)
-	_, err := s.db.ExecContext(ctx, `UPDATE account_deliveries SET state='queued',next_retry_at=NULL,manual_action='',last_error='' WHERE account_id=? AND id=(SELECT MAX(id) FROM account_deliveries WHERE account_id=? AND (?='' OR destination_key=?)) AND recovery_task_id=0 AND state IN ('retry_wait','requires_action')`, accountID, accountID, destination, destination)
+
+// A successful read-only confirmation resolves only the wait for this import.
+// All other manual decisions and newer receipts keep their current disposition.
+func (s *Store) WakeReconciledDelivery(ctx context.Context, d AccountDelivery, b Sub2Import) error {
+	if d.ID == 0 || d.AccountID != b.AccountID || d.DestinationKey != b.DestinationKey || d.ImportOperationID == "" ||
+		d.ImportOperationID != b.OperationID || b.State != "imported" || !b.CreateAcknowledged || b.Sub2AccountID <= 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE account_deliveries SET state='queued',error_code='',next_retry_at=NULL,manual_action='',last_error='',updated_at=?1
+ WHERE id=?2 AND account_id=?3 AND destination_key=?4 AND credential_version=?5 AND intent_revision=?6 AND import_operation_id=?7
+ AND recovery_task_id=0 AND state IN ('retry_wait','requires_action') AND error_code='import_unconfirmed' AND updated_at=?8
+ AND id=(SELECT MAX(id) FROM account_deliveries WHERE account_id=?3 AND destination_key=?4)
+ AND credential_version=(SELECT MAX(id) FROM login_attempts WHERE account_id=?3 AND status='success')
+ AND EXISTS(SELECT 1 FROM sub2_imports WHERE id=?9 AND account_id=?3 AND destination_key=?4 AND operation_id=?7
+ AND credential_version=?10 AND sub2_account_id=?11 AND state='imported' AND create_acknowledged=1)`,
+		time.Now().UnixMilli(), d.ID, d.AccountID, d.DestinationKey, d.CredentialVersion, d.IntentRevision, d.ImportOperationID,
+		d.UpdatedAt.UnixMilli(), b.ID, b.CredentialVersion, b.Sub2AccountID)
 	return err
 }
 
 func (s *Store) HasEarlierCompletedDelivery(ctx context.Context, accountID, deliveryID int64) (bool, error) {
 	var found bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_deliveries d JOIN account_recovery_tasks t ON t.id=d.recovery_task_id WHERE d.account_id=? AND d.id<? AND d.destination_key=(SELECT destination_key FROM account_deliveries WHERE id=?) AND t.state='completed')`, accountID, deliveryID, deliveryID).Scan(&found)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_deliveries d
+ WHERE d.account_id=?1 AND d.id<?2 AND d.destination_key=(SELECT destination_key FROM account_deliveries WHERE id=?2 AND account_id=?1)
+ AND (d.state='completed' OR EXISTS(SELECT 1 FROM account_recovery_tasks t WHERE t.delivery_id=d.id AND t.delivery_id>0 AND t.account_id=d.account_id
+ AND t.purpose='delivery' AND t.destination_key=d.destination_key AND t.state='completed' AND d.recovery_task_id IN (0,t.id))))`, accountID, deliveryID).Scan(&found)
 	return found, err
 }
 
 // QueueAccountDelivery accepts manual import of an already saved OAuth result.
 // Callers retain the per-account lease until the durable intent is recorded.
-func (s *Store) QueueAccountDelivery(ctx context.Context, accountID int64, destination string, options DeliveryOptions) (AccountDelivery, error) {
+func (s *Store) QueueAccountDelivery(ctx context.Context, accountID int64, destination string, options DeliveryOptions, expected ...DeliveryExpectation) (AccountDelivery, error) {
+	return s.queueAccountDelivery(ctx, accountID, destination, options, false, expected...)
+}
+
+// Older API clients can submit a new delivery or read its receipt. Changing an
+// existing receipt's creation authority requires the receipt the user observed.
+func (s *Store) QueueAccountDeliveryFromReceipt(ctx context.Context, accountID int64, destination string, options DeliveryOptions, expected ...DeliveryExpectation) (AccountDelivery, error) {
+	return s.queueAccountDelivery(ctx, accountID, destination, options, true, expected...)
+}
+
+func (s *Store) queueAccountDelivery(ctx context.Context, accountID int64, destination string, options DeliveryOptions, requireUpgradeReceipt bool, expected ...DeliveryExpectation) (AccountDelivery, error) {
 	if err := options.Validate(); err != nil {
 		return AccountDelivery{}, err
-	}
-	account, err := s.GetAccountByID(ctx, accountID)
-	if err != nil {
-		return AccountDelivery{}, err
-	}
-	if err := account.Sub2EligibilityError(); err != nil {
-		return AccountDelivery{}, err
-	}
-	if !IsSub2PaidPlan(account.PlanType) {
-		return AccountDelivery{}, ErrSub2PlanIneligible
-	}
-	version, err := s.GetAccountCredentialVersion(ctx, accountID)
-	if err != nil {
-		return AccountDelivery{}, err
-	}
-	if version <= 0 {
-		return AccountDelivery{}, errors.New("账号尚无成功登录凭据")
-	}
-	plan, err := s.ObservedCredentialPlan(ctx, accountID, version)
-	if err != nil {
-		return AccountDelivery{}, err
-	}
-	if !IsSub2PaidPlan(plan) {
-		return AccountDelivery{}, ErrSub2PlanIneligible
 	}
 	raw, err := json.Marshal(options)
 	if err != nil {
@@ -202,6 +204,29 @@ func (s *Store) QueueAccountDelivery(ctx context.Context, accountID int64, desti
 		return AccountDelivery{}, err
 	}
 	defer tx.Rollback()
+	account, err := scanAccount(tx.QueryRowContext(ctx, accountSelect+` WHERE id=?`, accountID))
+	if err != nil {
+		return AccountDelivery{}, err
+	}
+	if err := account.Sub2EligibilityError(); err != nil {
+		return AccountDelivery{}, err
+	}
+	version := account.CredentialVersion
+	if version <= 0 {
+		return AccountDelivery{}, ErrOAuthCredentialsMissing
+	}
+	plan, err := observedCredentialPlan(ctx, tx, accountID, version)
+	if err != nil {
+		return AccountDelivery{}, err
+	}
+	if !IsSub2PaidPlan(account.PlanType) || !IsSub2PaidPlan(plan) {
+		return AccountDelivery{}, ErrSub2PlanIneligible
+	}
+	historical, err := deliveryHasRemoteHistory(ctx, tx, accountID, destination)
+	if err != nil {
+		return AccountDelivery{}, err
+	}
+
 	missing, err := sub2AccountMissing(ctx, tx, destination, accountID)
 	if err != nil {
 		return AccountDelivery{}, err
@@ -214,16 +239,65 @@ func (s *Store) QueueAccountDelivery(ctx context.Context, accountID int64, desti
 		return AccountDelivery{}, err
 	}
 	existing, lookupErr := scanAccountDelivery(tx.QueryRowContext(ctx, accountDeliverySelect+` WHERE destination_key=? AND account_id=? AND credential_version=?`, destination, accountID, version))
-	if lookupErr == nil {
-		// An explicit first import can replace an update-only repair intent that
-		// never acquired a remote binding. A new operation fences old workers.
-		if !bound && existing.OriginalBindingID == 0 && existing.RecoveryTaskID == 0 && !existing.AllowCreate && (existing.State == "canceled" || existing.State == "requires_action") {
-			nonce := make([]byte, 16)
-			if _, err := rand.Read(nonce); err != nil {
-				return AccountDelivery{}, err
+	if lookupErr != nil && !errors.Is(lookupErr, ErrAccountDeliveryNotFound) {
+		return AccountDelivery{}, lookupErr
+	}
+	if len(expected) > 0 {
+		latest, err := latestAccountDelivery(ctx, tx, accountID, destination)
+		if err != nil && !errors.Is(err, ErrAccountDeliveryNotFound) {
+			return AccountDelivery{}, err
+		}
+		if len(expected) != 1 || expected[0].CredentialVersion != version {
+			return AccountDelivery{}, ErrAccountDeliverySettled
+		}
+		ticket := expected[0]
+		if latest.ID != ticket.ID || latest.IntentRevision != ticket.IntentRevision {
+			// A duplicate can receive its existing receipt; it cannot requeue
+			// a changed intent or submit different parameters on a stale page.
+			if existing.ID != latest.ID || existing.ID == 0 || (!existing.AllowCreate && !existing.ReconcileOnly && existing.OriginalBindingID == 0) ||
+				!sameDeliveryOptions(existing.Options, options) || existing.State == "canceled" || existing.State == "requires_action" {
+				return AccountDelivery{}, ErrAccountDeliverySettled
 			}
-			operation := "delivery-" + hex.EncodeToString(nonce)
-			if _, err := tx.ExecContext(ctx, `UPDATE account_deliveries SET state='queued',allow_create=1,import_operation_id=?,options_json=?,last_error='',manual_action='',next_retry_at=NULL,retry_count=0,updated_at=? WHERE id=?`, operation, string(raw), now, existing.ID); err != nil {
+			if ticket.ID == existing.ID && ticket.IntentRevision >= 0 && existing.IntentRevision-ticket.IntentRevision == 1 {
+				return existing, nil
+			}
+			if existing.IntentRevision == 0 && ticket.ID < existing.ID {
+				prior, err := scanAccountDelivery(tx.QueryRowContext(ctx, accountDeliverySelect+` WHERE account_id=? AND destination_key=? AND id<? ORDER BY id DESC LIMIT 1`, accountID, destination, existing.ID))
+				if err != nil && !errors.Is(err, ErrAccountDeliveryNotFound) {
+					return AccountDelivery{}, err
+				}
+				if prior.ID == ticket.ID && prior.IntentRevision == ticket.IntentRevision {
+					return existing, nil
+				}
+			}
+			return AccountDelivery{}, ErrAccountDeliverySettled
+		}
+		if existing.ID != 0 && existing.State != "requires_action" && existing.State != "canceled" && !sameDeliveryOptions(existing.Options, options) {
+			return AccountDelivery{}, ErrAccountDeliverySettled
+		}
+	}
+	if !bound {
+		same, err := deliveryFirstIdentityMatches(ctx, tx, accountID, version, destination)
+		if err != nil {
+			return AccountDelivery{}, err
+		}
+		if !same {
+			return existing, ErrAccountDeliveryRequiresAction
+		}
+	}
+	if lookupErr == nil {
+		// An explicit first-import request can repair an update-only unsent
+		// intent (including the old local nonce). Never manufacture a remote op.
+		if !bound && !historical && existing.OriginalBindingID == 0 && existing.RecoveryTaskID == 0 &&
+			(existing.ImportOperationID == "" || isLegacyDeliveryNonce(existing.ImportOperationID)) &&
+			(!existing.AllowCreate || isLegacyDeliveryNonce(existing.ImportOperationID)) &&
+			(existing.ErrorCode == "" || existing.ErrorCode == FirstImportAuthorizationRequiredCode || existing.ErrorCode == "binding_not_found" || existing.ErrorCode == "delivery_options_changed") {
+			if requireUpgradeReceipt && len(expected) == 0 {
+				return existing, ErrAccountDeliverySettled
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE account_deliveries SET allow_create=1,reconcile_only=0,import_credential_version=0,
+			 import_operation_id='',intent_revision=intent_revision+1,options_json=?,state='queued',error_code='',last_error='',manual_action='',
+			 next_retry_at=NULL,retry_count=0,account_busy_count=0,first_claimed_at=0,checking_started_at=0,queued_at=?,updated_at=? WHERE id=?`, string(raw), now, now, existing.ID); err != nil {
 				return AccountDelivery{}, err
 			}
 			if err := tx.Commit(); err != nil {
@@ -249,7 +323,13 @@ func (s *Store) QueueAccountDelivery(ctx context.Context, accountID int64, desti
 			}
 			return existing, nil
 		}
+		if !bound && historical && existing.State != "completed" {
+			return existing, ErrFirstImportAuthorizationRequired
+		}
 		if existing.State == "requires_action" {
+			if existing.ErrorCode == "identity_changed" || existing.ReconcileOnly {
+				return existing, ErrAccountDeliveryRequiresAction
+			}
 			// A requires_action delivery can be corrected in place only while no
 			// import intent exists. Once an import row exists, its payload and
 			// idempotency key may already have been sent to Sub2; replacing the
@@ -261,7 +341,7 @@ func (s *Store) QueueAccountDelivery(ctx context.Context, accountID int64, desti
 			if importCount > 0 {
 				return existing, ErrAccountDeliveryRequiresAction
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE account_deliveries SET options_json=?,state='queued',last_error='',next_retry_at=NULL,manual_action='',retry_count=0,updated_at=? WHERE id=? AND state='requires_action' AND recovery_task_id=0`, string(raw), now, existing.ID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE account_deliveries SET error_code='',intent_revision=intent_revision+1,account_busy_count=0,first_claimed_at=0,checking_started_at=0,options_json=?,state='queued',last_error='',next_retry_at=NULL,manual_action='',retry_count=0,queued_at=?,updated_at=? WHERE id=? AND state='requires_action' AND recovery_task_id=0`, string(raw), now, now, existing.ID); err != nil {
 				return AccountDelivery{}, err
 			}
 			if err := tx.Commit(); err != nil {
@@ -271,16 +351,69 @@ func (s *Store) QueueAccountDelivery(ctx context.Context, accountID int64, desti
 		}
 		return existing, nil
 	}
-	if !errors.Is(lookupErr, ErrAccountDeliveryNotFound) {
-		return AccountDelivery{}, lookupErr
+	if !bound && historical {
+		return AccountDelivery{}, ErrFirstImportAuthorizationRequired
 	}
-	// Keep the unique-key race idempotent: another request may have inserted
-	// the same intent after our lookup but before this insert.
-	if _, err = tx.ExecContext(ctx, `INSERT INTO account_deliveries(account_id,credential_version,destination_key,state,created_at,updated_at,options_json,allow_create) VALUES(?,?,?,'queued',?,?,?,?) ON CONFLICT(destination_key,account_id,credential_version) DO NOTHING`, accountID, version, destination, now, now, string(raw), boolInt(!bound)); err != nil {
+	intent := AccountDelivery{AllowCreate: !bound, State: "queued"}
+	if bound {
+		b, err := scanSub2Import(tx.QueryRowContext(ctx, sub2ImportSelect+" WHERE i.account_id=? AND i.destination_key=?", accountID, destination))
+		if err != nil {
+			return AccountDelivery{}, err
+		}
+		switch b.State {
+		case "imported":
+			workspace, err := inspectionTaskWorkspace(ctx, tx, b)
+			if err != nil && !errors.Is(err, ErrRecoveryBindingChanged) {
+				return AccountDelivery{}, err
+			}
+			if err != nil || b.OperationID == "" || !b.CreateAcknowledged || b.Sub2AccountID <= 0 ||
+				workspace != "" && workspace != account.ChatGPTAccountID {
+				intent.State, intent.ErrorCode, intent.LastError = "requires_action", "identity_changed", "原 Sub2 绑定或工作区无法核实，请核对原关联"
+			} else {
+				intent.OriginalBindingID, intent.OriginalRemoteID, intent.OriginalBindingVersion = b.ID, b.Sub2AccountID, b.CredentialVersion
+			}
+			intent.ImportOperationID = b.OperationID
+		case "sending", "unknown", "confirming", "queued":
+			intent, err = deliveryContinuationForRequest(ctx, tx, accountID, version, destination, options, true, true)
+			if err != nil {
+				return AccountDelivery{}, err
+			}
+		default:
+			intent.State, intent.ErrorCode, intent.LastError = "requires_action", "original_import_requires_review", "原 Sub2 导入需要核对，请先处理原操作"
+			intent.ImportOperationID = b.OperationID
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO account_deliveries(account_id,credential_version,destination_key,state,created_at,updated_at,options_json,allow_create,
+	 import_operation_id,original_binding_id,original_remote_id,original_binding_version,bound_handoff_state,reconcile_only,import_credential_version,error_code,last_error,manual_action)
+	 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CASE WHEN ?>0 THEN 'ready' ELSE '' END,?,?,?,?,?) ON CONFLICT(destination_key,account_id,credential_version) DO NOTHING`,
+		accountID, version, destination, intent.State, now, now, string(raw), intent.AllowCreate, intent.ImportOperationID, intent.OriginalBindingID,
+		intent.OriginalRemoteID, intent.OriginalBindingVersion, intent.OriginalBindingID, intent.ReconcileOnly, intent.ImportCredentialVersion, intent.ErrorCode, intent.LastError, intent.LastError); err != nil {
 		return AccountDelivery{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return AccountDelivery{}, err
 	}
 	return scanAccountDelivery(s.db.QueryRowContext(ctx, accountDeliverySelect+` WHERE destination_key=? AND account_id=? AND credential_version=?`, destination, accountID, version))
+}
+
+func isLegacyDeliveryNonce(operation string) bool {
+	nonce, ok := strings.CutPrefix(operation, "delivery-")
+	if !ok || len(nonce) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(nonce)
+	return err == nil
+}
+
+func (s *Store) WakeAccountDeliveryForIntent(ctx context.Context, task AccountDelivery) error {
+	if task.ErrorCode == FirstImportAuthorizationRequiredCode || isLegacyDeliveryNonce(task.ImportOperationID) {
+		return ErrFirstImportAuthorizationRequired
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE account_deliveries SET state='queued',error_code='',next_retry_at=NULL,manual_action='',last_error='',updated_at=?1
+	  WHERE id=?2 AND account_id=?3 AND destination_key=?4 AND credential_version=?5 AND intent_revision=?6 AND import_operation_id=?7
+	  AND id=(SELECT MAX(id) FROM account_deliveries WHERE account_id=?3 AND destination_key=?4)
+	  AND credential_version=(SELECT MAX(id) FROM login_attempts WHERE account_id=?3 AND status='success')
+	  AND recovery_task_id=0 AND state IN ('retry_wait','requires_action') AND error_code<>?8`,
+		time.Now().UnixMilli(), task.ID, task.AccountID, task.DestinationKey, task.CredentialVersion, task.IntentRevision, task.ImportOperationID, FirstImportAuthorizationRequiredCode)
+	return expectDeliveryUpdate(result, err)
 }

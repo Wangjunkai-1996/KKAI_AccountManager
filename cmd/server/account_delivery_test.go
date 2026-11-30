@@ -546,6 +546,9 @@ func TestAccountDeliveryImportUncertainOutcomeOnlyReconciles(t *testing.T) {
 	if err != nil || first.State != "retry_wait" || first.RequiresAction || first.NextRetryAt == nil {
 		t.Fatalf("uncertain result=%+v err=%v", first, err)
 	}
+	if err := history.WakeAccountDeliveryForIntent(ctx, first); err != nil {
+		t.Fatal(err)
+	}
 	service.process(ctx, first)
 	if posts != 1 || gets < 2 {
 		t.Fatalf("uncertain import replayed: posts=%d gets=%d", posts, gets)

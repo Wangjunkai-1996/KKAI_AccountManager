@@ -65,10 +65,11 @@ type sub2RecoveryService struct {
 }
 
 type sub2RecoveryRequest struct {
-	AccountID          int64  `json:"account_id"`
-	ManualAttempt      bool   `json:"manual_attempt"`
-	ExpectedTaskID     *int64 `json:"expected_task_id"`
-	ExpectedRetryCount *int   `json:"expected_retry_count"`
+	receipt            *store.AccountDelivery // Only server-side retries can supply a receipt.
+	AccountID          int64                  `json:"account_id"`
+	ManualAttempt      bool                   `json:"manual_attempt"`
+	ExpectedTaskID     *int64                 `json:"expected_task_id"`
+	ExpectedRetryCount *int                   `json:"expected_retry_count"`
 }
 
 type recoveryOAuthCredentials struct {
@@ -407,6 +408,11 @@ func (s *sub2RecoveryService) enqueue(ctx context.Context, accountID int64) (sto
 }
 
 func (s *sub2RecoveryService) enqueueWithIntent(ctx context.Context, accountID int64, manual bool, expected ...sub2RecoveryRequest) (store.AccountRecoveryTask, bool, error) {
+	receiptRetry := len(expected) == 1 && expected[0].receipt != nil
+	matchesReceipt := func(task store.AccountRecoveryTask) bool {
+		return !receiptRetry || expected[0].ExpectedTaskID != nil && task.ID == *expected[0].ExpectedTaskID &&
+			task.DeliveryID == expected[0].receipt.ID && task.AccountID == accountID && task.Purpose == "delivery"
+	}
 	if failure, err := s.automationFailure(ctx, accountID); err != nil {
 		return store.AccountRecoveryTask{}, false, err
 	} else if failure != nil && !(manual && manualLoginRetryAllowed(failure.Code)) {
@@ -422,12 +428,21 @@ func (s *sub2RecoveryService) enqueueWithIntent(ctx context.Context, accountID i
 	if task, found, err := s.store.GetActiveAccountRecoveryTaskForDestination(ctx, accountID, s.sub2.destinationKey); err != nil {
 		return task, false, err
 	} else if found {
+		if !matchesReceipt(task) {
+			return task, false, store.ErrAccountRecoveryStale
+		}
 		if err := s.validateRecoveryCheck(ctx, task); err != nil {
 			return task, false, err
+		}
+		if receiptRetry {
+			return task, false, nil
 		}
 		return task, false, s.store.AttachInspectionRecovery(ctx, task.ID)
 	}
 	binding, err := s.sub2.store.GetSub2Import(ctx, s.sub2.destinationKey, accountID)
+	if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
+		return store.AccountRecoveryTask{}, false, &recoveryStorageReadError{err}
+	}
 	if err != nil || binding.State != "imported" || binding.Sub2AccountID <= 0 {
 		return store.AccountRecoveryTask{}, false, store.ErrAccountRecoveryNotFound
 	}
@@ -444,6 +459,9 @@ func (s *sub2RecoveryService) enqueueWithIntent(ctx context.Context, accountID i
 	previous, previousErr := s.store.GetLatestAccountRecoveryTaskForDestination(ctx, accountID, s.sub2.destinationKey)
 	if previousErr != nil && !errors.Is(previousErr, store.ErrAccountRecoveryNotFound) {
 		return previous, false, previousErr
+	}
+	if !matchesReceipt(previous) {
+		return previous, false, store.ErrAccountRecoveryStale
 	}
 	if manual && len(expected) > 0 && (expected[0].ExpectedTaskID == nil || expected[0].ExpectedRetryCount == nil || *expected[0].ExpectedTaskID != previous.ID || *expected[0].ExpectedRetryCount != previous.RetryCount) {
 		return previous, false, store.ErrAccountRecoveryStale
@@ -466,7 +484,9 @@ func (s *sub2RecoveryService) enqueueWithIntent(ctx context.Context, accountID i
 			return previous, false, err
 		}
 		var task store.AccountRecoveryTask
-		if manual {
+		if receiptRetry {
+			task, err = s.store.RetryAccountRecoveryTaskForReceipt(ctx, previous, *expected[0].receipt, retryTask.RetryAction == "relogin")
+		} else if manual {
 			task, err = s.store.RetryManualAccountRecoveryTask(ctx, previous, retryTask.RetryAction == "relogin")
 		} else {
 			task, err = s.store.RetryAccountRecoveryTask(ctx, previous.ID, retryTask.RetryAction == "relogin")
@@ -474,7 +494,7 @@ func (s *sub2RecoveryService) enqueueWithIntent(ctx context.Context, accountID i
 		if err == nil {
 			task.RequeuedByCaller = true
 			s.notify()
-		} else if errors.Is(err, store.ErrAccountRecoveryNotResumable) {
+		} else if !receiptRetry && errors.Is(err, store.ErrAccountRecoveryNotResumable) {
 			// Another enqueue may have won the same failed/unknown task between
 			// validation and the CAS update. Reuse its active task instead of
 			// turning an expected loser into an HTTP 500.
@@ -483,6 +503,9 @@ func (s *sub2RecoveryService) enqueueWithIntent(ctx context.Context, accountID i
 			}
 		}
 		return task, false, err
+	}
+	if receiptRetry {
+		return previous, false, store.ErrAccountRecoveryStale
 	}
 	if previousErr == nil && previous.RetryAction == "manual" && !superseded {
 		return previous, false, errRecoveryManualReview
@@ -972,7 +995,7 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 			require(store.RecoveryEnablingSchedule, "identity_changed")
 			return
 		}
-		if delivery.AllowCreate {
+		if delivery.AllowCreate || delivery.ImportCredentialVersion > 0 {
 			if err := s.sub2.applyDeliveryGroups(ctx, task, binding, beforeEnable); err != nil {
 				fail(store.RecoveryEnablingSchedule, err)
 				return

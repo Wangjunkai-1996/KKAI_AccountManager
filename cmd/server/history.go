@@ -55,20 +55,22 @@ type historyLoginRequest struct {
 }
 
 type historyListResponse struct {
-	Success            bool                                   `json:"success"`
-	Data               []store.Account                        `json:"data"`
-	LifecycleEvents    map[int64][]store.LifecycleEvent       `json:"lifecycle_events,omitempty"`
-	LifecycleAvailable bool                                   `json:"lifecycle_events_available"`
-	Imports            []store.Sub2Import                     `json:"imports,omitempty"`
-	Sub2Statuses       map[int64]sub2AccountStatus            `json:"sub2_statuses,omitempty"`
-	Sub2Configured     bool                                   `json:"sub2_configured"`
-	ImportsAvailable   bool                                   `json:"imports_available"`
-	ChecksAvailable    bool                                   `json:"checks_available"`
-	Checks             map[int64]store.AccountCheckSummary    `json:"checks"`
-	Recoveries         map[int64]store.AccountRecoveryTask    `json:"recoveries"`
-	Deliveries         map[int64]store.AccountDelivery        `json:"deliveries"`
-	Rechecks           map[int64]store.AccountRecoveryRecheck `json:"rechecks"`
-	Repairs            map[int64]store.CredentialRepair       `json:"repairs"`
+	Success             bool                                   `json:"success"`
+	Data                []store.Account                        `json:"data"`
+	LifecycleEvents     map[int64][]store.LifecycleEvent       `json:"lifecycle_events,omitempty"`
+	LifecycleAvailable  bool                                   `json:"lifecycle_events_available"`
+	Imports             []store.Sub2Import                     `json:"imports,omitempty"`
+	Sub2Statuses        map[int64]sub2AccountStatus            `json:"sub2_statuses,omitempty"`
+	Sub2Configured      bool                                   `json:"sub2_configured"`
+	ImportsAvailable    bool                                   `json:"imports_available"`
+	ChecksAvailable     bool                                   `json:"checks_available"`
+	Checks              map[int64]store.AccountCheckSummary    `json:"checks"`
+	Recoveries          map[int64]store.AccountRecoveryTask    `json:"recoveries"`
+	Deliveries          map[int64]store.AccountDelivery        `json:"deliveries"`
+	OldestDueDeliveryMS *int64                                 `json:"oldest_due_delivery_wait_ms,omitempty"`
+	DeliveryScheduler   *deliverySchedulerMetrics              `json:"delivery_scheduler,omitempty"`
+	Rechecks            map[int64]store.AccountRecoveryRecheck `json:"rechecks"`
+	Repairs             map[int64]store.CredentialRepair       `json:"repairs"`
 }
 
 type historyDetailResponse struct {
@@ -153,8 +155,36 @@ func handleHistory() http.HandlerFunc {
 		}
 		respondJSON(w, historyListResponse{Success: true, Data: accounts, Imports: imports, Sub2Statuses: sub2Statuses, Sub2Configured: configured,
 			LifecycleEvents: lifecycleByAccount, LifecycleAvailable: lifecycleErr == nil,
-			ImportsAvailable: importsErr == nil, ChecksAvailable: checksErr == nil, Checks: checks, Recoveries: recoveries, Deliveries: deliveries, Rechecks: rechecks, Repairs: repairs})
+			ImportsAvailable: importsErr == nil, ChecksAvailable: checksErr == nil, Checks: checks, Recoveries: recoveries, Deliveries: deliveries, Rechecks: rechecks, Repairs: repairs,
+			OldestDueDeliveryMS: oldestDueDeliveryWait(deliveries, configured, time.Now()), DeliveryScheduler: sub2Importer.deliveryMetrics()})
 	}
+}
+
+// Durations start when the task is due, so scheduled retry backoff is excluded.
+func oldestDueDeliveryWait(tasks map[int64]store.AccountDelivery, configured bool, now time.Time) *int64 {
+	if !configured {
+		return nil
+	}
+	var oldest int64
+	for _, task := range tasks {
+		if task.RecoveryTaskID != 0 || task.ManualAction != "" || task.BlockedReason != "" {
+			continue
+		}
+		switch task.State {
+		case "queued", "checking", "importing", "retry_wait":
+			due := task.QueuedAt
+			if due.IsZero() {
+				due = task.CreatedAt
+			}
+			if task.NextRetryAt != nil {
+				due = *task.NextRetryAt
+			}
+			if !due.IsZero() && !due.After(now) {
+				oldest = max(oldest, now.Sub(due).Milliseconds())
+			}
+		}
+	}
+	return &oldest
 }
 
 func handleHistoryDelete() http.HandlerFunc {
@@ -450,7 +480,12 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 	if err != nil {
 		return nil, err
 	}
-	defer attempt.Release()
+	defer func() {
+		attempt.Release()
+		if sub2Importer != nil {
+			sub2Importer.notifyDelivery()
+		}
+	}()
 	if !attempt.NewAccount {
 		return finishHistoryLogin(ctx, attempt, req.AutoDeliver, options, run)
 	}

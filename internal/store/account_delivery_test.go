@@ -17,7 +17,7 @@ func deliveryTestLogin(t *testing.T, s *Store, email string) AccountDelivery {
 		t.Fatal(err)
 	}
 	defer attempt.Release()
-	delivery, err := s.FinishAttemptAndQueueDelivery(context.Background(), attempt.ID, &Result{PlanType: "plus", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, "fixture-destination")
+	delivery, err := s.FinishAttemptAndQueueDelivery(context.Background(), attempt.ID, &Result{PlanType: "plus", AccessToken: "fixture-at", RefreshToken: "fixture-rt", ChatGPTAccountID: "fixture-workspace"}, "fixture-destination")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestAccountDeliveryQueriesStayWithinDestination(t *testing.T) {
 	if err != nil || len(dueB) != 0 {
 		t.Fatalf("destination-b manual task selected=%+v err=%v", dueB, err)
 	}
-	if err := s.WakeAccountDelivery(ctx, account.ID, "destination-a"); err != nil {
+	if err := s.WakeAccountDeliveryForIntent(ctx, a); err != nil {
 		t.Fatal(err)
 	}
 	a, err = s.GetAccountDelivery(ctx, a.ID)

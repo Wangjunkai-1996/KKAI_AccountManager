@@ -409,6 +409,18 @@ func (s *Store) createOrGetAccountRecoveryTask(ctx context.Context, accountID, c
 // recovery worker without another login. DeliveryID survives checkpoint changes
 // so a crash between creating this task and recording its ID cannot duplicate it.
 func (s *Store) CreateAccountDeliveryRecoveryTask(ctx context.Context, deliveryID, accountID, sub2ID, credentialVersion int64, originalSchedulable bool, checked ...Sub2Import) (AccountRecoveryTask, bool, error) {
+	return s.createAccountDeliveryRecoveryTask(ctx, deliveryID, accountID, sub2ID, credentialVersion, originalSchedulable, nil, checked...)
+}
+
+func (s *Store) GetAccountRecoveryTaskForDelivery(ctx context.Context, deliveryID int64) (AccountRecoveryTask, error) {
+	return scanAccountRecoveryTask(s.db.QueryRowContext(ctx, accountRecoverySelect+` WHERE t.delivery_id=? AND t.delivery_id>0 AND t.purpose='delivery'`, deliveryID))
+}
+
+func (s *Store) CreateAccountDeliveryRecoveryTaskForIntent(ctx context.Context, task AccountDelivery, binding Sub2Import, originalSchedulable bool) (AccountRecoveryTask, bool, error) {
+	return s.createAccountDeliveryRecoveryTask(ctx, task.ID, task.AccountID, binding.Sub2AccountID, task.CredentialVersion, originalSchedulable, &task, binding)
+}
+
+func (s *Store) createAccountDeliveryRecoveryTask(ctx context.Context, deliveryID, accountID, sub2ID, credentialVersion int64, originalSchedulable bool, intent *AccountDelivery, checked ...Sub2Import) (AccountRecoveryTask, bool, error) {
 	if deliveryID <= 0 || accountID <= 0 || sub2ID <= 0 || credentialVersion <= 0 {
 		return AccountRecoveryTask{}, false, errors.New("delivery, account, Sub2 account and credential version are required")
 	}
@@ -417,6 +429,15 @@ func (s *Store) CreateAccountDeliveryRecoveryTask(ctx context.Context, deliveryI
 		return AccountRecoveryTask{}, false, err
 	}
 	defer tx.Rollback()
+	if intent != nil {
+		current, err := latestAccountDelivery(ctx, tx, accountID, intent.DestinationKey)
+		if err != nil {
+			return AccountRecoveryTask{}, false, err
+		}
+		if !current.SameIntent(*intent) || current.State == "canceled" {
+			return AccountRecoveryTask{}, false, ErrAccountDeliverySettled
+		}
+	}
 	prior, err := scanAccountRecoveryTask(tx.QueryRowContext(ctx, accountRecoverySelect+` WHERE t.delivery_id=?`, deliveryID))
 	if err == nil {
 		if prior.AccountID != accountID || prior.Sub2AccountID != sub2ID || prior.Purpose != "delivery" {
@@ -1300,20 +1321,24 @@ func (s *Store) ResumeAccountRecoveryTask(ctx context.Context, taskID int64) (Ac
 // successful login. Callers must prove that relogin is appropriate and recheck
 // the binding and remote state before mutations.
 func (s *Store) RetryAccountRecoveryTask(ctx context.Context, taskID int64, relogin bool) (AccountRecoveryTask, error) {
-	return s.retryAccountRecoveryTask(ctx, taskID, relogin, nil, nil)
+	return s.retryAccountRecoveryTask(ctx, taskID, relogin, nil, nil, nil)
 }
 
 func (s *Store) RetryManualAccountRecoveryTask(ctx context.Context, expected AccountRecoveryTask, relogin bool) (AccountRecoveryTask, error) {
-	return s.retryAccountRecoveryTask(ctx, expected.ID, relogin, &expected, nil)
+	return s.retryAccountRecoveryTask(ctx, expected.ID, relogin, &expected, nil, nil)
+}
+
+func (s *Store) RetryAccountRecoveryTaskForReceipt(ctx context.Context, expected AccountRecoveryTask, delivery AccountDelivery, relogin bool) (AccountRecoveryTask, error) {
+	return s.retryAccountRecoveryTask(ctx, expected.ID, relogin, &expected, nil, &delivery)
 }
 
 // RetryDueAccountRecoveryTask checks the operator's current choice and the exact
 // failed round inside the requeue transaction. The remote read may have been slow.
 func (s *Store) RetryDueAccountRecoveryTask(ctx context.Context, expected AccountRecoveryTask, enabledDefault bool) (AccountRecoveryTask, error) {
-	return s.retryAccountRecoveryTask(ctx, expected.ID, expected.RetryAction == "relogin", &expected, &enabledDefault)
+	return s.retryAccountRecoveryTask(ctx, expected.ID, expected.RetryAction == "relogin", &expected, &enabledDefault, nil)
 }
 
-func (s *Store) retryAccountRecoveryTask(ctx context.Context, taskID int64, relogin bool, expected *AccountRecoveryTask, enabledDefault *bool) (AccountRecoveryTask, error) {
+func (s *Store) retryAccountRecoveryTask(ctx context.Context, taskID int64, relogin bool, expected *AccountRecoveryTask, enabledDefault *bool, receipt *AccountDelivery) (AccountRecoveryTask, error) {
 	tx, err := s.beginQueueTx(ctx)
 	if err != nil {
 		return AccountRecoveryTask{}, err
@@ -1327,7 +1352,28 @@ func (s *Store) retryAccountRecoveryTask(ctx context.Context, taskID int64, relo
 		if task.AccountID != expected.AccountID || task.State != expected.State || task.RetryCount != expected.RetryCount || !task.UpdatedAt.Equal(expected.UpdatedAt) {
 			return task, ErrAccountRecoveryStale
 		}
-		if enabledDefault != nil {
+		if receipt != nil {
+			d, err := latestAccountDelivery(ctx, tx, receipt.AccountID, receipt.DestinationKey)
+			if err != nil {
+				return task, err
+			}
+			if !d.SameIntent(*receipt) || d.State != "verifying" || d.SupersededBy != 0 || d.RecoveryTaskID != task.ID ||
+				task.DeliveryID != d.ID || task.AccountID != d.AccountID || task.DestinationKey != d.DestinationKey || task.Purpose != "delivery" ||
+				task.Sub2AccountID != expected.Sub2AccountID || task.SourceCredentialAttemptID != expected.SourceCredentialAttemptID ||
+				task.ResultCredentialAttemptID != expected.ResultCredentialAttemptID || task.RetryAction != expected.RetryAction {
+				return task, ErrAccountRecoveryStale
+			}
+			binding, err := scanSub2Import(tx.QueryRowContext(ctx, sub2ImportSelect+" WHERE i.account_id=? AND i.destination_key=?", task.AccountID, task.DestinationKey))
+			if err != nil {
+				return task, err
+			}
+			if !d.MatchesOriginalBinding(binding) {
+				return task, ErrRecoveryBindingChanged
+			}
+			if err := proveRecoveryBinding(ctx, tx, task, binding); err != nil {
+				return task, err
+			}
+		} else if enabledDefault != nil {
 			// task is the pre-update row. A rejected observation rolls back the queued state.
 			if task.Purpose != expected.Purpose || task.RetryAction != expected.RetryAction ||
 				(task.RetryAction != "relogin" && task.RetryAction != "resume") || task.RequiresAction ||

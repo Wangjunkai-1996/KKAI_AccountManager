@@ -97,6 +97,8 @@ const costFixture = amount => ({ days: 90, total_cost: amount, total_standard_co
 let costStats = { 1: costFixture(12.34), 2: costFixture(0), 4: costFixture(8.2), 21: costFixture(44), 1000: costFixture(56.78) };
 let costsFailure = false, costsGate = null;
 let deletionFailures = new Map(), missingIDs = new Set(), acceptedImportIDs = null, importGate = null;
+const exactDeliveries = new Map();
+let importReceipts, readFailedImportIDs;
 let confirmations = [], confirmResult = true, requests = [];
 let groupActions = [];
 let detailGate = null, detailFailure = false, recoveryHistoryAvailable = true, recoveryHistoryTruncated = false;
@@ -142,13 +144,27 @@ const context = vm.createContext({ document, window, location, console, Event, C
             const input = JSON.parse(options.body);
             const succeeded = loginFailures-- <= 0;
             const id = input.email.includes('second') ? 9002 : 9001;
-            const payload = { type: 'result', success: succeeded, message: succeeded ? '登录成功' : 'temporary login failure', data: succeeded ? { Email: input.email, account_id: id, delivery: input.auto_deliver ? { id, account_id: id, state: 'queued' } : null } : null };
+            const deliveryID = id === 9002 ? 92 : 91;
+            const payload = { type: 'result', success: succeeded, message: succeeded ? '登录成功' : 'temporary login failure', data: succeeded ? { Email: input.email, account_id: id, delivery: input.auto_deliver ? { id: deliveryID, account_id: id, state: 'queued' } : null } : null };
             return { ok: true, headers: new Map([['content-type', 'text/event-stream']]), body: new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`)); controller.close(); } }) };
         }
         if (url === '/api/history') {
             if (historyGate) { const gate = historyGate; historyGate = null; await gate.promise; }
             if (historyFailure) return response({ message: 'fixture refresh unavailable' }, 503);
             return response({ data: rows, imports, lifecycle_events: lifecycleEvents, lifecycle_events_available: true, sub2_configured: sub2Configured, imports_available: true, sub2_statuses: sub2Statuses, checks, recoveries, deliveries, rechecks, repairs, checks_available: true });
+        }
+        if (/^\/api\/account-deliveries\/\d+$/.test(url) && !options.method) {
+            const delivery = exactDeliveries.get(Number(url.split('/').pop()));
+            return delivery ? response({ success: true, delivery }) : response({}, 404);
+        }
+        if (/^\/api\/account-deliveries\/\d+\/retry$/.test(url) && options.method === 'POST') {
+            const id = Number(url.split('/')[3]);
+            const task = Object.values(deliveries).find(item => item.id === id);
+            const expected = JSON.parse(options.body);
+            if (task?.credential_version !== expected.credential_version || task?.intent_revision !== expected.intent_revision) {
+                return response({code:'delivery_stale', message:'交付任务已变化，请刷新后核对'}, 409);
+            }
+            return response({success:true, queued:true}, 202);
         }
         if (url.startsWith('/api/account-recovery/inspection?page=')) {
             return response({ destination: 'fixture', complete_seq: 1, total: 2,
@@ -217,7 +233,8 @@ const context = vm.createContext({ document, window, location, console, Event, C
             const tasks = accepted.map(id => ({ account_id: id, state: 'imported' }));
             if (request.reimport) accepted.forEach(id => { deliveries[id] = { state: 'completed' }; });
             imports.push(...tasks);
-            return response({ success: true, imports: tasks });
+            return response({ success: true, imports: tasks, ...(importReceipts === undefined ? {} : {deliveries: importReceipts}),
+                ...(readFailedImportIDs ? {read_failed_account_ids: readFailedImportIDs} : {}) });
         }
         throw new Error(`Unexpected fixture URL ${url}`);
     }
@@ -791,7 +808,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     activeRefresh.release(); await refresh;
     await click('historyClearSelectionBtn');
     // Import accepts eligible IDs only and preserves both skipped and unaccepted IDs.
-    rows = [{ id: 101, email: 'a@example.test', status: 'active' }, { id: 102, email: 'b@example.test', status: 'active' }, { id: 103, email: 'c@example.test', status: 'error' }];
+    rows = [{ id: 101, email: 'a@example.test', status: 'active', credential_version: 501 }, { id: 102, email: 'b@example.test', status: 'active' }, { id: 103, email: 'c@example.test', status: 'error' }];
     imports = []; await click('refreshHistoryBtn'); await change('historySelectAll', true);
     const importsBeforeCancel = requests.filter(item => item.url === '/api/sub2/import').length;
     confirmResult = false;
@@ -811,12 +828,15 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await run('batchImportHistory()');
     assert.equal(requests.filter(item => item.url === '/api/sub2/import').length, importsBeforeCancel, 'duplicate pending import cannot submit');
     run("historyAccounts.find(account => account.id === '103').status = 'active'");
+    run("historyAccounts.find(account => account.id === '101').credentialVersion = 502");
     await el('deliveryOptionsForm').emit('submit'); await flush();
     assert.equal(el('historyBatchDeleteBtn').disabled, true);
     assert.match(confirmations.at(-1), /另有 1 个选中账号/);
     activeImport.release(); await importOperation;
     assert.deepEqual(selected(), ['102', '103']);
     assert.deepEqual(JSON.parse(requests.filter(item => item.url === '/api/sub2/import').at(-1).options.body).account_ids, [101, 102]);
+    assert.deepEqual(JSON.parse(requests.filter(item => item.url === '/api/sub2/import').at(-1).options.body).expected_deliveries[0],
+        { account_id: 101, delivery_id: 0, credential_version: 501, intent_revision: 0 }, 'the dialog authorizes the version seen before confirmation');
     assert.match(el('historyBatchStatus').textContent, /1 个未受理/);
     // Successful re-login clears only successes, retaining ineligible and failed choices.
     rows = [{ id: 201, email: 'a@example.test', status: 'active' }, { id: 202, email: 'b@example.test', status: 'error' }, { id: 203, email: 'c@example.test', status: 'error' }];
@@ -1202,6 +1222,55 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     deliveries[9001].state = 'requires_action';
     const manualDeliveryImport = await run("waitForImportCompletion(['9001'], 50)");
     assert.equal(manualDeliveryImport.failed, 1, 'manual-action delivery settles the batch instead of waiting indefinitely');
+    const receiptFixtures = structuredClone({ imports, deliveries, repairs, rows, acceptedImportIDs });
+    const receipt = { id: 730, account_id: 9001, credential_version: 5081, intent_revision: 0 };
+    deliveries[9001] = { ...receipt, id: 731, credential_version: 5082, state: 'completed' };
+    context.receipt = receipt;
+    await run('loadHistory()');
+    assert.equal(run('accounts[0].delivery'), null, 'a modern receipt on a different login cannot be credited to a missing receipt');
+    run("accounts[0].deliveryReceipt = { state: 'canceled', last_error: '旧绑定已变化' }");
+    await run('syncLoginDeliveries()');
+    assert.equal(run('accounts[0].delivery.state'), 'canceled', 'a canceled login without a durable ticket stays canceled after a newer success');
+    run('accounts[0].deliveryReceipt = receipt');
+    exactDeliveries.set(receipt.id, { ...receipt, state: 'canceled', superseded_by: 731 });
+    await run('syncLoginDeliveries()');
+    assert.equal(run('accounts[0].delivery.superseded_by'), 731);
+    run('accounts[0].deliveryReceipt = null');
+    const replaced = await run('waitForImportCompletion([receipt], 100)');
+    assert.equal(replaced.success, 0, 'later completed delivery cannot complete this receipt');
+    assert.equal(replaced.failed, 1);
+    assert.match(replaced.message, /已被替代/);
+    exactDeliveries.set(receipt.id, { ...receipt, intent_revision: 1, state: 'completed' });
+    assert.equal((await run('waitForImportCompletion([receipt], 100)')).success, 0, 'another revision of the same task cannot complete this receipt');
+    exactDeliveries.delete(receipt.id);
+    const unreadable = await run('waitForImportCompletion([receipt], 100)');
+    assert.equal(unreadable.pending, 1);
+    assert.match(unreadable.message, /#730 读取失败/);
+    assert.equal(run('matchesDeliveryTicket({id:730,account_id:9001,source_credential_attempt_id:5081,intent_revision:0}, receipt)'), true);
+    assert.equal(run('matchesDeliveryTicket({id:730,account_id:9001,source_credential_attempt_id:5081,recovery_task_id:55,intent_revision:0}, receipt)'), false,
+        'a recovery handoff must not substitute its source version for the accepted version');
+    imports = []; deliveries = {}; repairs = {}; acceptedImportIDs = null;
+    const currentRow = rows.find(row => row.id === 9001);
+    currentRow.credential_version = receipt.credential_version;
+    await run('loadHistory()');
+    importReceipts = [receipt];
+    acceptedImportIDs = new Set(); // The import row could not be read after the intent committed.
+    readFailedImportIDs = [9001];
+    exactDeliveries.set(receipt.id, { ...receipt, state: 'requires_action', requires_action: true, error_code: 'first_import_authorization_required' });
+    await run("importHistoryAccounts(['9001'], { waitForCompletion: true, deliveryOptions: {group_ids:[],priority:1,concurrency:1} })");
+    assert.equal(run('batchImportProgress.failed'), 1, 'the accepted receipt determines the result even when the import row could not be read');
+    assert.deepEqual(JSON.parse(requests.filter(r => r.url === '/api/sub2/import').at(-1).options.body).expected_deliveries,
+        [{ account_id: 9001, delivery_id: 0, credential_version: receipt.credential_version, intent_revision: 0 }]);
+    importReceipts = [];
+    await run("importHistoryAccounts(['9001'], { waitForCompletion: true, deliveryOptions: {group_ids:[],priority:1,concurrency:1} })");
+    assert.equal(run('batchImportProgress.pending'), 1);
+    assert.equal(run('batchImportProgress.failed'), 0);
+    assert.match(el('batchImportStatus').textContent, /待核对回执的 AUTH 编号：9001/);
+    readFailedImportIDs = undefined;
+    importReceipts = undefined;
+    exactDeliveries.clear();
+    ({ imports, deliveries, repairs, rows, acceptedImportIDs } = receiptFixtures);
+    await run('loadHistory()');
     assert.equal(run("deliveryValueError('🌙'.repeat(32), '号商', 32)"), '', 'merchant limits count Unicode code points rather than UTF-16 units');
     assert.match(run("deliveryValueError('🌙'.repeat(33), '号商', 32)"), /32/);
     assert.match(run("deliveryValueError('a\\u0000b', '号商', 32)"), /控制字符/);
@@ -1713,8 +1782,47 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await run('loadHistory()');
     assert.equal(run('canImportToSub2(historyAccounts.find(a => a.id === "9202"))'), true, 'unmatched permits explicit first import after login success');
     assert.match(costRow('9202'), /data-history-action="import"/);
+    assert.match(costRow('9202'), /首次交付至 Sub2/);
     assert.equal(run('historyRecoveryAction(historyAccounts.find(a => a.id === "9202")).visible'), false, 'unmatched remains excluded from automatic recovery');
     assert.doesNotMatch(costRow('9202'), /Sub2 已删除|官方删除/);
+    deliveries[9202] = { id: 730, account_id: 9202, credential_version: 8, intent_revision: 0, allow_create: true,
+        state: 'queued', created_at: new Date(Date.now() - 60000).toISOString() };
+    rows[1].credential_version = 8;
+    await run('loadHistory()');
+    assert.match(costRow('9202'), /class="history-workflow-state">首次交付排队中/);
+    assert.match(costRow('9202'), /交付 #730 · 已排队 1分钟/);
+    assert.match(costRow('9202'), /未找到 Sub2 关联/);
+    assert.doesNotMatch(costRow('9202'), /data-history-action="import"/);
+    assert.equal(run('historyAccountMatches(historyAccounts.find(a => a.id === "9202"), "working")'), true);
+    Object.assign(deliveries[9202], { state: 'requires_action', requires_action: true, last_error: '核对绑定 <fixture>',
+        created_at: '2026-11-30T07:25:26Z', first_claimed_at: '2026-11-30T07:25:30Z', checking_started_at: '2026-11-30T07:25:34Z', account_busy_count: 2 });
+    await run('loadHistory()');
+    assert.match(costRow('9202'), /交付需要处理/);
+    assert.match(costRow('9202'), /核对绑定 &lt;fixture&gt;/);
+    assert.match(costRow('9202'), /首次领取 .*开始核对/);
+    assert.match(costRow('9202'), /领取前等待 4秒.*账号占用延期 2 次/);
+    assert.match(costRow('9202'), /data-history-action="delivery-retry"[^>]*>重试交付 #730/);
+    const deliveryRetries = () => requests.filter(r => r.url === '/api/account-deliveries/730/retry');
+    const retryCountBefore = deliveryRetries().length;
+    await run("retryHistoryDelivery('9202', 730, 1, 8)");
+    assert.equal(deliveryRetries().length, retryCountBefore);
+    await run("retryHistoryDelivery('9202', 730, 0, 8)");
+    assert.equal(deliveryRetries().length, retryCountBefore + 1);
+    assert.deepEqual(JSON.parse(deliveryRetries().at(-1).options.body), { credential_version: 8, intent_revision: 0 });
+    deliveries[9202].error_code = 'first_import_authorization_required';
+    await run('loadHistory()');
+    assert.match(costRow('9202'), /首次交付需要人工核对创建授权/);
+    assert.doesNotMatch(costRow('9202'), /data-history-action="delivery-retry"/);
+    assert.match(costRow('9202'), /data-history-action="import"[^>]*>首次交付至 Sub2/);
+    Object.assign(deliveries[9202], { state: 'checking', requires_action: false, error_code:'', last_error:'', reconcile_only:true });
+    imports.push({ id:8902, account_id:9202, state:'unknown', operation_id:'original-op' });
+    await run('loadHistory()');
+    assert.match(costRow('9202'), /正在核对原交付的远端结果/);
+    assert.match(costRow('9202'), /data-history-action="reconcile"/);
+    assert.doesNotMatch(costRow('9202'), /data-history-action="(?:import|delivery-retry|relogin-deliver)"/);
+    imports = imports.filter(item => item.id !== 8902);
+    delete deliveries[9202];
+    await run('loadHistory()');
     assert.match(costRow('9203'), /需要邮箱验证码 · 已停止自动重试/);
     assert.match(costRow('9203'), /data-history-action="recover"/);
     assert.match(costRow('9203'), /data-history-action="credentials"/);

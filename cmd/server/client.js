@@ -257,6 +257,7 @@ let historyLifecycleEvents = new Map();
 let historyChecks = new Map();
 let historyRecoveries = new Map();
 let historyDeliveries = new Map();
+let oldestDueDeliveryMS = 0;
 let historyRechecks = new Map();
 let historyRepairs = new Map();
 // Group conflict choices are deliberately tracked by recovery task ID.  A
@@ -537,11 +538,15 @@ historyGrid.addEventListener('click', event => {
     } else if (button.dataset.historyAction === 'reimport') {
         reimportRemoteMissingHistory(id);
     } else if (button.dataset.historyAction === 'import') {
-        chooseDeliveryOptions('将此账号导入 Sub2。以下参数用于新建账号；已存在账号保留原配置。', true).then(options => {
-            if (options) importHistoryAccounts([id], { deliveryOptions: options });
+        const expected = importExpectations([id]);
+        chooseDeliveryOptions('使用当前已保存的登录凭据交付至 Sub2。请核对创建账号时使用的交付参数。', true,
+            historyDeliveries.get(id)?.delivery_options, false).then(options => {
+            if (options) importHistoryAccounts([id], { deliveryOptions: options, expected, waitForCompletion: true });
         });
     } else if (button.dataset.historyAction === 'reconcile') {
         reconcileHistoryImport(id);
+    } else if (button.dataset.historyAction === 'delivery-retry') {
+        retryHistoryDelivery(id, Number(button.dataset.deliveryId), Number(button.dataset.intentRevision), Number(button.dataset.credentialVersion));
     } else if (button.dataset.historyAction === 'delete') {
         deleteHistory(id);
     } else if (button.dataset.historyAction === 'copy-refresh-token') {
@@ -810,6 +815,7 @@ async function loadHistorySnapshot() {
         historyChecks = new Map(Object.entries(payload.checks || {}));
         historyRecoveries = new Map(Object.entries(payload.recoveries || {}));
         historyDeliveries = new Map(Object.entries(payload.deliveries || {}));
+        oldestDueDeliveryMS = Number.isFinite(payload.oldest_due_delivery_wait_ms) ? payload.oldest_due_delivery_wait_ms : 0;
         historyRechecks = new Map(Object.entries(payload.rechecks || {}));
         historyRepairs = new Map(Object.entries(payload.repairs || {}));
         const candidate = Array.isArray(payload) ? payload
@@ -850,7 +856,7 @@ async function loadHistorySnapshot() {
             if (!availableIDs.has(id)) historyRecentCosts.delete(id);
         });
         renderHistory();
-        syncLoginDeliveries();
+        await syncLoginDeliveries();
         document.dispatchEvent(new CustomEvent('auth-history-changed', { detail: { history: payload } }));
     } catch (error) {
         historyLoadError = error.message || '历史加载失败';
@@ -2218,7 +2224,7 @@ function automaticTaskPolicy(task, kind = '恢复') {
     if (!task || ['completed', 'success', 'canceled'].includes(task.state)) return '';
     const blocked = deterministicStopReason(task);
     if (blocked) return `自动处理已暂停 · ${blocked}`;
-    if (task.requires_action === true || task.retry_action === 'manual') return [`自动恢复已停止：${task.manual_action || task.last_error || '请查看详情'}`, ...recoveryDiagnosticParts(task)].join(' · ');
+    if (task.requires_action === true || task.retry_action === 'manual') return [`自动${kind}已停止：${task.manual_action || task.last_error || '请查看详情'}`, ...recoveryDiagnosticParts(task)].join(' · ');
     const action = { resume: `继续${kind}`, relogin: '重新登录' }[task.retry_action] || `继续${kind}`;
     if (!task.next_retry_at) return '';
     const retryAt = Date.parse(task.next_retry_at);
@@ -2229,24 +2235,87 @@ function automaticTaskPolicy(task, kind = '恢复') {
 
 function deliveryStatusText(task, account) {
     if (!task) return '交付状态暂未确认，请在账号历史查看持久记录';
+    if (task.superseded_by) return `原交付已由任务 #${task.superseded_by} 接替`;
+    if (task.state === 'superseded') return '本次交付修订已被替代，请查看账号历史';
+    if (task.error_code === 'first_import_authorization_required' && task.state === 'requires_action') return '首次交付需要人工核对创建授权';
     if (!['completed', 'canceled'].includes(task.state) && deterministicStopReason(task)) return `自动处理已暂停 · ${deterministicStopReason(task)}`;
-    const version = Number(task.result_credential_attempt_id || task.source_credential_attempt_id);
+    const version = Number(task.result_credential_attempt_id || task.source_credential_attempt_id || task.credential_version);
     if (task.state === 'completed' && version > 0 && version < account?.credentialVersion) return '上一版凭据已交付 Sub2';
     if (task.blocked_reason && !['completed', 'canceled'].includes(task.state)) return `自动交付已暂停 · ${task.blocked_reason}`;
     const stages = { associating: '正在关联账号', importing: '正在导入 Sub2', applying: '正在写回凭据', verifying: '正在验证 Sub2 可用性', enabling: '正在恢复调度' };
-    const states = { queued: '等待自动交付', checking: '正在核对 Sub2 账号', importing: '正在导入 Sub2', verifying: '正在验证 Sub2 可用性', working: stages[task.stage] || '正在自动交付', retry_wait: '等待自动重试', completed: 'Sub2 交付完成', requires_action: '交付需要处理', canceled: '交付已取消' };
-    return [states[task.state] || '交付状态待核对', ['retry_wait', 'canceled'].includes(task.state) ? task.last_error : '', automaticTaskPolicy(task, '交付')].filter(Boolean).join(' · ');
+    const states = { queued: task.allow_create ? '首次交付排队中' : '等待自动交付', checking: '正在核对 Sub2 账号', importing: '正在导入 Sub2', verifying: '正在验证 Sub2 可用性', working: stages[task.stage] || '正在自动交付', retry_wait: '等待自动重试', completed: 'Sub2 交付完成', requires_action: '交付需要处理', canceled: '交付已取消' };
+    const reconciling = (task.reconcile_only || account && ['sending', 'unknown', 'confirming'].includes(historyImportState(account))) &&
+        ['queued', 'checking', 'importing', 'retry_wait'].includes(task.state);
+    return [reconciling ? '正在核对原交付的远端结果' : states[task.state] || '交付状态待核对',
+        ['retry_wait', 'canceled'].includes(task.state) ? task.last_error : '', automaticTaskPolicy(task, '交付')].filter(Boolean).join(' · ');
 }
 
-function syncLoginDeliveries() {
-    for (const account of accounts) {
-        if (!account.autoDeliver || account.status !== 'success') continue;
+function deliveryTimingText(task) {
+    if (!task?.id) return '';
+    const parts = [`交付 #${task.id}`];
+    const created = historyTimeValue(task.created_at);
+    const claimed = historyTimeValue(task.first_claimed_at);
+    if (claimed > 0) {
+        parts.push(`首次领取 ${formatHistoryTime(task.first_claimed_at)}`);
+        if (created > 0 && claimed >= created) parts.push(`领取前等待 ${formatDuration((claimed - created) / 1000)}`);
+    } else if (task.state === 'queued' && created > 0 && Object.hasOwn(task, 'intent_revision')) {
+        parts.push(`已排队 ${formatDuration((Date.now() - created) / 1000)}`);
+    }
+    if (task.checking_started_at) parts.push(`开始核对 ${formatHistoryTime(task.checking_started_at)}`);
+    if (Number.isSafeInteger(task.account_busy_count) && task.account_busy_count > 0) parts.push(`账号占用延期 ${task.account_busy_count} 次`);
+    return parts.join(' · ');
+}
+
+function deliveryVersion(task) {
+    // Recovery projects its own source attempt into history. Only the exact receipt
+    // exposes the original version after handoff.
+    return task?.credential_version ?? (!task?.recovery_task_id ? task?.source_credential_attempt_id : undefined);
+}
+
+function hasDeliveryTicket(task) {
+    return Number.isSafeInteger(task?.id) && task.id > 0 && Number.isSafeInteger(task.account_id) && task.account_id > 0 &&
+        Number.isSafeInteger(deliveryVersion(task)) && deliveryVersion(task) > 0 && Number.isSafeInteger(task.intent_revision) && task.intent_revision >= 0;
+}
+
+function matchesDeliveryTicket(task, expected) {
+    return task?.id === expected.id && task.account_id === expected.account_id &&
+        deliveryVersion(task) === deliveryVersion(expected) && task.intent_revision === expected.intent_revision;
+}
+
+async function readDeliveryTicket(ticket) {
+    const response = await adminFetch(`/api/account-deliveries/${ticket.id}`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10000) });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || !hasDeliveryTicket(payload.delivery) || payload.delivery.id !== ticket.id || payload.delivery.account_id !== ticket.account_id)
+        throw new Error(`交付 #${ticket.id} 读取失败，请刷新核对`);
+    return matchesDeliveryTicket(payload.delivery, ticket) ? payload.delivery : { ...ticket, state: 'superseded' };
+}
+
+async function syncLoginDeliveries() {
+    await Promise.all(accounts.filter(account => account.autoDeliver && account.status === 'success').map(async account => {
         if (!account.historyID) {
             const matches = historyAccounts.filter(item => item.email.toLowerCase() === account.email.toLowerCase());
             if (matches.length === 1) account.historyID = matches[0].id;
         }
-        account.delivery = historyDeliveries.get(String(account.historyID)) || null;
-    }
+        const latest = historyDeliveries.get(String(account.historyID));
+        const ticket = account.deliveryReceipt;
+        if (!hasDeliveryTicket(ticket)) {
+            // A canceled login may have no durable delivery ID. Its result belongs
+            // to this login even if history has since moved on to another task.
+            account.delivery = ticket?.state === 'canceled' ? ticket : null;
+            if (!account.delivery && latest && !Object.hasOwn(latest, 'intent_revision') && (!ticket?.id || ticket.id === latest.id)) {
+                account.delivery = latest;
+            }
+            return;
+        }
+        if (matchesDeliveryTicket(latest, ticket)) {
+            account.delivery = latest;
+            return;
+        }
+        // Concurrent logins can leave an older delivery finishing its original operation.
+        let exact;
+        try { exact = await readDeliveryTicket(ticket); } catch (_) { exact = null; }
+        if (account.deliveryReceipt === ticket) account.delivery = exact;
+    }));
     renderStatus();
 }
 
@@ -2319,8 +2388,8 @@ function renderHistoryAttention() {
 
 function renderHistoryAutomation(account) {
     const stopped = automationStopped(account);
-    if (stopped) return `<div class="history-automation requires-action">${escapeHTML(stopped.label)}${stopped.at ? ` · ${formatHistoryTime(stopped.at)}` : ''}</div>`;
     const { repair, delivery, recovery, recheck } = historyAccountTasks(account);
+    if (stopped && !(stopped.code === 'unmatched' && delivery && account.status === 'active')) return `<div class="history-automation requires-action">${escapeHTML(stopped.label)}${stopped.at ? ` · ${formatHistoryTime(stopped.at)}` : ''}</div>`;
     const lines = [];
     if (repair && !['completed', 'canceled'].includes(repair.state)) lines.push(`<div class="history-automation${repair.requires_action ? ' requires-action' : ''}">${escapeHTML(repairStatusText(repair))}</div>`);
     if (delivery) lines.push(`<div class="history-automation${delivery.requires_action ? ' requires-action' : ''}">交付：${escapeHTML(deliveryStatusText(delivery, account))}</div>`);
@@ -2537,7 +2606,9 @@ function historyAccountMatches(account, filter) {
     if (terminalHistoryAccount(account) || account.sub2Policy === 'free_local') return false;
     const { delivery, recovery, recheck, repair } = historyAccountTasks(account);
     const check = historyChecks.get(account.id)?.latest_task;
-    if (filter === 'working' && automationStopped(account)) return false;
+    const stopped = automationStopped(account);
+    if (filter === 'working' && stopped) return stopped.code === 'unmatched' && account.status === 'active' &&
+        ['queued', 'checking', 'importing', 'verifying', 'retry_wait'].includes(delivery?.state);
     if (filter === 'working') return ['running', 'pending'].includes(account.status) ||
         ['queued', 'running'].includes(check?.state) || historyRecoveryActive(recovery) || historyRecoveryRetrying(recovery) ||
         ['pending', 'checking', 'recovery_queued'].includes(recheck?.state) ||
@@ -2615,6 +2686,7 @@ function canReimportRemoteMissing(account) {
 }
 
 function canReloginAndDeliver(account) {
+    if (historyDeliveries.get(account.id)?.reconcile_only || ['sending', 'unknown', 'confirming'].includes(historyImportState(account))) return false;
     return !['missing', 'free_local', 'cleanup_quarantined'].includes(sub2AutomationBlock(account)?.code) && !terminalHistoryAccount(account) && !historyCheckAction(account) && historyDeliveries.get(account.id)?.requires_action === true &&
         (historyImportState(account) !== 'imported' || Boolean(historyBindingForUpdate(account)));
 }
@@ -2649,7 +2721,48 @@ function canImportToSub2(account) {
     if (account.sub2Policy === 'free_local' || terminalHistoryAccount(account)) return false;
     if (['missing', 'cleanup_quarantined'].includes(sub2AutomationBlock(account)?.code) || automationStopped(account)?.code === 'login') return false;
     if (Object.values(historyAccountTasks(account)).some(task => task && !['completed', 'success', 'canceled'].includes(task.state) && deterministicStopReason(task))) return false;
+    const task = historyAccountTasks(account).delivery;
+    if (Number.isSafeInteger(task?.id) && Object.hasOwn(task, 'intent_revision') &&
+        (deliveryVersion(task) === account.credentialVersion || task.recovery_task_id) &&
+        ['queued', 'checking', 'importing', 'verifying', 'retry_wait'].includes(task.state)) return false;
+    if (task?.reconcile_only || ['ambiguous', 'conflict'].includes(account.sub2Status?.associationStatus)) return false;
     return !['queued', 'sending', 'confirming', 'imported', 'unknown'].includes(historyImportState(account));
+}
+
+function canRetryHistoryDelivery(account, delivery) {
+    if (!delivery || !account) return false;
+    const stopped = automationStopped(account);
+    return historySub2Configured && historyImportsAvailable && account.status === 'active' && !terminalHistoryAccount(account) &&
+        (!stopped || stopped.code === 'unmatched') && !delivery?.superseded_by && !delivery?.blocked_reason &&
+        ['retry_wait', 'requires_action'].includes(delivery?.state) &&
+        delivery.error_code !== 'first_import_authorization_required' && !deterministicStopReason(delivery) &&
+        !['ambiguous', 'conflict'].includes(account.sub2Status?.associationStatus) &&
+        !delivery.reconcile_only && !['unknown', 'confirming', 'sending'].includes(historyImportState(account)) &&
+        hasDeliveryTicket(delivery) && deliveryVersion(delivery) === account.credentialVersion;
+}
+
+async function retryHistoryDelivery(id, deliveryID, revision, version) {
+    const account = historyAccounts.find(row => row.id === id);
+    const task = historyDeliveries.get(id);
+    const ticket = { id: deliveryID, account_id: Number(id), intent_revision: revision, credential_version: version };
+    if (historyActionsLocked() || historyBusyID || !canRetryHistoryDelivery(account, task) || !matchesDeliveryTicket(task, ticket)) return;
+    historyBusyID = id;
+    renderHistory();
+    try {
+        const response = await adminFetch(`/api/account-deliveries/${deliveryID}/retry`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ credential_version: version, intent_revision: revision }), signal: AbortSignal.timeout(15000)
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.queued !== true) throw new Error(payload.message || `交付 #${deliveryID} 重试未受理`);
+        historyBatchSummary = `交付 #${deliveryID} 的重试已受理。`;
+    } catch (error) {
+        historyBatchSummary = error.name === 'TimeoutError' || error instanceof TypeError ? `交付 #${deliveryID} 的重试结果待核对。` : error.message;
+    } finally {
+        await loadHistory();
+        historyBusyID = '';
+        renderHistory();
+    }
 }
 
 function historyImportStateName(state) {
@@ -2749,6 +2862,9 @@ function renderHistory() {
         : historyLoading ? '正在加载…' : (filtered
             ? `匹配 ${visibleAccounts.length} / 共 ${historyAccounts.length} 个账号`
             : `共 ${historyAccounts.length} 个账号`);
+    if (!historyLoadError && !historyLoading && oldestDueDeliveryMS > 0) {
+        historyRefreshStatus.textContent += ` · 到期交付最长等待 ${formatDuration(oldestDueDeliveryMS / 1000)}`;
+    }
     updateHistoryControls(visibleAccounts, pageAccounts);
     if (historyLoadError) {
         closeHistoryRecoveryPopover();
@@ -2801,12 +2917,16 @@ function renderHistory() {
         ].filter(Boolean);
         const recoveryHTML = renderHistoryRecovery(account);
         const { delivery, recovery, repair, recheck } = historyAccountTasks(account);
+        const canImport = canImportToSub2(account);
+        const canRetryDelivery = canRetryHistoryDelivery(account, delivery);
+        const displayDelivery = delivery && account.status === 'active' && (!stopped || stopped.code === 'unmatched') &&
+            (!['completed', 'canceled'].includes(delivery.state) || stopped?.code === 'unmatched');
         const official = officialAccountStatus(account);
         const recentLoginFailure = stopped && !busy && ['error', 'failed'].includes(account.status) && account.lastError ? `最近登录失败：${account.lastError}` : '';
-        const primaryProblem = discarded ? `废弃原因：${errorSummary}` : official ? `官方账号${lifecycleStatusName(official)}，已停止登录` : stopped
+        const primaryProblem = displayDelivery ? delivery.manual_action || delivery.last_error || delivery.blocked_reason || importError || account.sub2Status.errorMessage : discarded ? `废弃原因：${errorSummary}` : official ? `官方账号${lifecycleStatusName(official)}，已停止登录` : stopped
             ? [stopped.label, recentLoginFailure].filter(Boolean).join('；') : errorSummary || importError || account.sub2Status.errorMessage;
         const checkState = historyChecks.get(account.id)?.latest_task?.state;
-        const workflow = official ? (importState === 'cleanup_pending' ? '后台清理 Sub2 中' : '已终止') : stopped?.code === 'free_local' ? '生图自动供应' : stopped ? '自动处理已暂停' : requiredAction ? requiredAction : [delivery, recovery, repair, recheck].some(task => task?.requires_action && !['completed', 'success', 'canceled'].includes(task.state)) ? '需处理'
+        const workflow = displayDelivery ? deliveryStatusText(delivery, account) : official ? (importState === 'cleanup_pending' ? '后台清理 Sub2 中' : '已终止') : stopped?.code === 'free_local' ? '生图自动供应' : stopped ? '自动处理已暂停' : requiredAction ? requiredAction : [delivery, recovery, repair, recheck].some(task => task?.requires_action && !['completed', 'success', 'canceled'].includes(task.state)) ? '需处理'
             : ['queued', 'checking', 'recovery_queued', 'retry_wait'].includes(repair?.state) ? '资料更新处理中'
             : ['queued', 'running'].includes(checkState) ? (checkState === 'queued' ? '检测排队中' : '检测中')
             : ['running', 'pending'].includes(account.status) ? historyStatusName(account.status)
@@ -2834,6 +2954,7 @@ function renderHistory() {
                 <div class="history-row-source"><span class="history-row-label">状态来源</span>${renderAccountStatusSource(account)}</div>
                 <div class="history-row-quota"><span class="history-row-label">使用额度</span>${renderQuotaSummary(account)}${renderHistoryCost(account)}</div>
                 <div class="history-row-workflow"><span class="history-row-label">交付 / 恢复</span><span class="history-workflow-state">${escapeHTML(workflow)}</span>
+                    ${delivery?.id ? `<p class="history-task-status">${escapeHTML(deliveryTimingText(delivery))}</p>` : ''}
                     ${primaryProblem || recoveryHTML || automationHTML ? `<details class="history-diagnostics ${primaryProblem ? 'is-alert' : ''}" data-history-details="diagnostics-${escapeHTML(account.id)}"><summary><span>${escapeHTML(primaryProblem || '查看进度与记录')}</span></summary><div class="history-diagnostics-body">${diagnostics.map(line => `<p class="history-error">${line}</p>`).join('')}${automationHTML}${recoveryHTML}<p class="history-task-status">登录尝试 ${Number.isFinite(account.attemptCount) ? account.attemptCount : 0} 次 · 最近尝试 ${formatHistoryTime(account.lastAttemptAt || account.updatedAt)}</p></div></details>` : ''}
                     ${account.recoveryCount || account.recoveryAttemptCount ? `<button class="history-recovery-count" type="button" data-history-action="recovery-history" data-history-id="${escapeHTML(account.id)}" aria-expanded="false" aria-controls="historyRecoveryPopover" aria-haspopup="dialog" aria-label="${escapeHTML(historyAccountName(account))}，${escapeHTML(recoverySummary)}，查看复活记录" title="${account.recoveryAttemptCount} 次恢复尝试；悬停、聚焦或点击查看记录">↻ ${escapeHTML(recoverySummary)}</button>` : ''}
                 </div>
@@ -2846,12 +2967,13 @@ function renderHistory() {
                         <summary>更多</summary>
                         <div class="history-more-menu">
                             ${copyRefreshButton}
-                            ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'cleanup_quarantined' ? '可点“核对原绑定”查看并处理原关联。' : stopped.code === 'free_local' ? '可用 Free 账号按自动供应开关接入生图号池；排队、可生图或暂停状态请在“Free 号池”查看。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? '可更新资料、重新登录或手动首次导入。' : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
+                            ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'cleanup_quarantined' ? '可点“核对原绑定”查看并处理原关联。' : stopped.code === 'free_local' ? '可用 Free 账号按自动供应开关接入生图号池；排队、可生图或暂停状态请在“Free 号池”查看。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? (canImport ? '可使用当前 AUTH 登录结果首次交付。' : '') : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
                             ${stopped?.code === 'missing' ? '' : `<button class="btn-secondary" type="button" data-history-action="credentials" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || account.status === 'running' ? 'disabled' : ''}>更新资料</button>`}
                             ${canReloginHistory(account) || busy ? `<button class="btn-secondary" type="button" data-history-action="relogin" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !canReloginHistory(account) ? 'disabled' : ''}>${busy ? '<span class="spinner"></span> 登录中' : '仅重新登录 AUTH'}</button>` : ''}
                             ${canReloginHistory(account) && canReloginAndDeliver(account) ? `<button class="btn-secondary" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并交付</button>` : ''}
                             ${canReimportRemoteMissing(account) ? `<button class="btn-secondary" type="button" data-history-action="reimport" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并导入 Sub2</button>` : ''}
-                            ${stopped && !canImportToSub2(account) ? '' : `<button class="btn-secondary" type="button" data-history-action="${importState === 'unknown' || importState === 'confirming' ? 'reconcile' : 'import'}" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !canImportToSub2(account) && !['unknown', 'confirming'].includes(importState) ? 'disabled' : ''}>${escapeHTML(importStateText)}</button>`}
+                            ${canRetryDelivery ? `<button class="btn-secondary" type="button" data-history-action="delivery-retry" data-history-id="${escapeHTML(account.id)}" data-delivery-id="${delivery.id}" data-intent-revision="${delivery.intent_revision}" data-credential-version="${deliveryVersion(delivery)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>重试交付 #${delivery.id}</button>` : ''}
+                            ${canImport ? `<button class="btn-secondary" type="button" data-history-action="import" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>${importState ? '重新交付至 Sub2' : '首次交付至 Sub2'}</button>` : ''}
                             <button class="btn-secondary" type="button" data-history-action="delete" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>${deleted ? '清理记录' : '删除记录'}</button>
                         </div>
                     </details>`}
@@ -3318,10 +3440,12 @@ async function reimportRemoteMissingHistory(id) {
         });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok || payload.success === false) throw new Error(payload.message || `Sub2 重建提交失败（HTTP ${response.status}）`);
-        const accepted = Array.isArray(payload.imports) && payload.imports.some(item => String(item.account_id) === key);
-        if (!accepted) throw new Error('Sub2 未受理重建请求，请刷新核对关联状态');
+        const ticket = Array.isArray(payload.deliveries)
+            ? payload.deliveries.find(task => hasDeliveryTicket(task) && String(task.account_id) === key) : null;
+        if (!ticket && Array.isArray(payload.deliveries)) throw new Error('Sub2 重建回执待核对，请刷新查看当前任务');
+        if (!ticket && !payload.imports?.some(item => String(item.account_id) === key)) throw new Error('Sub2 未受理重建请求，请刷新核对关联状态');
         historyBatchSummary = '已提交 Sub2 重建，正在等待结果…';
-        const outcome = await waitForImportCompletion([key], 90000, { total: 1 });
+        const outcome = await waitForImportCompletion([ticket || key], 90000, { total: 1 });
         historyBatchSummary = outcome.pending ? `Sub2 重建仍在处理中，${outcome.message || '请稍后刷新核对'}`
             : outcome.success ? '重新登录并导入 Sub2 已完成。' : '登录已成功，Sub2 重建未完成，请查看账号状态与错误原因。';
     } catch (error) {
@@ -3398,7 +3522,16 @@ async function batchReloginHistory() {
     }
 }
 
-async function importHistoryAccounts(ids, { waitForCompletion = false, deliveryOptions = deliveryBatchOptions } = {}) {
+function importExpectations(ids) {
+    const wanted = new Set(ids.map(String));
+    return historyAccounts.filter(account => wanted.has(account.id)).map(account => {
+        const task = historyDeliveries.get(account.id);
+        return { account_id: Number(account.id), delivery_id: Number(task?.id || 0),
+            credential_version: account.credentialVersion, intent_revision: Number(task?.intent_revision || 0) };
+    });
+}
+
+async function importHistoryAccounts(ids, { waitForCompletion = false, deliveryOptions = deliveryBatchOptions, expected = importExpectations(ids) } = {}) {
     if (historyActionsLocked()) return;
     if (!deliveryOptions && !await prepareDeliveryBatch()) return;
     const frozenOptions = copyDeliveryOptions(deliveryOptions || deliveryBatchOptions);
@@ -3412,7 +3545,9 @@ async function importHistoryAccounts(ids, { waitForCompletion = false, deliveryO
     renderHistory();
     let accepted = 0;
     let submitted = 0;
-    const acceptedIDsForWait = [];
+    const acceptedTargets = new Map();
+    const unconfirmed = new Map();
+    let sending = [];
     if (waitForCompletion) {
         batchImportProgress = { total: uniqueIDs.length, done: 0, success: 0, failed: 0, pending: uniqueIDs.length, running: true };
         renderBatchImportStatus();
@@ -3421,29 +3556,48 @@ async function importHistoryAccounts(ids, { waitForCompletion = false, deliveryO
         // The existing import endpoint accepts at most 100 IDs per request.
         for (let offset = 0; offset < uniqueIDs.length; offset += 100) {
             const batchIDs = uniqueIDs.slice(offset, offset + 100);
+            const batch = new Set(batchIDs);
+            const guards = expected.filter(item => batch.has(String(item.account_id)));
+            sending = batchIDs;
             const response = await adminFetch('/api/sub2/import', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-                body: JSON.stringify({ account_ids: batchIDs.map(Number), delivery_options: frozenOptions }),
+                body: JSON.stringify({ account_ids: batchIDs.map(Number), delivery_options: frozenOptions, expected_deliveries: guards }),
                 signal: AbortSignal.timeout(30000)
             });
             const payload = await response.json().catch(() => ({}));
-            if (!response.ok) throw new Error(payload.message || `导入失败（HTTP ${response.status}）`);
+            if (!response.ok) {
+                if (response.status < 500) sending = [];
+                throw new Error(payload.code === 'first_import_authorization_required'
+                    ? '首次交付需要人工核对创建授权' : payload.message || `导入失败（HTTP ${response.status}）`);
+            }
             const acceptedIDs = new Set((Array.isArray(payload.imports) ? payload.imports : []).map(item => String(item.account_id)));
-            batchIDs.forEach(id => {
-                if (acceptedIDs.has(id)) { historySelectedIDs.delete(id); accepted += 1; acceptedIDsForWait.push(id); }
-            });
+            const legacy = !Object.hasOwn(payload, 'deliveries');
+            const tickets = new Map((Array.isArray(payload.deliveries) ? payload.deliveries : []).filter(hasDeliveryTicket).map(task => [String(task.account_id), task]));
+            const readFailed = new Set((Array.isArray(payload.read_failed_account_ids) ? payload.read_failed_account_ids : []).map(String));
+            for (const id of batchIDs) {
+                const target = tickets.get(id) || (legacy && acceptedIDs.has(id) ? id : null);
+                if (target) {
+                    historySelectedIDs.delete(id);
+                    accepted++;
+                    acceptedTargets.set(id, target);
+                } else if (acceptedIDs.has(id) || readFailed.has(id)) {
+                    unconfirmed.set(id, '');
+                }
+            }
+            sending = [];
             submitted += batchIDs.length;
             historyBatchSummary = `正在提交导入：${submitted} / ${uniqueIDs.length}，已受理 ${accepted} 个`;
             renderHistory();
         }
-        if (waitForCompletion && accepted) {
-            const outcome = await waitForImportCompletion(acceptedIDsForWait, 90000, {
+        const rejected = uniqueIDs.length - accepted - unconfirmed.size;
+        if (waitForCompletion && (accepted || unconfirmed.size)) {
+            const outcome = await waitForImportCompletion([...acceptedTargets.values()], 90000, {
                 total: uniqueIDs.length,
-                initialFailed: uniqueIDs.length - accepted
+                initialFailed: rejected, unconfirmed
             });
             historyBatchSummary = outcome.pending ? `已受理 ${accepted} 个；${outcome.message}`
-                : `Sub2 导入完成：成功 ${outcome.success} 个${outcome.failed ? `，失败 ${outcome.failed} 个` : ''}。`;
+                : `Sub2 导入完成：成功 ${outcome.success} 个${outcome.failed ? `，失败 ${outcome.failed} 个` : ''}。${outcome.message || ''}`;
         } else if (waitForCompletion) {
             batchImportProgress = {
                 total: uniqueIDs.length, done: uniqueIDs.length, success: 0,
@@ -3453,22 +3607,23 @@ async function importHistoryAccounts(ids, { waitForCompletion = false, deliveryO
             renderBatchImportStatus();
             historyBatchSummary = `没有账号被 Sub2 受理；${uniqueIDs.length} 个未受理，已保留选中。`;
         } else {
-            historyBatchSummary = accepted
-                ? `已加入 Sub2 导入队列 ${accepted} 个${uniqueIDs.length > accepted ? `；${uniqueIDs.length - accepted} 个未受理，已保留选中` : ''}。`
-                : `没有账号被 Sub2 受理；${uniqueIDs.length} 个未受理，已保留选中。`;
+            historyBatchSummary = `${accepted ? `已加入 Sub2 导入队列 ${accepted} 个。` : ''}${rejected ? `${rejected} 个未受理，已保留选中。` : ''}${unconfirmed.size ? `待核对回执的 AUTH 编号：${[...unconfirmed.keys()].join('、')}。` : ''}`;
         }
     } catch (error) {
-        historyBatchSummary = `已受理 ${accepted} 个；其余选中账号已保留。${error.message || '提交导入失败，请刷新后核对'}`;
+        sending.forEach(id => unconfirmed.set(id, ''));
+        const reason = error.message || '提交导入失败，请刷新后核对';
+        const message = [reason, unconfirmed.size ? `待核对回执的 AUTH 编号：${[...unconfirmed.keys()].join('、')}` : ''].filter(Boolean).join(' · ');
+        historyBatchSummary = `已受理 ${accepted} 个；其余选中账号已保留。${message}`;
         if (waitForCompletion) {
             batchImportProgress = {
                 total: uniqueIDs.length,
-                done: uniqueIDs.length - accepted,
+                done: uniqueIDs.length - accepted - unconfirmed.size,
                 success: 0,
-                failed: uniqueIDs.length - accepted,
-                pending: accepted,
+                failed: uniqueIDs.length - accepted - unconfirmed.size,
+                pending: accepted + unconfirmed.size,
                 running: false,
                 error: true,
-                message: error.message || '提交导入失败，请刷新后核对'
+                message
             };
             renderBatchImportStatus();
         }
@@ -3477,11 +3632,11 @@ async function importHistoryAccounts(ids, { waitForCompletion = false, deliveryO
         if (!historyLoadError) {
             // Manual import may choose a different mode. Export the accepted,
             // persisted task's mode, including an earlier frozen retry intent.
-            const acceptedIDs = new Set(acceptedIDsForWait);
             for (const result of results) {
                 const id = String(result.account_id || '');
-                const mode = historyDeliveries.get(id)?.delivery_options?.fingerprint_mode;
-                if (acceptedIDs.has(id) && Object.hasOwn(fingerprintModeNames, mode)) result.fingerprint_mode = mode;
+                const target = acceptedTargets.get(id);
+                const mode = (hasDeliveryTicket(target) ? target : historyDeliveries.get(id))?.delivery_options?.fingerprint_mode;
+                if (target && Object.hasOwn(fingerprintModeNames, mode)) result.fingerprint_mode = mode;
             }
         }
         historyBatchRunning = false;
@@ -3496,10 +3651,11 @@ async function batchImportHistory() {
     const eligible = ids.length;
     if (!eligible) return;
     const skipped = historySelectedIDs.size - eligible;
+    const expected = importExpectations(ids);
     const message = `将 ${eligible} 个账号导入 Sub2。${skipped ? `另有 ${skipped} 个选中账号不满足导入条件，将跳过并保留选中。` : ''}`;
     const options = await chooseDeliveryOptions(message, true);
     if (!options || historyActionsLocked()) return;
-    await importHistoryAccounts(ids, { deliveryOptions: options });
+    await importHistoryAccounts(ids, { deliveryOptions: options, expected });
 }
 
 async function importLoginResultsToSub2() {
@@ -3561,12 +3717,13 @@ async function importLoginResultsToSub2() {
             return;
         }
         const skipped = results.length - ids.length;
+        const expected = importExpectations(ids);
         const message = `将 ${ids.length} 个批量登录成功账号导入 Sub2。${skipped ? `另有 ${skipped} 个结果已导入、不可用或未找到对应历史记录，将跳过。` : ''}`;
         const options = await chooseDeliveryOptions(message, true);
         if (!options) return;
         historyBatchRunning = false;
         renderHistory();
-        await importHistoryAccounts(ids, { waitForCompletion: true, deliveryOptions: options });
+        await importHistoryAccounts(ids, { waitForCompletion: true, deliveryOptions: options, expected });
     } finally {
         historyBatchRunning = false;
         importSub2Btn.disabled = processing || results.length === 0;
@@ -3649,6 +3806,7 @@ async function runAccounts(targetAccounts) {
         account.stage = '';
         account.stageStartedAt = null;
         account.timings = {};
+        account.deliveryReceipt = null;
         account.delivery = null;
     }
     renderHistory();
@@ -3727,7 +3885,8 @@ async function processAccount(account, proxy, signal) {
             account.message = data.data?.plan_retry_message || '登录成功 ✨';
             account.result = data.data;
             account.historyID = String(data.data?.account_id || data.account_id || '');
-            account.delivery = data.data?.delivery || data.delivery || null;
+            account.deliveryReceipt = data.data?.delivery || data.delivery || null;
+            account.delivery = account.deliveryReceipt;
             if (account.autoDeliver) historyRefreshAt = Math.min(historyRefreshAt || Infinity, Date.now() + 5000);
             results.push({
                 email: account.email,
@@ -3991,45 +4150,50 @@ function renderBatchImportStatus() {
     batchImportStatus.hidden = false;
 }
 
-async function waitForImportCompletion(ids, timeoutMs = 90000, { total = ids.length, initialFailed = 0 } = {}) {
-    const wanted = new Set(ids.map(String));
+async function waitForImportCompletion(targets, timeoutMs = 90000, { total = targets.length, initialFailed = 0, unconfirmed = new Map() } = {}) {
+    // Older servers return only account IDs. New receipts pin this wait to the accepted revision.
+    const pending = new Map(targets.map(target => [String(target?.account_id ?? target), target]));
     const started = Date.now();
-    let last = null;
-    while (Date.now() - started < timeoutMs) {
-        await loadHistory();
-        if (historyLoadError) {
-            last = { total, done: initialFailed, success: 0, failed: initialFailed,
-                pending: wanted.size, running: false, error: true,
-                message: '历史读取失败，请刷新后重试' };
-            batchImportProgress = last;
-            renderBatchImportStatus();
-            return last;
-        }
-        // Creation confirmation is only a checkpoint. A persisted delivery must
-        // finish verification/group binding/enabling before we call it success.
-        const states = [...wanted].map(id => {
-            const delivery = historyDeliveries.get(id);
-            if (delivery) return ['requires_action', 'canceled'].includes(delivery.state) ? 'failed' : delivery.state === 'completed' ? 'completed' : 'pending';
-            return String(historyImports.get(id)?.state || 'unknown').toLowerCase();
-        });
-        const terminal = states.filter(state => ['imported', 'completed', 'failed', 'error', 'rejected'].includes(state));
-        const success = terminal.filter(state => ['imported', 'completed'].includes(state)).length;
-        const failed = terminal.filter(state => ['failed', 'error', 'rejected'].includes(state)).length;
-        const pending = states.length - terminal.length;
-        last = { total, done: initialFailed + terminal.length, success, failed: initialFailed + failed,
-            pending, running: pending > 0 };
-        batchImportProgress = last;
+    let success = 0, failed = initialFailed, superseded = 0;
+    const progress = (running, message = '', error = false) => {
+        batchImportProgress = { total, done: success + failed, success, failed, pending: pending.size + unconfirmed.size, running, error: error || unconfirmed.size > 0,
+            message: [message, superseded ? `${superseded} 笔原交付已被替代` : '',
+                unconfirmed.size ? `待核对回执的 AUTH 编号：${[...unconfirmed.keys()].join('、')}` : '',
+                ...new Set([...unconfirmed.values()].filter(Boolean))].filter(Boolean).join(' · ') };
         renderBatchImportStatus();
-        if (!pending) return last;
+        return batchImportProgress;
+    };
+    while (Date.now() - started < timeoutMs) {
+        // One history snapshot covers the batch. Read an exact ticket separately only when a newer
+        // delivery has displaced it from that snapshot, or the account has left the list.
+        await loadHistory();
+        for (const [id, target] of pending) {
+            let delivery = historyDeliveries.get(id);
+            if (hasDeliveryTicket(target) && (historyLoadError || !matchesDeliveryTicket(delivery, target))) {
+                try { delivery = await readDeliveryTicket(target); }
+                catch (error) {
+                    unconfirmed.set(id, error.message);
+                    pending.delete(id);
+                    continue;
+                }
+            } else if (historyLoadError) {
+                unconfirmed.set(id, '历史读取失败，请刷新后重试');
+                pending.delete(id);
+                continue;
+            }
+            const state = delivery?.superseded_by ? 'superseded' : delivery?.state || historyImports.get(id)?.state;
+            if (state === 'completed' || !delivery && state === 'imported') success++;
+            else if (['requires_action', 'canceled', 'failed', 'rejected', 'error', 'superseded'].includes(state)) {
+                failed++;
+                if (state === 'superseded') superseded++;
+            } else continue;
+            pending.delete(id);
+        }
+        if (!pending.size) return progress(false);
+        progress(true);
         await new Promise(resolve => setTimeout(resolve, Math.min(2500, Math.max(1, timeoutMs - (Date.now() - started)))));
     }
-    const result = last || { total, done: initialFailed, success: 0, failed: initialFailed,
-        pending: wanted.size, running: false };
-    result.running = false;
-    result.message = '部分任务仍在队列中，请稍后刷新历史';
-    batchImportProgress = result;
-    renderBatchImportStatus();
-    return result;
+    return progress(false, '部分任务仍在队列中，请稍后刷新历史');
 }
 
 function updateStatusRow(account, state) {

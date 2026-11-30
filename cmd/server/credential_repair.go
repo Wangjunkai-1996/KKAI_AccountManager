@@ -155,7 +155,12 @@ func (s *sub2RecoveryService) processCredentialRepair(repair store.CredentialRep
 		s.failCredentialRepair(repair, err)
 		return
 	}
-	defer lease.Release()
+	defer func() {
+		lease.Release()
+		if s.sub2 != nil {
+			s.sub2.notifyDelivery()
+		}
+	}()
 	if s.configured() {
 		missing, err := s.store.Sub2AccountMissing(ctx, s.sub2.destinationKey, repair.AccountID)
 		if err != nil {
