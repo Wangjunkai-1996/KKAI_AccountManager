@@ -147,7 +147,7 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 	}
 	defer release()
 	// Read the persisted switch immediately before starting an automatic attempt.
-	if work.Trigger == "workspace" || work.Trigger == "image" {
+	if work.Trigger == "workspace" || work.Trigger == "image" || work.Trigger == "inspection" {
 		enabled := true
 		if work.Trigger == "image" {
 			settings, settingsErr := s.store.ImageSupplySettings(ctx)
@@ -188,7 +188,7 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 		s.settle(work, store.PlanRequiresAction, "configuration", nil)
 		return
 	}
-	if work.Trigger != "image" {
+	if work.Trigger != "image" && work.Trigger != "inspection" {
 		credentials.Proxy, err = s.recovery.sub2.accountLoginProxy(ctx, account, nil, credentials.Proxy, s.recovery.checkLoginProxy)
 	} else {
 		credentials.Proxy, err = s.recovery.sub2.imageLoginProxy(ctx, account, credentials.Proxy, s.recovery.checkLoginProxy)
@@ -199,7 +199,7 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 		return
 	}
 	// Proxy checks can take time; Begin also checks batch stop and source version.
-	if work.Trigger == "workspace" || work.Trigger == "image" {
+	if work.Trigger == "workspace" || work.Trigger == "image" || work.Trigger == "inspection" {
 		enabled := true
 		if work.Trigger == "image" {
 			settings, settingsErr := s.store.ImageSupplySettings(ctx)

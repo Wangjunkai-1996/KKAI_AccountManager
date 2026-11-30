@@ -83,6 +83,7 @@ type sub2MonitorState struct {
 }
 
 func (s *sub2RecoveryService) recoverySettings() any {
+	inspection := s.inspectionSummary()
 	var overdue *int64
 	if s.configured() {
 		readCtx, cancel := context.WithTimeout(s.ctx, time.Second)
@@ -117,15 +118,16 @@ func (s *sub2RecoveryService) recoverySettings() any {
 		state.Scanning = false
 	}
 	return struct {
-		Success               bool   `json:"success"`
-		Enabled               bool   `json:"enabled"`
-		AutoRecoveryEnabled   bool   `json:"auto_recovery_enabled"`
-		Running               bool   `json:"running"`
-		BlockedReason         string `json:"blocked_reason"`
-		IntervalSeconds       int    `json:"interval_seconds"`
-		RecheckOverdueSeconds *int64 `json:"recheck_overdue_seconds"`
+		Success               bool             `json:"success"`
+		Enabled               bool             `json:"enabled"`
+		AutoRecoveryEnabled   bool             `json:"auto_recovery_enabled"`
+		Running               bool             `json:"running"`
+		BlockedReason         string           `json:"blocked_reason"`
+		IntervalSeconds       int              `json:"interval_seconds"`
+		RecheckOverdueSeconds *int64           `json:"recheck_overdue_seconds"`
+		Inspection            inspectionReport `json:"inspection"`
 		sub2MonitorState
-	}{true, enabled, enabled, running, blockedReason, int(sub2MonitorInterval.Seconds()), overdue, state}
+	}{true, enabled, enabled, running, blockedReason, int(sub2MonitorInterval.Seconds()), overdue, inspection, state}
 }
 
 func (s *sub2RecoveryService) notifyMonitor() {
@@ -161,6 +163,12 @@ func (s *sub2RecoveryService) monitor() {
 		case <-s.monitorWake:
 		}
 		if !s.paused.Load() {
+			if s.configured() {
+				ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+				_ = s.observeInspection(ctx) // Failure is persisted as unknown, independently of the recovery switch.
+				cancel()
+				s.notify()
+			}
 			s.retryDueRecoveries()
 			if s.autoRecovery.Load() {
 				s.scanSub2Accounts()
@@ -297,6 +305,7 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 		}
 	})
 	sort.Slice(direct, func(i, j int) bool { return direct[i] < direct[j] })
+	candidateCount := len(ids) + len(direct)
 	waiting, submitted, toCheck := 0, 0, make([]int64, 0)
 	for _, id := range ids {
 		if !s.scanGenerationCurrent(generation) || ctx.Err() != nil {
@@ -314,9 +323,7 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 		check := checks[id]
 		if check.LastResult != nil && check.LastResult.FinishedAt != nil && time.Since(time.UnixMilli(*check.LastResult.FinishedAt)) <= 5*time.Minute {
 			if _, err := s.validateCandidate(ctx, id); err == nil {
-				if err := s.enqueueForScan(ctx, id, &result); err != nil {
-					lastError = "部分账号恢复入队失败，请查看账号检测和恢复详情"
-				}
+				direct = append(direct, id)
 				continue
 			} else if !errors.Is(err, errRecoveryNotCandidate) {
 				lastError = "读取检测记录失败"
@@ -332,6 +339,25 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 			break
 		}
 	}
+	if len(toCheck) > 0 && s.scanGenerationCurrent(generation) {
+		batch, err := s.queueRecoveryChecks(ctx, toCheck, false)
+		if err != nil {
+			var checkErr *store.AccountCheckError
+			if errors.As(err, &checkErr) && checkErr.Code == "batch_active" {
+				result.ChecksDeferredBusy = len(toCheck)
+				summary = "已有检测批次运行，下一轮继续检查 Sub2 异常账号"
+			} else if checkErr != nil {
+				lastError = checkErr.Message
+			} else {
+				lastError = "自动检测入队失败，下次扫描重试"
+			}
+		} else {
+			submitted = len(toCheck)
+			result.ChecksSubmitted = submitted
+			batchID = batch.ID
+		}
+	}
+	// Persist selected checks before any slow direct recovery lookup.
 	for _, id := range direct {
 		if !s.scanGenerationCurrent(generation) || ctx.Err() != nil {
 			return
@@ -350,27 +376,7 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 			lastError = "部分账号恢复入队失败，请查看账号检测和恢复详情"
 		}
 	}
-	if len(toCheck) > 0 && s.scanGenerationCurrent(generation) {
-		batch, err := s.queueRecoveryChecks(ctx, toCheck, false)
-		if err != nil {
-			var checkErr *store.AccountCheckError
-			if errors.As(err, &checkErr) && checkErr.Code == "batch_active" {
-				result.ChecksDeferredBusy = len(toCheck)
-				summary = "已有检测批次运行，下一轮继续检查 Sub2 异常账号"
-				return
-			}
-			if checkErr != nil {
-				lastError = checkErr.Message
-			} else {
-				lastError = "自动检测入队失败，下次扫描重试"
-			}
-		} else {
-			submitted = len(toCheck)
-			result.ChecksSubmitted = submitted
-			batchID = batch.ID
-		}
-	}
-	summary = fmt.Sprintf("待恢复账号 %d 个，提交检测 %d 个，新建恢复 %d 个，重新入队 %d 个，复用 %d 个，等待或冷却 %d 个", len(ids)+len(direct), submitted, result.RecoveriesCreated, result.RecoveriesRequeued, result.RecoveriesReused, waiting)
+	summary = fmt.Sprintf("待恢复账号 %d 个，提交检测 %d 个，新建恢复 %d 个，重新入队 %d 个，复用 %d 个，等待或冷却 %d 个", candidateCount, submitted, result.RecoveriesCreated, result.RecoveriesRequeued, result.RecoveriesReused, waiting)
 	if unknown > 0 {
 		summary += fmt.Sprintf("；%d 个状态暂时未知", unknown)
 	}

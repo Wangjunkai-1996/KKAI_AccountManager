@@ -189,7 +189,7 @@ func nextSub2Policy(plan, current string) string {
 }
 
 func cancelSub2ForFreeTx(ctx context.Context, tx *sql.Tx, accountID, credentialVersion int64, request string, plan string) error {
-	const message = "当前账号仅保留在 AUTH 本地"
+	const message = "Free 账号不进入 Sub2；可用后按供应设置自动接入生图号池"
 	now := time.Now()
 	if _, err := tx.ExecContext(ctx, `UPDATE account_recovery_tasks SET state='canceled',last_error=?,retry_action='',manual_action='',next_retry_at=NULL,updated_at=? WHERE account_id=? AND state NOT IN ('completed','canceled')`, message, now.UnixMilli(), accountID); err != nil {
 		return err
@@ -212,6 +212,7 @@ func cancelSub2ForFreeTx(ctx context.Context, tx *sql.Tx, accountID, credentialV
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE sub2_imports AS i SET state='cleanup_pending',credential_version=?,last_error=?,updated_at=?
 		WHERE i.account_id=? AND i.create_acknowledged=1 AND i.state='imported'
+		AND NOT (`+inspectionIndependentBindingSQL+`) AND NOT (`+inspectionManagedBindingSQL+`)
 		AND EXISTS (SELECT 1 FROM lifecycle_request_bindings b WHERE b.request_key=?
 			AND b.binding_id=i.id AND b.account_id=i.account_id AND b.sub2_id=i.sub2_account_id
 			AND b.destination=i.destination_key AND b.operation=i.operation_id AND b.binding_version=i.credential_version
@@ -323,6 +324,7 @@ func authorizeFrozenCleanupTx(ctx context.Context, tx *sql.Tx, request string) e
 		AND i.state='imported' AND i.create_acknowledged=1
 		JOIN account_lifecycle_events e ON e.account_id=b.account_id AND e.dedupe_key=b.request_key
 		WHERE b.request_key=? AND b.source_version>0
+		AND NOT (` + inspectionManagedBindingSQL + `)
 		AND (e.status<>'discarded' OR (b.binding_version>0 AND EXISTS (
 			SELECT 1 FROM login_attempts original WHERE original.id=b.binding_version AND original.account_id=b.account_id
 			AND original.status='success' AND original.id<=b.source_version)))
@@ -452,7 +454,7 @@ func markOfficialUnavailableTx(ctx context.Context, tx *sql.Tx, accountID, crede
 		return err
 	}
 	if !quarantined && binding.ID > 0 && event.DedupeKey == binding.OfficialCleanupEvidenceKey(credentialVersion) {
-		if _, err := tx.ExecContext(ctx, `UPDATE sub2_imports SET credential_version=?,state='cleanup_pending' WHERE id=? AND credential_version=? AND state IN ('imported','cleanup_pending')`, credentialVersion, binding.ID, binding.CredentialVersion); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE sub2_imports AS i SET credential_version=?,state='cleanup_pending' WHERE id=? AND credential_version=? AND state IN ('imported','cleanup_pending') AND NOT (`+inspectionManagedBindingSQL+`)`, credentialVersion, binding.ID, binding.CredentialVersion); err != nil {
 			return err
 		}
 	}

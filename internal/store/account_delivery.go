@@ -213,10 +213,22 @@ func (s *Store) finishAttemptAndQueueDelivery(ctx context.Context, attemptID int
 		}
 		return AccountDelivery{AccountID: accountID, DestinationKey: destination, CredentialVersion: attemptID, State: "canceled", LastError: "账号已被官方删除或停用"}, nil
 	}
+	var independent bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sub2_imports i WHERE i.account_id=? AND i.destination_key=? AND `+inspectionIndependentBindingSQL+`)`, accountID, destination).Scan(&independent); err != nil {
+		return AccountDelivery{}, err
+	}
+	if independent {
+		// This account login still commits locally. Its delivery cannot use a
+		// separately managed workspace binding.
+		if err := tx.Commit(); err != nil {
+			return AccountDelivery{}, err
+		}
+		return AccountDelivery{AccountID: accountID, DestinationKey: destination, CredentialVersion: attemptID, State: "canceled", LastError: "目标工作区独立管理，账号主凭据未交付"}, nil
+	}
 	if bindingChanged || !account.AllowsSub2() || !IsSub2PaidPlan(result.PlanType) {
 		message := "当前套餐未进入 Sub2 付费池"
 		if account.IsFreeLocal() {
-			message = "当前账号仅保留在 AUTH 本地"
+			message = "Free 账号不进入 Sub2；可用后按供应设置自动接入生图号池"
 		} else if bindingChanged {
 			message = "登录期间 Sub2 绑定已变化，旧交付已取消"
 		}

@@ -241,35 +241,9 @@ func savedLoginProxy(ctx context.Context, accountID int64, savedProxy string, ch
 	return savedProxy, nil
 }
 
-// Image login can reuse an applicable account pool or configured delivery routes.
-// Free accounts may have no Sub2 association, so retain their saved AUTH exit.
+// Personal image authentication must survive removal or failure of an old paid
+// Sub2 binding. Reuse the saved AUTH exit and its existing IPv4 fallback.
 func (s *sub2ImportService) imageLoginProxy(ctx context.Context, account store.Account, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error)) (string, error) {
-	if s != nil && s.configured() {
-		binding, err := s.store.GetSub2Import(ctx, s.destinationKey, account.ID)
-		if err == nil && binding.State == "imported" {
-			proxy, err := s.boundLoginProxy(ctx, account, binding, savedProxy, check, true)
-			if !isSub2NotFound(err) {
-				return proxy, err
-			}
-		} else if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
-			return "", err
-		}
-		options, err := s.loadOptions(ctx, nil)
-		if err != nil {
-			return "", err
-		}
-		if len(options.EgressRouteIDs) > 0 {
-			poolCtx, stop := context.WithTimeout(withSub2StatusFresh(ctx), 30*time.Second)
-			proxy, err := s.poolLoginProxy(ctx, poolCtx, account.ID, 0, options.EgressRouteIDs, 0, check, true)
-			stop()
-			var failure *recoveryOperationError
-			if !errors.As(err, &failure) || failure.Code != "egress_unavailable" {
-				return proxy, err
-			}
-			// A default set can outlive its routes. Without a current account
-			// binding, use the normal AUTH exit when no default could be resolved.
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return "", classifyRecoveryError(err)
 	}

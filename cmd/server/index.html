@@ -2178,8 +2178,15 @@
                     <button class="btn-secondary" id="refreshHistoryBtn" type="button">刷新</button>
                 </div>
             </div>
-            <details class="history-monitor-details">
+            <details class="history-monitor-details" id="inspectionPanel">
                 <summary>巡检详情</summary>
+                <p class="history-setting-status" id="inspectionSummary" role="status" aria-live="polite">正在读取远端账号盘点…</p>
+                <p class="history-setting-status" id="inspectionPageStatus" role="status" aria-live="polite"></p>
+                <ul class="history-attention-list" id="inspectionRows" aria-label="异常处置与清理历史"></ul>
+                <div class="history-toolbar">
+                    <button class="btn-secondary" id="inspectionPrevious" type="button" disabled>上一页处置</button>
+                    <button class="btn-secondary" id="inspectionNext" type="button" disabled>下一页处置</button>
+                </div>
                 <p class="history-setting-status" id="autoRecoveryDetail" role="status" aria-live="polite">正在读取自动恢复设置…</p>
             </details>
             <details class="history-attention" id="historyAttention" hidden>

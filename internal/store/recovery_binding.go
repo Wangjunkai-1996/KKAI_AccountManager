@@ -17,6 +17,9 @@ type RecoveryBindingSnapshot struct {
 	BindingVersion        int64   `json:"binding_version"`
 	LinkedRemoteOperation *string `json:"linked_remote_operation,omitempty"`
 	RemoteOperation       *string `json:"remote_operation,omitempty"`
+	ExpectedWorkspace     string  `json:"expected_workspace,omitempty"`
+	ApplyFindingID        int64   `json:"inspection_apply_finding_id,omitempty"`
+	InspectionPlanItemID  int64   `json:"inspection_plan_item_id,omitempty"`
 }
 
 func recoveryBindingSnapshot(b Sub2Import) RecoveryBindingSnapshot {
@@ -48,6 +51,10 @@ func freezeRecoveryBinding(ctx context.Context, tx *sql.Tx, account, remote int6
 		}
 	}
 	snap := recoveryBindingSnapshot(b)
+	snap.ExpectedWorkspace, err = inspectionTaskWorkspace(ctx, tx, b)
+	if err != nil {
+		return nil, err
+	}
 	if expected != nil {
 		snap.RemoteOperation = expected.ObservedRemoteOperation
 	}
@@ -61,6 +68,54 @@ func freezeRecoveryBinding(ctx context.Context, tx *sql.Tx, account, remote int6
 
 type recoveryBindingReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// An inspection may only narrow the target of account-level operations.
+// An independently managed binding cannot consume an account credential.
+func inspectionTaskWorkspace(ctx context.Context, q recoveryBindingReader, b Sub2Import) (string, error) {
+	if _, independent, err := getInspectionBindingScope(ctx, q, b); err != nil {
+		return "", err
+	} else if independent {
+		return "", ErrRecoveryBindingChanged
+	}
+	var workspace string
+	var distinct int
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(MIN(target_workspace),''),COUNT(DISTINCT target_workspace)
+		FROM sub2_inspection_findings WHERE category='plus' AND independent=0 AND destination=? AND remote_id=?
+		AND account_id=? AND binding_id=? AND operation=? AND target_workspace<>''`,
+		b.DestinationKey, b.Sub2AccountID, b.AccountID, b.ID, b.OperationID).Scan(&workspace, &distinct)
+	if err == nil && distinct > 1 {
+		return "", ErrRecoveryBindingChanged
+	}
+	return workspace, err
+}
+
+// Check the persisted scope again inside the commit transaction. An observation
+// arriving while a login was in flight must take effect before storing tokens.
+func checkRecoveryResultWorkspace(ctx context.Context, tx *sql.Tx, taskID int64, workspace string) error {
+	t, err := scanAccountRecoveryTask(tx.QueryRowContext(ctx, accountRecoverySelect+" WHERE t.id=?", taskID))
+	if err != nil {
+		return err
+	}
+	b, err := scanSub2Import(tx.QueryRowContext(ctx, sub2ImportSelect+" WHERE i.account_id=? AND i.destination_key=? AND i.sub2_account_id=?", t.AccountID, t.DestinationKey, t.Sub2AccountID))
+	if errors.Is(err, ErrSub2ImportNotFound) && t.BindingSnapshot == nil {
+		return nil
+	}
+	if errors.Is(err, ErrSub2ImportNotFound) {
+		return ErrRecoveryBindingChanged
+	}
+	if err != nil {
+		return err
+	}
+	current, err := inspectionTaskWorkspace(ctx, tx, b)
+	if err != nil {
+		return err
+	}
+	if t.BindingSnapshot != nil && (!t.BindingSnapshot.matches(b) || t.BindingSnapshot.ExpectedWorkspace != "" && t.BindingSnapshot.ExpectedWorkspace != workspace) ||
+		current != "" && current != workspace {
+		return ErrRecoveryBindingChanged
+	}
+	return nil
 }
 
 // A legacy task adopts the current binding once. Subsequent checks compare
@@ -78,6 +133,14 @@ func proveRecoveryBinding(ctx context.Context, db recoveryBindingReader, t Accou
 // ValidateRecoveryBinding freezes the currently verified target in the same
 // transaction that rechecks task identity, lifecycle and credential version.
 func (s *Store) ValidateRecoveryBinding(ctx context.Context, task AccountRecoveryTask, seen Sub2Import, observedOperation ...string) error {
+	return s.validateRecoveryBinding(ctx, task, seen, nil, observedOperation...)
+}
+
+func (s *Store) ValidateRecoveryBindingDetail(ctx context.Context, task AccountRecoveryTask, seen Sub2Import, workspace, operation string) error {
+	return s.validateRecoveryBinding(ctx, task, seen, &workspace, operation)
+}
+
+func (s *Store) validateRecoveryBinding(ctx context.Context, task AccountRecoveryTask, seen Sub2Import, observedWorkspace *string, observedOperation ...string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -141,6 +204,17 @@ func (s *Store) ValidateRecoveryBinding(ctx context.Context, task AccountRecover
 		snap := recoveryBindingSnapshot(b)
 		current.BindingSnapshot = &snap
 	}
+	target, err := inspectionTaskWorkspace(ctx, tx, b)
+	if err != nil {
+		return err
+	}
+	if target != "" && current.BindingSnapshot.ExpectedWorkspace == "" {
+		current.BindingSnapshot.ExpectedWorkspace = target
+		changed = true
+	}
+	if frozen := current.BindingSnapshot.ExpectedWorkspace; frozen != "" && (target != "" && target != frozen || observedWorkspace != nil && *observedWorkspace != frozen) {
+		return ErrRecoveryBindingChanged
+	}
 	if len(observedOperation) > 0 {
 		if current.BindingSnapshot.RemoteOperation == nil {
 			current.BindingSnapshot.RemoteOperation = &observedOperation[0]
@@ -195,12 +269,48 @@ func (s *Store) StartRecoveryApply(ctx context.Context, task AccountRecoveryTask
 	if err := proveRecoveryBinding(ctx, tx, persisted, current); err != nil {
 		return false, err
 	}
+	scope, err := inspectionTaskWorkspace(ctx, tx, current)
+	if err != nil {
+		return false, err
+	}
+	if scope != "" && scope != persisted.BindingSnapshot.ExpectedWorkspace {
+		return false, ErrRecoveryBindingChanged
+	}
 	var count int
 	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM sub2_imports WHERE destination_key=? AND sub2_account_id=? AND state='imported'", current.DestinationKey, current.Sub2AccountID).Scan(&count); err != nil {
 		return false, err
 	}
 	if count != 1 {
 		return false, ErrRecoveryBindingChanged
+	}
+	allowed, managed, err := inspectionBindingActionAllowed(ctx, tx, current)
+	if err != nil {
+		return false, err
+	}
+	if !allowed {
+		return false, ErrInspectionStale
+	}
+	if managed {
+		// The observation and the one permitted dispatch must become durable together.
+		// An archived, replaced or independently owned finding cannot receive this write.
+		var findingID int64
+		err = tx.QueryRowContext(ctx, `UPDATE sub2_inspection_findings SET operation_state='unknown',owner_task_id=?1
+			WHERE current=1 AND destination=?2 AND remote_id=?3 AND account_id=?4 AND binding_id=?5 AND operation=?6
+			AND binding_version=?7 AND linked_marker IS ?8 AND target_workspace=?9 AND target_workspace<>''
+			AND source_version=?10 AND category IN ('plus','normal') AND independent=0 AND operation_state=''
+			AND owner_task_id IN (0,?1) AND state IN ('observed','pending','retry_wait')
+			AND NOT EXISTS(SELECT 1 FROM recovery_settings WHERE id=1 AND enabled=0) RETURNING id`,
+			task.ID, current.DestinationKey, current.Sub2AccountID, current.AccountID, current.ID, current.OperationID,
+			current.CredentialVersion, current.LinkedRemoteOperation, scope, task.SourceCredentialAttemptID).Scan(&findingID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrInspectionStale
+		}
+		if err != nil {
+			return false, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE account_recovery_tasks SET binding_snapshot=json_set(binding_snapshot,'$.inspection_apply_finding_id',?) WHERE id=?`, findingID, task.ID); err != nil {
+			return false, err
+		}
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE account_recovery_tasks SET apply_dispatched_version=? WHERE id=? AND state='applying_credentials' AND result_credential_attempt_id=? AND COALESCE(apply_dispatched_version,0)<>? AND result_credential_attempt_id=(SELECT MAX(id) FROM login_attempts WHERE account_id=account_recovery_tasks.account_id AND status='success')`, task.ResultCredentialAttemptID, task.ID, task.ResultCredentialAttemptID, task.ResultCredentialAttemptID)
 	if err != nil {

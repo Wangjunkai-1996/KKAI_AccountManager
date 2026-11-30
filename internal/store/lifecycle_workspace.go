@@ -50,7 +50,7 @@ func (s *Store) migrateWorkspaceEvidence(ctx context.Context) error {
 	// A pending row with no personal terminal grant cannot authorize deletion.
 	// Free and discarded accounts use their own independent cleanup grants.
 	_, err = tx.ExecContext(ctx, `UPDATE sub2_imports AS i SET state='cleanup_quarantined',last_error='旧工作区清理授权已隔离'
-        WHERE i.state='cleanup_pending' AND COALESCE((`+officialCleanupGrant+`),0)=0
+        WHERE i.state='cleanup_pending' AND COALESCE((`+officialCleanupGrant+`),0)=0 AND NOT (`+retirementHasIntent+`)
         AND EXISTS(SELECT 1 FROM accounts a WHERE a.id=i.account_id AND a.sub2_policy NOT IN ('free_local','discarded'))`)
 	if err != nil {
 		return err

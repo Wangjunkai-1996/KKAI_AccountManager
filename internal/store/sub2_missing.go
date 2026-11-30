@@ -109,6 +109,9 @@ func (s *Store) markSub2AccountMissing(ctx context.Context, binding Sub2Import, 
 	if err := retireSub2WorkTx(ctx, tx, binding); err != nil {
 		return err
 	}
+	if err := finishInspectionRetirementTx(ctx, tx, binding); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

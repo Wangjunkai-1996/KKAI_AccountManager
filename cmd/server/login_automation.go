@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/login"
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
@@ -48,6 +49,19 @@ func (s *sub2RecoveryService) loginAutomationFailure(ctx context.Context, accoun
 
 // Shared checkpoint for queued work, pre-login and pre-write decisions.
 func (s *sub2RecoveryService) automationFailure(ctx context.Context, accountID int64) (*recoveryOperationError, error) {
+	binding, err := s.store.GetSub2Import(ctx, s.sub2.destinationKey, accountID)
+	if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
+		return nil, err
+	}
+	if err == nil {
+		if err := s.inspectionBindingGate(ctx, binding); err != nil {
+			var failure *recoveryOperationError
+			if errors.As(err, &failure) {
+				return failure, nil
+			}
+			return nil, err
+		}
+	}
 	missing, err := s.store.Sub2AccountMissing(ctx, s.sub2.destinationKey, accountID)
 	if err != nil {
 		return nil, err

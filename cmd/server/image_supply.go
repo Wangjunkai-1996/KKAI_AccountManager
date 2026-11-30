@@ -168,7 +168,7 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	}
 	proxy, err := s.sub2.imageLoginProxy(ctx, account, credentials.Proxy, s.checkProxy)
 	if err != nil {
-		s.loginFailure(task, err, classifyRecoveryLoginError(err).Code)
+		s.loginFailure(task, err, classifyRecoveryLoginError(err).Code, "")
 		return
 	}
 	if err = s.store.CheckImageTask(ctx, task); err != nil {
@@ -180,7 +180,7 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	release()
 	release = func() {}
 	if loginErr != nil {
-		s.loginFailure(task, loginErr, login.DescribeError(loginErr).Code)
+		s.loginFailure(task, loginErr, login.DescribeError(loginErr).Code, credentials.Email)
 		return
 	}
 	if result == nil || result.AccessToken == "" || result.RefreshToken == "" {
@@ -195,10 +195,23 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	}
 }
 
-func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, code string) {
-	state, reason, next := confirmationFailure(failure, task.Attempts)
+func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, code, submittedEmail string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	s.storageError(s.store.RecordImageLoginFailure(ctx, task, code))
+	info := login.DescribeError(failure)
+	if err := s.store.RecordImageLoginFailure(ctx, task, store.Failure{Stage: info.Stage, Code: code, HTTPStatus: info.HTTPStatus}); err != nil {
+		cancel()
+		s.taskError(task, err)
+		return
+	}
+	if terminal, httpStatus, ok := login.WebImageTerminal(failure, submittedEmail); ok {
+		err := s.store.RetireImageLoginAccount(ctx, task, submittedEmail, terminal, httpStatus)
+		cancel()
+		if err != nil {
+			s.taskError(task, err)
+		}
+		return
+	}
+	state, reason, next := confirmationFailure(failure, task.Attempts)
 	cancel()
 	if state == store.PlanRequiresAction || task.Attempts >= 2 {
 		s.settle(task, "review_required", reason, 0)

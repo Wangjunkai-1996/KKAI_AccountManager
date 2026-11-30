@@ -206,6 +206,10 @@ func Open(dbPath, keyPath string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err = s.migrateSub2Inspection(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("initialize inventory: %w", err)
+	}
 	if err = s.migrateAccountChecks(); err != nil {
 		db.Close()
 		return nil, err
@@ -1450,14 +1454,18 @@ func (s *Store) finishAttemptTx(ctx context.Context, tx *sql.Tx, id int64, succe
 		if isOfficialLifecycleStatus(status) {
 			policyValue = Sub2PolicyOfficialUnavailable
 		} else if !failure.Retryable && isDiscardedLoginFailure(failure.Code, failure.Stage, failure.HTTPStatus) {
-			var superseded bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM login_attempts WHERE account_id=? AND status='success' AND id>?)`, accountID, id).Scan(&superseded); err != nil {
+			var superseded, automaticReview bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM login_attempts newer
+				WHERE newer.account_id=f.account_id AND newer.status='success' AND newer.id>f.id),`+automaticPlanReviewAttempt+`
+				FROM login_attempts f WHERE f.id=?`, id).Scan(&superseded, &automaticReview); err != nil {
 				return err
 			}
 			if superseded {
 				return ErrAccountRecoveryVersionChanged
 			}
-			status, policyValue, source = "discarded", Sub2PolicyDiscarded, "login_discarded"
+			if !automaticReview {
+				status, policyValue, source = "discarded", Sub2PolicyDiscarded, "login_discarded"
+			}
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET status=?,sub2_policy=?,last_error_code=?,last_error=?,last_http_status=?,updated_at=? WHERE id=?`, status, policyValue, failure.Code, failure.Message, failure.HTTPStatus, now, accountID); err != nil {
 			return err

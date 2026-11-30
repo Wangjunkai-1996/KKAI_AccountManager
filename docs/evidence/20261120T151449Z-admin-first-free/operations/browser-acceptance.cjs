@@ -1,0 +1,40 @@
+const fs = require('node:fs/promises');
+const assert = require('node:assert/strict');
+const {chromium}=require('/Users/tokk/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+(async()=>{
+ const browser=await chromium.launch({headless:true});
+ try {
+  const context=await browser.newContext();
+  const page=await context.newPage();
+  const errors=[];
+  page.on('pageerror', e=>errors.push(e.name));
+  await page.goto('https://auth.kkrich.ltd/');
+  await page.waitForURL('https://auth.kkrich.ltd/login');
+  assert.equal(await page.locator('#username').getAttribute('autocomplete'),'username');
+  assert.equal(await page.locator('#password').getAttribute('autocomplete'),'current-password');
+  const text=await fs.readFile('/Users/tokk/Desktop/KKAI_AUTH/data/sys1-admin-login-20261120.txt','utf8');
+  const password=text.match(/^密码[：:]\s*(.+)$/m)?.[1];
+  assert.ok(password,'credential file format');
+  await page.locator('#username').fill('admin');
+  await page.locator('#password').fill(password);
+  await page.getByRole('button',{name:'登录',exact:true}).click();
+  await page.waitForURL('https://auth.kkrich.ltd/');
+  const historyStatus=await page.evaluate(async()=>{const r=await fetch('/api/history?limit=1',{signal:AbortSignal.timeout(20000)}); const status=r.status; await r.body.cancel(); return status;});
+  assert.equal(historyStatus,200);
+  const cookie=(await context.cookies()).find(c=>c.name==='__Host-kkai_auth');
+  assert.ok(cookie?.secure && cookie.httpOnly && cookie.sameSite==='Strict');
+  await page.locator('#deliveryOptionsBtn').click();
+  await page.locator('#deliveryOptionsDialog').waitFor({state:'visible'});
+  const selected=await page.locator('#deliveryFingerprintMode').inputValue();
+  const options=await page.locator('#deliveryFingerprintMode option').evaluateAll(nodes=>nodes.map(n=>({value:n.value,label:n.textContent})));
+  assert.equal(selected,'device');
+  assert.deepEqual(options.map(o=>o.value).sort(),['device','full','off','session']);
+  await page.locator('#deliveryOptionsCancel').click();
+  assert.deepEqual(errors,[]);
+  const result={verified_at:new Date().toISOString(),url:page.url(),native_login:true,autocomplete:true,history_status:historyStatus,cookie:{name:cookie.name,secure:cookie.secure,httpOnly:cookie.httpOnly,sameSite:cookie.sameSite,path:cookie.path},fingerprint_default:selected,fingerprint_options:options,page_errors:errors,production_settings_modified:false,password_manager_save_not_automated:true};
+  const dest='/Users/tokk/Desktop/KKAI_AUTH/docs/evidence/20261120T151449Z-admin-first-free';
+  await fs.mkdir(dest,{recursive:true});
+  await fs.writeFile(dest+'/BROWSER_LOGIN.json',JSON.stringify(result,null,2)+'\n');
+  console.log(JSON.stringify(result));
+ } finally {await browser.close();}
+})().catch(e=>{console.error('Browser acceptance failed: '+e.name);process.exitCode=1;});

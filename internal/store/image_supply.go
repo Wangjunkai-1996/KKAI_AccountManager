@@ -181,11 +181,11 @@ func (s *Store) SetImageSupplyEnabled(ctx context.Context, enabled bool, expecte
 	if err != nil {
 		return cfg.public(), err
 	}
-	if cfg.Enabled == enabled {
-		return cfg.public(), nil
-	}
 	if cfg.Revision != expected {
 		return cfg.public(), ErrImageStale
+	}
+	if cfg.Enabled == enabled {
+		return cfg.public(), nil
 	}
 	if enabled && !cfg.Configured {
 		return cfg.public(), ErrImageUnconfigured
@@ -193,6 +193,12 @@ func (s *Store) SetImageSupplyEnabled(ctx context.Context, enabled bool, expecte
 	cfg.Enabled = enabled
 	cfg.Revision++
 	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
+		return cfg.public(), err
+	}
+	if err = s.enqueueAvailableImageAccountsTx(ctx, tx, cfg); err != nil {
+		return cfg.public(), err
+	}
+	if err = s.enqueueImageAccountReviewsTx(ctx, tx, cfg); err != nil {
 		return cfg.public(), err
 	}
 	return cfg.public(), tx.Commit()
@@ -207,12 +213,9 @@ func imageBreakerCode(reason string) bool {
 	}
 }
 
-// RecordImageLoginFailure aggregates only integration-level login failures;
-// ordinary password, OTP, and upstream account failures never open the breaker.
-func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, reason string) error {
-	if !imageBreakerCode(reason) {
-		return nil
-	}
+// Keep fixed failure evidence before reducing it to a retry classification.
+// Only integration failures contribute to the shared login breaker.
+func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, failure Failure) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -221,13 +224,34 @@ func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, rea
 	if err = s.checkImageTaskTx(ctx, tx, task, false); err != nil {
 		return err
 	}
+	var email string
+	var attempts int
+	if err = tx.QueryRowContext(ctx, `SELECT a.email,t.attempts FROM image_tasks t JOIN accounts a ON a.id=? WHERE t.id=?`, task.AccountID, task.ID).Scan(&email, &attempts); err != nil {
+		return err
+	}
+	code, stage := failure.Code, failure.Stage
+	if len(code) > 64 || !imageRequestKey.MatchString(code) {
+		code = "login_failed"
+	}
+	if len(stage) > 64 || !imageRequestKey.MatchString(stage) {
+		stage = "unknown"
+	}
+	if err = recordLifecycleEventTx(ctx, tx, LifecycleEvent{AccountID: task.AccountID, Email: email,
+		Source: "image_login_failure", Status: stage, Code: code, HTTPStatus: failure.HTTPStatus,
+		Reason: "个人生图网页登录失败", DedupeKey: fmt.Sprintf("image-login-failure:%s:%d", task.OperationID, attempts)}); err != nil {
+		return err
+	}
+	reason := failure.Code
+	if !imageBreakerCode(reason) {
+		return tx.Commit()
+	}
 	cfg, err := s.imageSettings(ctx, tx)
 	if err != nil {
 		return err
 	}
 	reason = strings.ToLower(strings.TrimSpace(reason))
 	if cfg.BreakerOpened != nil {
-		return nil
+		return tx.Commit()
 	}
 	now := time.Now().UTC()
 	if cfg.BreakerReason != reason || cfg.BreakerWindow == nil || now.Sub(*cfg.BreakerWindow) > 10*time.Minute {
@@ -235,7 +259,7 @@ func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, rea
 	}
 	for _, accountID := range cfg.BreakerAccounts {
 		if accountID == task.AccountID {
-			return nil
+			return tx.Commit()
 		}
 	}
 	cfg.BreakerAccounts = append(cfg.BreakerAccounts, task.AccountID)
@@ -272,7 +296,55 @@ func (s *Store) SetImageSupplyStatus(ctx context.Context, pausedReason string, c
 	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
 		return err
 	}
+	if checkedAt != nil {
+		if err = s.enqueueAvailableImageAccountsTx(ctx, tx, cfg); err != nil {
+			return err
+		}
+		if err = s.enqueueImageAccountReviewsTx(ctx, tx, cfg); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// Reuse the Free list's current availability evidence to enroll existing
+// accounts. Only unbound accounts are considered so active work and explicit
+// pause/remove decisions survive repeated synchronization.
+func (s *Store) enqueueAvailableImageAccountsTx(ctx context.Context, tx *sql.Tx, cfg imageConfig) error {
+	if !cfg.Configured || !cfg.Enabled || imagePausedReason(cfg) != "" {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, freeAccountQuery+` WHERE cur.observed='free'
+ AND NOT EXISTS(SELECT 1 FROM image_bindings b WHERE b.auth_account_id=a.id AND b.source_instance=?3 AND b.target_instance=?4)`,
+		"", 0, cfg.Source, cfg.Target)
+	if err != nil {
+		return err
+	}
+	var accounts []FreeAccountRow
+	now := time.Now().UTC()
+	for rows.Next() {
+		row, _, err := readFreeObservation(rows, now)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		if row.Eligibility == "available" && row.HasLoginCredentials {
+			accounts = append(accounts, row)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	for _, account := range accounts {
+		if err = s.reconcileImagePlanTx(ctx, tx, account.AccountID, account.CredentialVersion); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type ImageCredentials struct {
@@ -351,27 +423,21 @@ func imageBindingFor(ctx context.Context, q imageQuerier, cfg imageConfig, aid i
 type imageSource struct {
 	Email, Status, Policy, Plan string
 	Version                     int64
-	HasLogin, PreviousPaid      bool
+	HasLogin                    bool
 }
 
 const imageCurrentPlan = `CASE WHEN observation_source IN ('oauth_login','token_refresh') THEN lower(trim(coalesce(plan_type,''))) ELSE '' END`
 const imagePlanPrefix = `WITH plan_versions AS (SELECT id,account_id,` + imageCurrentPlan + ` AS plan FROM login_attempts WHERE status='success') `
 
-func imageSourceFor(ctx context.Context, q imageQuerier, accountID int64, latestNonFree bool) (imageSource, error) {
+func imageSourceFor(ctx context.Context, q imageQuerier, accountID int64) (imageSource, error) {
 	var a imageSource
-	var prior string
-	query := imagePlanPrefix + `SELECT a.email,a.status,a.sub2_policy,COALESCE(cur.id,0),COALESCE(cur.plan,''),length(a.password_cipher)>0,
- COALESCE((SELECT prev.plan FROM plan_versions prev WHERE prev.account_id=a.id AND prev.id<cur.id AND prev.plan<>''`
-	if latestNonFree {
-		query += ` AND prev.plan<>'free'`
-	}
-	query += ` ORDER BY prev.id DESC LIMIT 1),'') FROM accounts a LEFT JOIN plan_versions cur
+	query := imagePlanPrefix + `SELECT a.email,a.status,a.sub2_policy,COALESCE(cur.id,0),COALESCE(cur.plan,''),length(a.password_cipher)>0
+ FROM accounts a LEFT JOIN plan_versions cur
  ON cur.id=(SELECT MAX(id) FROM plan_versions WHERE account_id=a.id) WHERE a.id=?`
-	err := q.QueryRowContext(ctx, query, accountID).Scan(&a.Email, &a.Status, &a.Policy, &a.Version, &a.Plan, &a.HasLogin, &prior)
+	err := q.QueryRowContext(ctx, query, accountID).Scan(&a.Email, &a.Status, &a.Policy, &a.Version, &a.Plan, &a.HasLogin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, nil
 	}
-	a.PreviousPaid = isSub2PaidPlan(prior)
 	return a, err
 }
 
@@ -452,7 +518,7 @@ func (s *Store) reconcileImagePlanTx(ctx context.Context, tx *sql.Tx, accountID,
 	if err != nil || cfg.Source == "" {
 		return err
 	}
-	a, err := imageSourceFor(ctx, tx, accountID, false)
+	a, err := imageSourceFor(ctx, tx, accountID)
 	if err != nil || a.Version != version {
 		return err
 	}
@@ -461,7 +527,7 @@ func (s *Store) reconcileImagePlanTx(ctx context.Context, tx *sql.Tx, accountID,
 		return err
 	}
 	if b.ID == 0 {
-		if !a.eligible() || !a.PreviousPaid {
+		if !a.eligible() {
 			return nil
 		}
 		b, err = makeImageBinding(ctx, tx, cfg, accountID)
@@ -474,11 +540,31 @@ func (s *Store) reconcileImagePlanTx(ctx context.Context, tx *sql.Tx, accountID,
 	if b.Permanent || b.TerminalBlocked || b.IntentReason == "operator_remove" || b.IntentReason == "operator_pause" {
 		return nil
 	}
+	// A normal AUTH review may produce this new source version itself. Resume
+	// only the exact image review that owns that attempt, never an unrelated
+	// manual login or a stale result from a superseded image intent.
+	var reviewed bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM image_tasks t
+ JOIN plan_confirmation_batches batch ON batch.request_key=printf('image-%d-%d',t.id,t.source_auth_version)
+	JOIN plan_confirmation_items review_item ON review_item.batch_id=batch.id AND review_item.account_id=?1
+	JOIN plan_confirmation_items item ON item.id=CASE WHEN review_item.disposition='already_running'
+	 THEN review_item.owner_item_id ELSE review_item.id END AND item.account_id=?1
+ JOIN login_attempts attempt ON attempt.id=item.attempt_id AND attempt.plan_confirmation_item_id=item.id
+ WHERE t.binding_id=?2 AND t.managed_revision=?3 AND t.phase='review' AND t.state IN `+imageWorkStates+`
+	AND t.source_auth_version=?4 AND review_item.source_version=?4 AND item.source_version=?4 AND item.state='running'
+	AND attempt.id=?5 AND attempt.status='success')`,
+		accountID, b.ID, b.ManagedRevision, b.SourceVersion, version).Scan(&reviewed); err != nil {
+		return err
+	}
+	if reviewed && a.eligible() && b.DesiredState == "active" {
+		_, _, err = enqueueImageTaskTx(ctx, tx, b, imageIntent{Desired: "active", Reason: "reauthorize", Version: version, Automatic: true})
+		return err
+	}
 	intent := imageIntent{Version: version, Automatic: true}
 	switch {
 	case a.Plan == "free" && a.eligible() && b.IntentReason == "plan_unconfirmed" && cfg.Enabled && imagePausedReason(cfg) == "" && b.ReviewStreak < 2:
 		intent.Desired, intent.Reason = "active", "resume"
-	case a.Plan == "free" && a.eligible() && b.IntentReason == "plan_paid" && a.PreviousPaid:
+	case a.Plan == "free" && a.eligible() && b.IntentReason == "plan_paid":
 		intent.Desired, intent.Reason = "active", "enroll"
 	case isSub2PaidPlan(a.Plan) && b.DesiredState != "removed":
 		intent.Desired, intent.Reason = "removed", "plan_paid"
@@ -680,12 +766,10 @@ func imageActions(cfg imageConfig, a imageSource, b imageBinding, backfill bool)
 	}
 	if b.ID == 0 {
 		if a.eligible() {
-			if backfill && a.PreviousPaid {
+			if backfill {
 				return append(actions, "backfill")
 			}
-			if !backfill {
-				return append(actions, "enroll")
-			}
+			return append(actions, "enroll")
 		}
 		return actions
 	}
@@ -714,7 +798,7 @@ func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid in
 	if err != nil {
 		return row, err
 	}
-	a, err := imageSourceFor(ctx, q, aid, backfill)
+	a, err := imageSourceFor(ctx, q, aid)
 	if err != nil {
 		return row, err
 	}
@@ -976,7 +1060,7 @@ func (s *Store) ApplyImageSupplyAction(ctx context.Context, req ImageSupplyActio
 		if err != nil {
 			return receipt, false, err
 		}
-		a, err := imageSourceFor(ctx, tx, req.AccountID, req.Action == "backfill")
+		a, err := imageSourceFor(ctx, tx, req.AccountID)
 		if err != nil {
 			return receipt, false, err
 		}
@@ -1134,7 +1218,7 @@ func (s *Store) checkImageTaskTx(ctx context.Context, tx *sql.Tx, task ImageTask
 	if task.DesiredState != "active" {
 		return nil
 	}
-	a, err := imageSourceFor(ctx, tx, task.AccountID, false)
+	a, err := imageSourceFor(ctx, tx, task.AccountID)
 	if err != nil {
 		return err
 	}
@@ -1211,7 +1295,7 @@ func (s *Store) SaveImageLoginResult(ctx context.Context, task ImageTask, creden
 	if err = s.checkImageTaskTx(ctx, tx, task, false); err != nil {
 		return err
 	}
-	a, err := imageSourceFor(ctx, tx, task.AccountID, false)
+	a, err := imageSourceFor(ctx, tx, task.AccountID)
 	if err != nil {
 		return err
 	}
@@ -1298,7 +1382,69 @@ func (s *Store) SettleImageTask(ctx context.Context, task ImageTask, state, reas
 			return err
 		}
 	}
+	if state == "review_required" && reason == "account_unavailable" && task.Phase == "login" && !task.Sent {
+		cfg, err := s.imageSettings(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err = s.enqueueImageAccountReviewsTx(ctx, tx, cfg); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// Upgrade old unresolved Web logins, including pre-upgrade failures. A binding
+// gets one normal AUTH review until it has actually become usable again.
+func (s *Store) enqueueImageAccountReviewsTx(ctx context.Context, tx *sql.Tx, cfg imageConfig) error {
+	if !cfg.Configured || !cfg.Enabled || imagePausedReason(cfg) != "" {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT b.auth_account_id FROM image_bindings b
+ JOIN image_tasks t ON t.binding_id=b.id AND t.managed_revision=b.managed_revision
+ WHERE b.source_instance=? AND b.target_instance=? AND b.desired_state='active'
+ AND b.permanent=0 AND b.terminal_blocked=0 AND b.review_streak=0
+ AND b.state='review_required' AND b.reason='account_unavailable'
+ AND b.intent_reason NOT IN ('operator_pause','operator_remove')
+ AND t.phase='login' AND t.state='review_required' AND t.sent=0 AND t.attempts>0
+ AND t.source_auth_version=b.source_auth_version`, cfg.Source, cfg.Target)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		b, err := imageBindingFor(ctx, tx, cfg, id)
+		if err != nil {
+			return err
+		}
+		a, err := imageSourceFor(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !a.eligible() || a.Version != b.SourceVersion {
+			continue
+		}
+		// This is local failure evidence, not a new remote observation.
+		if err = s.enqueueImageReviewTx(ctx, tx, b, a, "", "account_confirmation_required"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func imageAuthInvalid(ob *ImageObservation, webUser string) bool {
@@ -1367,8 +1513,8 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 		}
 		webUser = strings.TrimSpace(*row.WebUserID)
 	}
-	row.mergeUsage(b.Remote)
 	now := time.Now().UnixMilli()
+	row.mergeUsage(b.Remote)
 	raw, err := json.Marshal(row)
 	if err != nil {
 		return err
@@ -1383,7 +1529,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 	if activeObservation && row.TerminalBlocked && row.State == "removed" && ob.Kind == "official_terminal" && b.WebUserID != "" && ob.ObservedWebUserID != nil &&
 		strings.TrimSpace(*ob.ObservedWebUserID) == strings.TrimSpace(b.WebUserID) && ob.SourceEndpoint != nil && (*ob.SourceEndpoint == "web_me" || *ob.SourceEndpoint == "web_accounts") &&
 		(ob.Code == "account_deleted" || ob.Code == "account_deactivated") && ob.ID != b.ObservationID {
-		a, err := imageSourceFor(ctx, tx, row.AccountID, false)
+		a, err := imageSourceFor(ctx, tx, row.AccountID)
 		if err != nil {
 			return err
 		}
@@ -1460,7 +1606,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 	}
 	if confirmedInvalid && !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && row.State == "reauth_required" &&
 		b.ManagedRevision == row.ActiveRevision && row.AcceptedRevision == row.ActiveRevision {
-		a, err := imageSourceFor(ctx, tx, row.AccountID, false)
+		a, err := imageSourceFor(ctx, tx, row.AccountID)
 		if err != nil {
 			return err
 		}
@@ -1484,7 +1630,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 		ob.CredentialRevision == row.CredentialRevision {
 		switch ob.Kind {
 		case "workspace_issue", "plan_unconfirmed", "plan_paid", "identity_conflict":
-			a, err := imageSourceFor(ctx, tx, row.AccountID, false)
+			a, err := imageSourceFor(ctx, tx, row.AccountID)
 			if err != nil {
 				return err
 			}
@@ -1502,7 +1648,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 func (s *Store) enqueueImageReviewTx(ctx context.Context, tx *sql.Tx, b imageBinding, a imageSource, id, reason string) error {
 	now := time.Now().UnixMilli()
 	if _, err := tx.ExecContext(ctx, `UPDATE image_bindings SET state='review_required',reason=?,review_streak=review_streak+1,
- observation_id=?,updated_at=?,control_revision=control_revision+1 WHERE id=?`, reason, id, now, b.ID); err != nil {
+		observation_id=CASE WHEN ?<>'' THEN ? ELSE observation_id END,updated_at=?,control_revision=control_revision+1 WHERE id=?`, reason, id, id, now, b.ID); err != nil {
 		return err
 	}
 	if b.ReviewStreak > 0 {
@@ -1535,7 +1681,29 @@ func (s *Store) CreateImagePlanConfirmation(ctx context.Context, task ImageTask)
 	if batch.State == "active" || batch.State == "stopping" {
 		return true, nil
 	}
-	err = s.SettleImageTask(ctx, task, "review_required", "plan_review_completed", nil)
+	reason := "plan_review_completed"
+	for _, item := range batch.Items {
+		if item.AccountID == task.AccountID && item.OwnerBatchID != nil {
+			owner, err := s.GetPlanConfirmation(ctx, *item.OwnerBatchID)
+			if err != nil {
+				return false, err
+			}
+			for _, result := range owner.Items {
+				if result.AccountID != task.AccountID || result.SourceVersion != task.SourceVersion {
+					continue
+				}
+				if planConfirmationActive(result.State) {
+					return true, nil
+				}
+				item = result
+				break
+			}
+		}
+		if item.AccountID == task.AccountID && item.ReasonCode != nil && *item.ReasonCode != "" {
+			reason = *item.ReasonCode
+		}
+	}
+	err = s.SettleImageTask(ctx, task, "review_required", reason, nil)
 	if errors.Is(err, ErrImageStale) {
 		return false, nil
 	}

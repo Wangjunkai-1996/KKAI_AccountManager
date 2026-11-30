@@ -471,7 +471,7 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 			return result, nil
 		}
 		if retries == 3 {
-			result.PlanRetryMessage = "已重新登录 3 次，仍为 Free，仅保留在 AUTH"
+			result.PlanRetryMessage = "已重新登录 3 次，仍为 Free；可用后按供应设置自动接入生图号池"
 			return result, nil
 		}
 		if err := waitFirstFreeRetry(ctx, retries+1); err != nil {

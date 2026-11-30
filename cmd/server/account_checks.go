@@ -176,6 +176,28 @@ func (s *accountCheckService) process(work *store.AccountCheckWork) {
 			return
 		}
 	}
+	if recovery := accountRecoveryService; accountID > 0 && recovery != nil && recovery.configured() &&
+		(batch.DestinationKey == "" || batch.DestinationKey == recovery.sub2.destinationKey) {
+		automatic, err := s.store.AutomaticRecoveryCheck(ctx, batch.ID)
+		if err != nil {
+			s.pause(err)
+			return
+		}
+		if automatic {
+			binding, err := s.store.GetSub2Import(ctx, recovery.sub2.destinationKey, accountID)
+			if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
+				s.pause(err)
+				return
+			}
+			if err == nil {
+				err = recovery.inspectionBindingGate(ctx, binding)
+				if err != nil {
+					s.finish(work.Check.ID, accountID, store.AccountCheckResult{Canceled: true})
+					return
+				}
+			}
+		}
+	}
 	if work.PrecheckResult != nil {
 		s.finish(work.Check.ID, accountID, *work.PrecheckResult)
 		return

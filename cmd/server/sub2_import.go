@@ -1622,9 +1622,6 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 	if s == nil || !s.configured() || lease == nil || accountID <= 0 {
 		return nil
 	}
-	if expectedCredentialAttemptID <= 0 {
-		return store.ErrAccountRecoveryVersionChanged
-	}
 	task, err := s.store.GetSub2Import(ctx, s.destinationKey, accountID)
 	if errors.Is(err, store.ErrSub2ImportNotFound) && len(frozen) == 0 {
 		return nil
@@ -1648,26 +1645,45 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 	if err != nil {
 		return err
 	}
+	intent, err := s.store.InspectionRetirementForBinding(ctx, task)
+	if err != nil {
+		return err
+	}
 	var checkEvidence func(context.Context, store.Sub2Import) (bool, error)
-	free := account.IsFreeLocal() && !account.IsTerminalUnavailable()
-	switch {
-	case free:
-		checkEvidence = s.store.HasFreeSub2CleanupEvidence
-	case account.IsOfficialUnavailable():
-		checkEvidence = s.store.HasOfficialSub2CleanupEvidence
-	case account.IsTerminalUnavailable():
-		checkEvidence = s.store.HasDiscardedSub2CleanupEvidence
-	default:
-		return store.ErrAccountRecoveryStale
+	var workspace string
+	if intent != nil {
+		if intent.NextAt > time.Now().UnixMilli() && intent.Phase == "pending" {
+			return store.ErrInspectionRetirementDeferred
+		}
+		workspace = intent.Workspace
+		checkEvidence = func(ctx context.Context, b store.Sub2Import) (bool, error) {
+			current, err := s.store.InspectionRetirementForBinding(ctx, b)
+			return current != nil && current.EventID == intent.EventID, err
+		}
+	} else {
+		if expectedCredentialAttemptID <= 0 {
+			return store.ErrAccountRecoveryVersionChanged
+		}
+		free := account.IsFreeLocal() && !account.IsTerminalUnavailable()
+		switch {
+		case free:
+			checkEvidence = s.store.HasFreeSub2CleanupEvidence
+		case account.IsOfficialUnavailable():
+			checkEvidence = s.store.HasOfficialSub2CleanupEvidence
+		case account.IsTerminalUnavailable():
+			checkEvidence = s.store.HasDiscardedSub2CleanupEvidence
+		default:
+			return store.ErrAccountRecoveryStale
+		}
+		workspace, err = s.store.Sub2CleanupWorkspace(ctx, task, free)
+		if err != nil {
+			return err
+		}
 	}
 	if authorized, err := checkEvidence(ctx, task); err != nil {
 		return err
 	} else if !authorized {
 		return store.ErrAccountRecoveryStale
-	}
-	workspace, err := s.store.Sub2CleanupWorkspace(ctx, task, free)
-	if err != nil {
-		return err
 	}
 	path := "/admin/accounts/" + strconv.FormatInt(task.Sub2AccountID, 10)
 	var writeErr error
@@ -1693,11 +1709,20 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 		if lastPhase == "delete" {
 			return &recoveryOperationError{Code: "checkpoint_unconfirmed"}
 		}
+		if intent != nil && lastPhase == "" && intent.NextAt > time.Now().UnixMilli() {
+			return store.ErrInspectionRetirementDeferred
+		}
 		account.ChatGPTAccountID = workspace
 		extra, _ := detail["extra"].(map[string]any)
 		_, hasMarker := extra["kkai_auth_import"]
 		owned := matchesImportMarker(detail, task) || !hasMarker && strings.HasPrefix(task.OperationID, "linked-")
-		if detail["parent_account_id"] != nil || fmt.Sprint(extra["synthetic_ui_test"]) == "true" || workspace == "" || verifySub2AccountIdentity(detail, task.Sub2AccountID, accountID, account) != nil || !owned {
+		if intent != nil {
+			marker, ok := observedImportOperation(detail, accountID)
+			credentialIdentity, _ := detail["credentials"].(map[string]any)
+			currentWorkspace, _ := credentialIdentity["chatgpt_account_id"].(string)
+			owned = ok && marker == intent.RemoteOperation && currentWorkspace == intent.Workspace
+		}
+		if detail["parent_account_id"] != nil || fmt.Sprint(extra["synthetic_ui_test"]) == "true" || workspace == "" && intent == nil || verifySub2AccountIdentity(detail, task.Sub2AccountID, accountID, account) != nil || !owned {
 			return store.ErrAccountRecoveryStale
 		}
 		stamp, _ := detail["updated_at"].(string)
@@ -1722,6 +1747,11 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 			return store.ErrAccountRecoveryStale
 		}
 		if scheduled {
+			if intent != nil {
+				if err := s.store.DispatchInspectionRetirement(ctx, intent, task, "pause_dispatched"); err != nil {
+					return err
+				}
+			}
 			lastPhase = "pause"
 			var paused struct {
 				ID          int64     `json:"id"`
@@ -1737,6 +1767,11 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 			continue
 		}
 
+		if intent != nil && lastPhase == "pause" {
+			if err := s.store.InspectionPauseConfirmed(ctx, intent); err != nil {
+				return err
+			}
+		}
 		// The standard DELETE cascades to Spark shadows. Check the paged
 		// account list before deleting so retirement only targets the bound ID.
 		accounts, err := s.listOAuthAccounts(ctx)
@@ -1761,6 +1796,11 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 			return store.ErrAccountRecoveryStale
 		}
 		lastPhase = "delete"
+		if intent != nil {
+			if err := s.store.DispatchInspectionRetirement(ctx, intent, task, "delete_dispatched"); err != nil {
+				return err
+			}
+		}
 		writeErr = s.apiJSON(ctx, http.MethodDelete, path, nil, nil)
 	}
 }
@@ -1777,6 +1817,15 @@ func (s *sub2ImportService) markSub2CleanupPending(ctx context.Context, task sto
 		return
 	}
 	message := "Sub2 退役尚未确认，后台将自动复查"
+	if !errors.Is(err, store.ErrInspectionRetirementDeferred) {
+		failure := classifyRecoveryError(err)
+		reason := failure.Code
+		if errors.Is(err, store.ErrInspectionStale) || errors.Is(err, store.ErrAccountRecoveryStale) {
+			reason = "retirement_evidence_changed"
+		}
+		delay := max(30*time.Second, recoveryRetryAfterDuration(failure.RetryAfterSeconds))
+		_ = s.store.DeferInspectionRetirement(ctx, task, reason, time.Now().Add(delay))
+	}
 	if errors.Is(err, store.ErrAccountRecoveryStale) || errors.Is(err, store.ErrAccountRecoveryVersionChanged) {
 		message = "账号退役证据与当前 Sub2 绑定或版本不一致，后台将自动复查"
 	}

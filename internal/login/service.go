@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,6 +39,7 @@ var ErrAuthTransientNetwork = errors.New("访问 auth.openai.com 时出现临时
 // authRejectionError keeps callback/page errors without inventing an HTTP status.
 type authRejectionError struct {
 	Code, Message, Stage, UpstreamCode string
+	webImagePersonalResponse           bool
 }
 
 func (e *authRejectionError) Error() string {
@@ -45,14 +47,15 @@ func (e *authRejectionError) Error() string {
 }
 
 type authHTTPStatusError struct {
-	Status       int
-	StatusText   string
-	Path         string
-	Stage        string
-	UpstreamCode string
-	Message      string
-	Cause        error
-	RetryAfter   time.Duration
+	Status                   int
+	StatusText               string
+	webImagePersonalResponse bool
+	Path                     string
+	Stage                    string
+	UpstreamCode             string
+	Message                  string
+	Cause                    error
+	RetryAfter               time.Duration
 	// RetryAfterConsumed distinguishes an explicit Retry-After that was
 	// consumed while waiting on a browser challenge from an absent header.
 	// A consumed delay permits the next retry immediately.
@@ -522,7 +525,7 @@ func shouldTryLocalClash(proxy string, err error) bool {
 }
 
 // loginAttempt performs a single login attempt
-func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret string) (*LoginResult, error) {
+func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret string) (_ *LoginResult, attemptErr error) {
 	// 初始化 Playwright。无代理的有头模式连接到临时配置目录中的系统
 	// Chrome；代理/headless 仍使用 Playwright 启动路径。
 	emitProgress(ctx, "browser", "正在启动浏览器")
@@ -665,6 +668,18 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 	cloudflareChallengeCh := make(chan struct{}, 1)
 	authStatusCh := make(chan error, 4)
 	if profile == webImageOAuth {
+		var submittedUsername atomic.Bool
+		page.OnRequest(func(request playwright.Request) {
+			if request.Method() == http.MethodPost && request.URL() == webImageUsernameURL && request.Frame() == page.MainFrame() {
+				body, bodyErr := request.PostData()
+				submittedUsername.Store(bodyErr == nil && webImageUsernameMatches(body, email))
+			}
+		})
+		defer func() {
+			if submittedUsername.Load() {
+				attemptErr = bindWebImageTerminal(attemptErr, email)
+			}
+		}()
 		if err := captureWebImageCallback(page, callbackURLCh); err != nil {
 			return nil, err
 		}
@@ -1622,6 +1637,8 @@ func observeAuthResponses(page playwright.Page, challenges chan<- struct{}, stat
 			retryAfter, _ := response.HeaderValue("retry-after")
 			contentType, _ := response.HeaderValue("content-type")
 			err := &authHTTPStatusError{
+				webImagePersonalResponse: request.Method() == http.MethodPost && request.Frame() == page.MainFrame() &&
+					webImagePersonalAuthURL(response.URL()),
 				Status:     response.Status(),
 				StatusText: response.StatusText(),
 				Path:       requestPath,
@@ -1817,7 +1834,7 @@ func accountRejectionOnPage(page playwright.Page) error {
 	// 403, hidden script text, or another origin. No page body leaves this helper.
 	const message = "You do not have an account because it has been deleted or deactivated."
 	if strings.Contains(strings.ToLower(strings.Join(strings.Fields(body), " ")), strings.ToLower(message)) {
-		return &authRejectionError{Code: "account_unavailable", Message: message}
+		return &authRejectionError{Code: "account_unavailable", Message: message, webImagePersonalResponse: true}
 	}
 	return verificationPageRejection(page, u.Path)
 }

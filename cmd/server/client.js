@@ -141,6 +141,14 @@ const historyRefreshStatus = document.getElementById('historyRefreshStatus');
 const autoRecoveryToggle = document.getElementById('autoRecoveryToggle');
 const autoRecoveryStatus = document.getElementById('autoRecoveryStatus');
 const autoRecoveryDetail = document.getElementById('autoRecoveryDetail');
+const inspectionPanel = document.getElementById('inspectionPanel');
+const inspectionSummary = document.getElementById('inspectionSummary');
+const inspectionPageStatus = document.getElementById('inspectionPageStatus');
+const inspectionRows = document.getElementById('inspectionRows');
+const inspectionPrevious = document.getElementById('inspectionPrevious');
+const inspectionNext = document.getElementById('inspectionNext');
+let inspectionPage = 1;
+let inspectionRequest = 0;
 const historyAttention = document.getElementById('historyAttention');
 const historyAttentionSummary = document.getElementById('historyAttentionSummary');
 const historyAttentionList = document.getElementById('historyAttentionList');
@@ -412,6 +420,11 @@ function renderLoginConnectionSummary() {
 }
 
 refreshHistoryBtn.addEventListener('click', () => Promise.all([loadHistory(), loadRecoverySettings()]));
+inspectionPanel?.addEventListener('toggle', () => {
+    if (inspectionPanel.open) return loadInspectionRows(1);
+});
+inspectionPrevious?.addEventListener('click', () => loadInspectionRows(inspectionPage - 1));
+inspectionNext?.addEventListener('click', () => loadInspectionRows(inspectionPage + 1));
 autoRecoveryToggle?.addEventListener('change', () => updateRecoverySetting(Boolean(autoRecoveryToggle.checked)));
 autoDeliverToggle?.addEventListener('change', () => {
     autoDeliveryPreference = Boolean(autoDeliverToggle.checked);
@@ -882,13 +895,151 @@ function applyRecoverySettings(payload) {
     const settings = payload.settings || payload;
     const enabled = settings.auto_recovery_enabled ?? settings.autoRecoveryEnabled;
     if (typeof enabled !== 'boolean') throw new Error('恢复设置响应不完整，请刷新重试');
+    if (recoverySettings.inspection?.destination !== settings.inspection?.destination) inspectionPage = 1;
     recoverySettings = { ...settings, autoRecoveryEnabled: enabled };
     autoRecoveryToggle.checked = recoverySettings.autoRecoveryEnabled;
     renderRecoverySettings();
     historyRefreshAt = Math.min(historyRefreshAt || Infinity, Date.now() + historyRefreshDelay());
 }
 
+const inspectionLabels = {
+    pending: '等待自动处置', running: '正在处置', retry_wait: '等待重试', interaction: '需要认证操作',
+    terminal: '已确认不可恢复', unverified: '正在核实状态', verified: '付费恢复已验证', capability_unavailable: '等待用途重新分类',
+    official_unavailable: '官方不可用', discarded: '本地已退役', unknown: '待核实', plus: 'Plus', team: '原 Team',
+    observe: '仅观察', pilot: '单账号试点', category: '按类别处理', auto: '按当前用途自动处置', observed: '已观察',
+    free: '个人 Free', retire: '账号清退', personal_free: '当前个人 Free',
+    cleanup_queued: 'Sub2 清理已入队', cleanup_pending: '正在清理 Sub2',
+    cleaned: 'Sub2 清理完成', remote_missing: 'Sub2 已确认不存在',
+    ready: '可生图', quota_wait: '已接入，等待额度', reauth_required: '会话失效，等待重授权',
+    review_required: '正在核实个人账号', operator_pause: '按人工决定暂停', operator_remove: '按人工决定移除',
+    removed: '已移除', removing: '正在移除', paused: '已暂停', reauthorize: '正在重新授权',
+    detail_unavailable: '远端详情暂不可读', detail_identity_invalid: '远端详情身份不匹配',
+    status_changed: '读取期间远端状态变化', binding_read_failed: '绑定信息暂不可读',
+    remote_unmapped: '远端缺少本地绑定', binding_conflict: '多个绑定指向此远端账号',
+    binding_not_imported: '绑定未完成导入', account_unavailable: '本地账号暂不可读',
+    identity_conflict: '账号身份与绑定不一致', local_discarded: '已决定废弃',
+    workspace_unconfirmed: '工作区待核实', plan_read_failed: '套餐信息暂不可读',
+    target_authorization_unavailable: '目标工作区授权能力待验证', current_paid_workspace: '当前付费工作区一致',
+    normal_recovery: '现有恢复流程处理', workspace_or_plan_unconfirmed: '工作区或套餐待核实',
+    queued: '已入队', verification_pending: '等待延迟复检', requires_action: '需要处理',
+    write_unknown: '写入结果待核对', write_receipt_pending: '等待确认写入回执',
+    task_read_failed: '任务暂不可读', delayed_verification_pending: '等待两轮延迟复检',
+    recovery_result_unknown: '原恢复任务的结果待核对', recovery_canceled: '恢复已取消',
+    observation_changed: '观察期间绑定或凭据变化', scope_paused: '执行范围已暂停',
+    account_read_failed: '账号信息暂不可读', eligibility_changed: '资格证据已变化',
+    check_deferred: '凭据检测延期', check_queued: '凭据检测已入队',
+    check_read_failed: '检测结果暂不可读', recovery_deferred: '恢复延期', normal_recovery_queued: '普通恢复已入队',
+    purpose_confirmation_pending: '正在核实账号当前用途', purpose_confirmed: '账号用途已核实，正在分流',
+    purpose_confirmation_deferred: '用途核实暂缓', purpose_confirmation_read_failed: '用途核实结果暂不可读',
+    purpose_confirmation_stopped: '用途核实已停止', current_retirement_queued: '当前清理任务已入队',
+    retirement_deferred: '清理暂缓', account_confirmation_required: '正在确认个人账号',
+    credentials_missing: '需要补充登录资料', account_terminal: '已确认不可用，转入清理',
+    delayed_verification_passed: '两轮延迟复检通过',
+    confirmed_paid_recovery: '已核实付费凭据，正在恢复原 Sub2 绑定',
+    remote_recovered: '远端已恢复健康，无需重复写入',
+    remote_not_found: '已读回远端不存在', receipt_pending: '等待远端结果确认',
+    pause_confirmed: '已确认停止调度', policy_changed: '当前用途已变化，旧清理已撤销',
+    binding_changed: '绑定已变化，正在重新分流', dispatch_budget_exhausted: '派发次数已用完，继续核对远端结果',
+    version_changed: '凭据已更新，正在重新分流', auto_recovery_disabled: '自动处理已暂停'
+};
+
+function inspectionLabel(value) {
+    return Object.hasOwn(inspectionLabels, value) ? inspectionLabels[value] : value || '未提供';
+}
+
+function inspectionCleanupLabel(value) {
+    const labels = { awaiting_intent: '等待建立清理任务', pending: '清理待执行',
+        pause_dispatched: '正在停止调度', delete_dispatched: '删除已发出，正在读回',
+        completed: '已确认删除', canceled: '清理已撤销', review_required: '等待核对删除结果' };
+    return Object.hasOwn(labels, value) ? labels[value] : inspectionLabel(value);
+}
+
+function renderInspectionSummary() {
+    if (!inspectionSummary) return;
+    const report = recoverySettings.inspection;
+    const parts = [];
+    if (report?.complete === true && report.counts) {
+        const fields = { total: '远端账号', errors: '远端异常', classified: '已分类', unverified: '待核实',
+            pending: '等待自动处置', running: '正在处置', retry_wait: '等待重试', interaction: '需要认证操作',
+            blocked: '需要核实处置条件', terminal: '已确认不可恢复', verified: '付费恢复已验证', oldest_pending_seconds: '最早排队已等秒数' };
+        for (const [key, label] of Object.entries(fields)) {
+            const value = report.counts[key];
+            parts.push(label + ' ' + (Number.isSafeInteger(value) && value >= 0 ? value : '未知'));
+        }
+        for (const [key, label] of Object.entries({ cleaning: '正在清理 Sub2', cleaned: 'Sub2 已清理（含历史）',
+                image_supplied: '已供应生图（含清理历史）', image_attention: '生图尚不可用' })) {
+            if (Object.hasOwn(report.counts, key)) {
+                const value = report.counts[key];
+                parts.push(label + ' ' + (Number.isSafeInteger(value) && value >= 0 ? value : '未知'));
+            }
+        }
+    } else {
+        parts.push('本轮远端账号数及异常数未知');
+    }
+    const writes = report?.unresolved_writes;
+    parts.push('写回未确认 ' + (Number.isSafeInteger(writes) && writes >= 0 ? writes : '未知'));
+    if (report?.last_complete_at) parts.push('最近完整盘点 ' + formatHistoryTime(report.last_complete_at));
+    if (report?.scope) {
+        const scope = report.scope;
+        parts.push('处置范围 ' + [inspectionLabel(scope.mode), scope.category && inspectionLabel(scope.category),
+            scope.remote_id > 0 && '#' + scope.remote_id].filter(Boolean).join(' '));
+    }
+    if (Array.isArray(report?.alerts)) parts.push(...report.alerts.map(inspectionLabel));
+    inspectionSummary.textContent = parts.join(' · ');
+}
+
+async function loadInspectionRows(page) {
+    if (!inspectionPanel?.open || !inspectionRows || !inspectionPageStatus) return;
+    const report = recoverySettings.inspection, request = ++inspectionRequest;
+    inspectionPrevious.disabled = true;
+    inspectionNext.disabled = true;
+    inspectionRows.innerHTML = '';
+    if (!report?.destination || !(report.attempt_seq || report.complete_seq)) {
+        inspectionPageStatus.textContent = '尚无完整盘点记录';
+        return;
+    }
+    inspectionPageStatus.textContent = '正在读取异常处置…';
+    const pageSize = 50;
+    try {
+        const response = await adminFetch('/api/account-recovery/inspection?page=' + page + '&page_size=' + pageSize, {
+            headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(10000)
+        });
+        const data = await response.json();
+        if (request !== inspectionRequest) return;
+        if (!response.ok || data.destination !== report.destination || data.complete_seq !== report.complete_seq ||
+                (data.attempt_seq != null && data.attempt_seq !== report.attempt_seq) ||
+                !Array.isArray(data.rows) || !Number.isSafeInteger(data.total) || data.total < 0) {
+            throw new Error('盘点记录读取失败或已更新，请刷新');
+        }
+        const pages = Math.max(1, Math.ceil(data.total / pageSize));
+        if (page > pages) return loadInspectionRows(pages);
+        inspectionPage = page;
+        inspectionRows.innerHTML = data.rows.map(row => {
+            const parts = ['远端 #' + row.remote_id, row.generation > 0 && '处置代次 ' + row.generation, row.account_id && 'AUTH #' + row.account_id,
+                inspectionLabel(row.state), inspectionLabel(row.reason),
+                row.current === false && '历史处置',
+                row.cleanup_state && 'Sub2 清理：' + inspectionCleanupLabel(row.cleanup_state),
+                row.cleanup_reason && '清理原因：' + inspectionLabel(row.cleanup_reason),
+                row.image_state && '生图：' + inspectionLabel(row.image_state),
+                row.image_reason && '生图原因：' + inspectionLabel(row.image_reason),
+                row.last_seen_at && '观察于 ' + formatHistoryTime(row.last_seen_at),
+                row.owner_task_id && '任务 #' + row.owner_task_id,
+                row.confirmation_item_id && '用途核实任务 #' + row.confirmation_item_id,
+                row.next_retry_at && '下次复查 ' + formatHistoryTime(row.next_retry_at)];
+            return '<li>' + escapeHTML(parts.filter(Boolean).join(' · ')) + '</li>';
+        }).join('');
+        const complete = report.complete === true && data.complete !== false;
+        const freshness = complete ? '' : '本轮盘点未完成，以下为已有处置记录 · ';
+        inspectionPageStatus.textContent = freshness + (data.total ? '第 ' + page + ' / ' + pages + ' 页，共 ' + data.total + ' 条处置记录（含历史）' : complete ? '暂无处置记录' : '尚无可展示的处置记录');
+        inspectionPrevious.disabled = page <= 1;
+        inspectionNext.disabled = page >= pages;
+    } catch (_) {
+        if (request === inspectionRequest) inspectionPageStatus.textContent = '异常处置读取失败或盘点已更新，请刷新';
+    }
+}
+
 function renderRecoverySettings() {
+    renderInspectionSummary();
     const enabled = recoverySettings.autoRecoveryEnabled;
     const running = enabled && recoverySettings.running !== false;
     if (autoRecoveryStatus) autoRecoveryStatus.textContent = !enabled ? '已关闭'
@@ -926,7 +1077,7 @@ function renderRecoverySettings() {
             parts.push(recoverySettings.recheck_overdue_seconds == null ? '复检等待时间暂不可用' : `最早到期复检已等待 ${recoverySettings.recheck_overdue_seconds} 秒`);
         }
         const cycle = recoverySettings.scan_cycle;
-        if (cycle) parts.push(`本周期共 ${cycle.targets} 个目标，已尝试 ${cycle.attempted} 个，取得新鲜状态 ${cycle.fresh} 个，绑定已变更 ${cycle.changed} 个。本周期按顺序继续巡检，异常账号进入正常检测与恢复流程。`);
+        if (cycle) parts.push(`合格绑定本周期共 ${cycle.targets} 个目标，已尝试 ${cycle.attempted} 个，取得新鲜状态 ${cycle.fresh} 个，绑定已变更 ${cycle.changed} 个。本周期按顺序继续巡检，异常账号进入正常检测与恢复流程。`);
     }
     if (recoverySettings.summary) parts.push(recoverySettings.summary);
     if (recoverySettings.last_error) parts.push(`巡检提示：${recoverySettings.last_error}`);
@@ -944,7 +1095,9 @@ async function loadRecoverySettings() {
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || `设置读取失败（HTTP ${response.status}）`);
         applyRecoverySettings(payload);
+        if (inspectionPanel?.open) await loadInspectionRows(inspectionPage);
     } catch (error) {
+        if (inspectionSummary) inspectionSummary.textContent = '盘点设置读取失败，本轮结果未知';
         if (autoRecoveryStatus) autoRecoveryStatus.textContent = '设置读取失败';
     } finally {
         recoverySettingsLoading = false;
@@ -1497,7 +1650,7 @@ function sub2AutomationBlock(account) {
     const state = account?.sub2Status || {};
     if (discardedHistoryAccount(account)) return { code: 'discarded', label: '账号已废弃', at: account.updatedAt };
     if (state.associationStatus === 'cleanup_quarantined' || historyImportState(account) === 'cleanup_quarantined') return { code: 'cleanup_quarantined', label: '原 Sub2 绑定已隔离', at: state.checkedAt };
-    if (account?.sub2Policy === 'free_local') return { code: 'free_local', label: 'Free 账号 · 仅保留在 AUTH', at: account.updatedAt };
+    if (account?.sub2Policy === 'free_local') return { code: 'free_local', label: 'Free 账号 · 自动供应到生图号池', at: account.updatedAt };
     if (state.associationStatus === 'missing' || state.remoteMissing || historyImportState(account) === 'remote_missing') return { code: 'missing', label: 'Sub2 关联账号不存在 · 已停止自动检测和恢复', at: state.checkedAt };
     if (state.associationStatus === 'unmatched') return { code: 'unmatched', label: '未找到 Sub2 关联 · 不参与自动恢复', at: state.checkedAt };
     return null;
@@ -1578,7 +1731,7 @@ function historyPoolState(account) {
     const state = account.sub2Status;
     const block = sub2AutomationBlock(account);
     if (block?.code === 'cleanup_quarantined') return { kind: 'unknown', label: '原绑定待人工核对' };
-    if (block) return { kind: 'absent', label: block.code === 'free_local' ? 'Free · 仅保留在 AUTH' : block.code === 'missing' ? 'Sub2 关联不存在' : '未找到 Sub2 关联' };
+    if (block) return { kind: 'absent', label: block.code === 'free_local' ? '可用后按供应设置接入 · 进度见 Free 号池' : block.code === 'missing' ? 'Sub2 关联不存在' : '未找到 Sub2 关联' };
     if (!historySub2Configured || !historyImportsAvailable || !state.present || !state.configured || state.stale ||
         ['ambiguous', 'conflict'].includes(state.associationStatus)) return { kind: 'unknown', label: 'Sub2 待核对' };
     if (state.unknown || state.error || state.exists === false || !(state.imported || state.sub2AccountID)) {
@@ -2653,7 +2806,7 @@ function renderHistory() {
         const primaryProblem = discarded ? `废弃原因：${errorSummary}` : official ? `官方账号${lifecycleStatusName(official)}，已停止登录` : stopped
             ? [stopped.label, recentLoginFailure].filter(Boolean).join('；') : errorSummary || importError || account.sub2Status.errorMessage;
         const checkState = historyChecks.get(account.id)?.latest_task?.state;
-        const workflow = official ? (importState === 'cleanup_pending' ? '后台清理 Sub2 中' : '已终止') : stopped?.code === 'free_local' ? 'Free · 仅本地' : stopped ? '自动处理已暂停' : requiredAction ? requiredAction : [delivery, recovery, repair, recheck].some(task => task?.requires_action && !['completed', 'success', 'canceled'].includes(task.state)) ? '需处理'
+        const workflow = official ? (importState === 'cleanup_pending' ? '后台清理 Sub2 中' : '已终止') : stopped?.code === 'free_local' ? '生图自动供应' : stopped ? '自动处理已暂停' : requiredAction ? requiredAction : [delivery, recovery, repair, recheck].some(task => task?.requires_action && !['completed', 'success', 'canceled'].includes(task.state)) ? '需处理'
             : ['queued', 'checking', 'recovery_queued', 'retry_wait'].includes(repair?.state) ? '资料更新处理中'
             : ['queued', 'running'].includes(checkState) ? (checkState === 'queued' ? '检测排队中' : '检测中')
             : ['running', 'pending'].includes(account.status) ? historyStatusName(account.status)
@@ -2693,7 +2846,7 @@ function renderHistory() {
                         <summary>更多</summary>
                         <div class="history-more-menu">
                             ${copyRefreshButton}
-                            ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'cleanup_quarantined' ? '可点“核对原绑定”查看并处理原关联。' : stopped.code === 'free_local' ? '保留本地登录和凭据，不进入 Sub2。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? '可更新资料、重新登录或手动首次导入。' : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
+                            ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'cleanup_quarantined' ? '可点“核对原绑定”查看并处理原关联。' : stopped.code === 'free_local' ? '可用 Free 账号按自动供应开关接入生图号池；排队、可生图或暂停状态请在“Free 号池”查看。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? '可更新资料、重新登录或手动首次导入。' : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
                             ${stopped?.code === 'missing' ? '' : `<button class="btn-secondary" type="button" data-history-action="credentials" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || account.status === 'running' ? 'disabled' : ''}>更新资料</button>`}
                             ${canReloginHistory(account) || busy ? `<button class="btn-secondary" type="button" data-history-action="relogin" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !canReloginHistory(account) ? 'disabled' : ''}>${busy ? '<span class="spinner"></span> 登录中' : '仅重新登录 AUTH'}</button>` : ''}
                             ${canReloginHistory(account) && canReloginAndDeliver(account) ? `<button class="btn-secondary" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并交付</button>` : ''}

@@ -393,6 +393,11 @@ func (s *Store) createOrGetAccountRecoveryTask(ctx context.Context, accountID, c
 	if err != nil {
 		return AccountRecoveryTask{}, false, err
 	}
+	if expected != nil {
+		if err = attachInspectionRecoveryTx(ctx, tx, id); err != nil {
+			return AccountRecoveryTask{}, false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return AccountRecoveryTask{}, false, err
 	}
@@ -580,6 +585,9 @@ func (s *Store) ClaimAccountRecoveryTask(ctx context.Context, id int64) (Account
 	}
 	task, err := scanAccountRecoveryTask(tx.QueryRowContext(ctx, accountRecoverySelect+` WHERE t.id=?`, id))
 	if err != nil {
+		return AccountRecoveryTask{}, err
+	}
+	if err = attachInspectionRecoveryTx(ctx, tx, id); err != nil {
 		return AccountRecoveryTask{}, err
 	}
 	return task, tx.Commit()
@@ -1079,6 +1087,9 @@ func (l *AccountRecoveryLease) FinishAttempt(ctx context.Context, taskID, attemp
 		if result == nil || strings.TrimSpace(result.AccessToken) == "" || strings.TrimSpace(result.RefreshToken) == "" {
 			return errors.New("complete OAuth tokens are required")
 		}
+		if err := checkRecoveryResultWorkspace(ctx, tx, taskID, result.ChatGPTAccountID); err != nil {
+			return err
+		}
 		if err := validateRecoveryVersionTx(ctx, tx, taskID, l.accountID); err != nil {
 			return err
 		}
@@ -1123,6 +1134,9 @@ func (l *AccountRecoveryLease) UpdateOAuthResult(ctx context.Context, taskID int
 	}
 	defer tx.Rollback()
 	if taskID > 0 {
+		if err := checkRecoveryResultWorkspace(ctx, tx, taskID, result.ChatGPTAccountID); err != nil {
+			return 0, err
+		}
 		if err := validateRecoveryVersionTx(ctx, tx, taskID, l.accountID); err != nil {
 			return 0, err
 		}

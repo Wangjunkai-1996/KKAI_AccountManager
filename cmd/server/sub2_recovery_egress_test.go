@@ -145,43 +145,22 @@ func TestBoundAccountLoginProxyPrefersCurrentPool(t *testing.T) {
 	}
 }
 
-func TestImageSupplyLoginProxyUsesOnlyAuthorizedRoutes(t *testing.T) {
-	f := newRecoveryEgressFixture(t)
-	ctx := context.Background()
-	history, accountID := testOAuthStore(t)
-	f.service.store = history
-	account, err := history.GetAccountByID(ctx, accountID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.detail["credentials"] = map[string]any{"email": account.Email}
-	f.detail["extra"] = map[string]any{"kkai_auth_import": map[string]any{"source_account_id": accountID}}
-	if err = history.SaveDeliveryDefaults(ctx, f.service.destinationKey, store.DeliveryOptions{Priority: 1, Concurrency: 3, EgressRouteIDs: []int64{30}}); err != nil {
-		t.Fatal(err)
-	}
-	var checked []string
-	check := func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
-		checked = append(checked, proxy)
-		if proxy == "http://proxy20.example:8080" {
-			return login.ProxyCheckResult{HTTPStatus: http.StatusProxyAuthRequired}, nil
-		}
-		return login.ProxyCheckResult{Reachable: true, HTTPStatus: http.StatusForbidden}, nil
-	}
-	const savedProxy = "http://saved.example:8080"
-	proxy, err := f.service.imageLoginProxy(ctx, account, savedProxy, check)
-	if err != nil || proxy != "http://proxy30.example:8080" || !reflect.DeepEqual(checked, []string{"http://proxy30.example:8080"}) {
-		t.Fatalf("unbound account ignored configured defaults: proxy=%q checked=%v err=%v", proxy, checked, err)
-	}
-	if _, err = history.LinkSub2Account(ctx, f.service.destinationKey, accountID, 42, "linked-fixture"); err != nil {
-		t.Fatal(err)
-	}
-	checked = nil
-	proxy, err = f.service.imageLoginProxy(ctx, account, savedProxy, check)
-	if err != nil || proxy != "http://proxy10.example:8080" || !reflect.DeepEqual(checked, []string{"http://proxy20.example:8080", "http://proxy10.example:8080"}) {
-		t.Fatalf("bound pool was not tried in order: proxy=%q checked=%v err=%v", proxy, checked, err)
-	}
-	if slices.Contains(f.requests, "GET /admin/proxies/990") {
-		t.Fatalf("unexpected unconfigured route request: %v", f.requests)
+func TestImageSupplyLoginProxyIndependentOfOldSub2(t *testing.T) {
+	for _, status := range []int{0, 401, 403, 404, 503} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			f := newRecoveryEgressFixture(t)
+			f.catalogStatus = status
+			ctx := context.Background()
+			const saved = "http://saved.example:8080"
+			var checked []string
+			proxy, err := f.service.imageLoginProxy(ctx, f.account, saved, func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
+				checked = append(checked, proxy)
+				return login.ProxyCheckResult{Reachable: true}, nil
+			})
+			if err != nil || proxy != saved || !slices.Equal(checked, []string{saved}) || len(f.requests) != 0 {
+				t.Fatalf("personal login depended on old Sub2: proxy=%q probes=%v requests=%v err=%v", proxy, checked, f.requests, err)
+			}
+		})
 	}
 }
 
@@ -200,72 +179,27 @@ func TestImageSupplyLoginProxyFallsBackFromEmptySavedDefault(t *testing.T) {
 	}
 }
 
-func TestImageSupplyLoginProxyStaleDefaultsForRemoteMissing(t *testing.T) {
+func TestImageSupplyLoginProxyRespectsCancellationAndValidation(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		routeID     int64
-		inactive    bool
-		status      int
-		cancel      bool
-		wantFailure string
+		name, proxy string
+		canceled    bool
 	}{
-		{name: "missing default 218", routeID: 218},
-		{name: "inactive default", routeID: 30, inactive: true},
-		{name: "management authentication", routeID: 218, status: 401, wantFailure: "sub2_auth_rejected"},
-		{name: "management permission", routeID: 218, status: 403, wantFailure: "sub2_auth_rejected"},
-		{name: "management transient", routeID: 218, status: 503, wantFailure: "upstream_error"},
-		{name: "canceled selection", routeID: 218, cancel: true, wantFailure: "interrupted"},
+		{name: "canceled", proxy: "direct", canceled: true},
+		{name: "invalid", proxy: "file:///invalid-proxy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRecoveryEgressFixture(t)
-			history, accountID := testOAuthStore(t)
-			f.service.store = history
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			account, err := history.GetAccountByID(ctx, accountID)
-			if err != nil {
-				t.Fatal(err)
+			if tc.canceled {
+				cancel()
 			}
-			binding, err := history.LinkSub2Account(ctx, f.service.destinationKey, accountID, 42, "linked-fixture")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err = history.MarkSub2AccountMissing(ctx, binding); err != nil {
-				t.Fatal(err)
-			}
-			options := store.DeliveryOptions{Priority: 1, Concurrency: 3, EgressRouteIDs: []int64{tc.routeID}}
-			if err = history.SaveDeliveryDefaults(ctx, f.service.destinationKey, options); err != nil {
-				t.Fatal(err)
-			}
-			if tc.inactive {
-				f.routes[2]["state"], f.routes[2]["eligible"] = "inactive", false
-			}
-			f.catalogStatus = tc.status
-			if tc.cancel {
-				f.catalogHook = cancel
-			}
-			const saved = "http://stale.example:32102"
-			var checked []string
-			proxy, err := f.service.imageLoginProxy(ctx, account, saved, func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
-				checked = append(checked, proxy)
-				if proxy == saved {
-					return login.ProxyCheckResult{Mode: "proxy", HTTPStatus: 407}, nil
-				}
-				return login.ProxyCheckResult{Mode: "direct", Reachable: true}, nil
+			calls := 0
+			_, err := (*sub2ImportService)(nil).imageLoginProxy(ctx, store.Account{ID: 7}, tc.proxy, func(context.Context, string) (login.ProxyCheckResult, error) {
+				calls++
+				return login.ProxyCheckResult{Reachable: true}, nil
 			})
-			if tc.wantFailure != "" {
-				if err == nil || classifyRecoveryError(err).Code != tc.wantFailure || len(checked) != 0 {
-					t.Fatalf("proxy=%q probes=%v err=%v", proxy, checked, err)
-				}
-			} else if err != nil || proxy != "direct" || !slices.Equal(checked, []string{saved, "direct"}) {
-				t.Fatalf("stale defaults blocked image login: proxy=%q probes=%v err=%v", proxy, checked, err)
-			}
-			current, err := history.GetDeliveryDefaults(context.Background(), f.service.destinationKey)
-			if err != nil || !slices.Equal(current.EgressRouteIDs, options.EgressRouteIDs) {
-				t.Fatalf("global defaults changed: %+v %v", current, err)
-			}
-			if !slices.Equal(f.requests, []string{"GET /admin/egress-routes/assignable"}) {
-				t.Fatalf("remote-missing account consulted foreign routes: %v", f.requests)
+			if err == nil || calls != 0 {
+				t.Fatalf("unsafe proxy probe: calls=%d err=%v", calls, err)
 			}
 		})
 	}

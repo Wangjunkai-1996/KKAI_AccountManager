@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
@@ -42,6 +43,9 @@ func verifyBoundRecoveryIdentity(detail map[string]any, account store.Account, b
 }
 
 func (s *sub2RecoveryService) verifyTaskBinding(ctx context.Context, task store.AccountRecoveryTask, account store.Account, binding store.Sub2Import, detail map[string]any) error {
+	if err := s.inspectionBindingGate(ctx, binding); err != nil {
+		return err
+	}
 	if err := verifyBoundRecoveryIdentity(detail, account, binding); err != nil {
 		return err
 	}
@@ -49,7 +53,9 @@ func (s *sub2RecoveryService) verifyTaskBinding(ctx context.Context, task store.
 	if !ok {
 		return store.ErrRecoveryBindingChanged
 	}
-	return s.store.ValidateRecoveryBinding(ctx, task, binding, observed)
+	credentials, _ := detail["credentials"].(map[string]any)
+	workspace, _ := credentials["chatgpt_account_id"].(string)
+	return s.store.ValidateRecoveryBindingDetail(ctx, task, binding, workspace, observed)
 }
 
 func (s *sub2RecoveryService) checkedTaskDetail(ctx context.Context, task store.AccountRecoveryTask, account store.Account, binding store.Sub2Import) (map[string]any, error) {
@@ -57,8 +63,44 @@ func (s *sub2RecoveryService) checkedTaskDetail(ctx context.Context, task store.
 	if err != nil {
 		return nil, err
 	}
+	if err = s.confirmInspectionReceipt(ctx, task.Sub2AccountID, detail); err != nil {
+		return nil, &recoveryStorageReadError{err}
+	}
 	if err = s.verifyTaskBinding(ctx, task, account, binding, detail); err != nil {
 		return nil, err
 	}
 	return detail, nil
+}
+
+// Only a fresh detail can acknowledge a dispatch. Its remote marker selects the
+// original task even when a replacement binding now occupies the same remote ID.
+func (s *sub2RecoveryService) confirmInspectionReceipt(ctx context.Context, remoteID int64, detail map[string]any) error {
+	extra, _ := detail["extra"].(map[string]any)
+	marker, _ := extra["kkai_auth_recovery"].(map[string]any)
+	id := int64(toFloat(marker["task_id"]))
+	if id <= 0 {
+		return nil
+	}
+	task, err := s.store.GetAccountRecoveryTaskByIDForDestination(ctx, id, s.sub2.destinationKey)
+	if errors.Is(err, store.ErrAccountRecoveryNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	snap := task.BindingSnapshot
+	if task.Sub2AccountID != remoteID || task.DestinationKey != s.sub2.destinationKey || snap == nil ||
+		snap.ApplyFindingID == 0 || snap.ExpectedWorkspace == "" || snap.RemoteOperation == nil ||
+		task.ApplyDispatchedVersion != task.ResultCredentialAttemptID || !recoveryMarkerMatches(detail, task) {
+		return nil
+	}
+	identity := store.Account{Email: task.AccountEmail, ChatGPTAccountID: snap.ExpectedWorkspace}
+	if verifySub2AccountIdentity(detail, remoteID, task.AccountID, identity) != nil {
+		return nil
+	}
+	operation, ok := observedImportOperation(detail, task.AccountID)
+	if !ok || operation != *snap.RemoteOperation {
+		return nil
+	}
+	return s.store.ConfirmInspectionRecoveryApply(ctx, task, snap.ExpectedWorkspace, operation)
 }

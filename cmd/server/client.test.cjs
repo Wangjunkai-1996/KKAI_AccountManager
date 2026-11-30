@@ -150,6 +150,11 @@ const context = vm.createContext({ document, window, location, console, Event, C
             if (historyFailure) return response({ message: 'fixture refresh unavailable' }, 503);
             return response({ data: rows, imports, lifecycle_events: lifecycleEvents, lifecycle_events_available: true, sub2_configured: sub2Configured, imports_available: true, sub2_statuses: sub2Statuses, checks, recoveries, deliveries, rechecks, repairs, checks_available: true });
         }
+        if (url.startsWith('/api/account-recovery/inspection?page=')) {
+            return response({ destination: 'fixture', complete_seq: 1, total: 2,
+                rows: [{ remote_id: 7, generation: 2, state: 'unverified', reason: '<unknown>', cleanup_state: 'cleanup_pending', image_state: 'ready', image_reason: '<image>' },
+                       { remote_id: 7, generation: 1, state: 'write_unknown', reason: 'write_receipt_pending' }] });
+        }
         if (url === '/api/account-recovery/settings' && !options.method) return response(recoverySettings);
         if (url === '/api/account-recovery/settings' && options.method === 'PUT') {
             if (settingsFailure) return response({ message: '设置未保存' }, 503);
@@ -601,6 +606,22 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.match(el('autoRecoveryDetail').textContent, /提交检测 1 个/);
     assert.match(el('autoRecoveryDetail').textContent, /未提供覆盖数据/);
     assert.match(el('autoRecoveryDetail').textContent, /已排队的普通恢复可能继续/);
+    recoverySettings.inspection = { destination: 'fixture', complete: false, complete_seq: 1, counts: null,
+        unresolved_writes: 1, last_complete_at: '2026-11-30T02:00:00Z', scope: { mode: 'observe' } };
+    el('inspectionPanel').open = true;
+    await run('loadRecoverySettings()');
+    assert.match(el('inspectionSummary').textContent, /远端账号数及异常数未知.*最近完整盘点.*仅观察/);
+    assert.match(el('inspectionPageStatus').textContent, /本轮盘点未完成，以下为已有处置记录/);
+    assert.match(el('inspectionRows').innerHTML, /远端 #7.*处置代次 2.*正在核实状态.*&lt;unknown&gt;.*Sub2 清理：正在清理 Sub2.*生图：可生图.*&lt;image&gt;/);
+    assert.match(el('inspectionRows').innerHTML, /远端 #7.*处置代次 1.*写入结果待核对/);
+    assert.match(el('inspectionSummary').textContent, /本轮远端账号数及异常数未知.*写回未确认 1/);
+    recoverySettings.inspection = { ...recoverySettings.inspection, complete: true,
+        counts: { total: 60, errors: 27, classified: 23, unverified: 4, interaction: 1, blocked: 0, verified: 0, cleaning: 24, cleaned: 3, image_supplied: 15, image_attention: 1 }, scope: { mode: 'auto' } };
+    await run('loadRecoverySettings()');
+    assert.match(el('inspectionSummary').textContent, /远端账号 60.*远端异常 27.*待核实 4.*需要认证操作 1.*需要核实处置条件 0.*付费恢复已验证 0.*正在清理 Sub2 24.*Sub2 已清理（含历史） 3.*已供应生图（含清理历史） 15.*生图尚不可用 1.*按当前用途自动处置/);
+    assert.equal(el('inspectionNext').disabled, true);
+    el('inspectionPanel').open = false;
+    delete recoverySettings.inspection;
     recoverySettings = { ...recoverySettings, last_effective_at: '2026-10-05T11:01:00Z', recheck_overdue_seconds: 138,
         last_scan: { outcome: 'partial', targets: 5, fresh: 2, unknown: 1, unattempted: 1, changed: 1,
             checks_submitted: 0, checks_deferred_busy: 2 }, scan_cycle: { targets: 8, fresh: 3, attempted: 4, changed: 1 } };
@@ -1867,6 +1888,9 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await run('loadHistory()');
     assert.equal(run('canReloginHistory(historyAccounts.find(a => a.id === "9203"))'), true);
     assert.equal(run('canImportToSub2(historyAccounts.find(a => a.id === "9203"))'), false);
+    assert.match(costRow('9203'), /自动供应到生图号池/);
+    assert.match(costRow('9203'), /可用后按供应设置接入 · 进度见 Free 号池/);
+    assert.doesNotMatch(costRow('9203'), /仅保留在 AUTH|Free · 仅本地|已接入生图/);
     rows[2].status = 'discarded';
     rows[2].sub2_policy = 'discarded';
     rows[2].last_error_code = 'invalid_username_or_password';

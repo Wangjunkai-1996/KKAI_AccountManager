@@ -101,6 +101,24 @@ func TestImageSupplySettingsAndActionCAS(t *testing.T) {
 	if _, err := s.SetImageSupplyEnabled(ctx, false, 0); !errors.Is(err, ErrImageStale) {
 		t.Fatalf("stale settings revision error=%v", err)
 	}
+	if _, err := s.SetImageSupplyEnabled(ctx, true, 0); !errors.Is(err, ErrImageStale) {
+		t.Fatalf("same-value update bypassed stale revision: %v", err)
+	}
+	settings, err := s.SetImageSupplyEnabled(ctx, true, 1)
+	if err != nil || !settings.Enabled || settings.Revision != 1 {
+		t.Fatalf("same-value current revision changed settings: %+v %v", settings, err)
+	}
+	settings, err = s.SetImageSupplyEnabled(ctx, false, 1)
+	if err != nil || settings.Enabled || settings.Revision != 2 {
+		t.Fatalf("pause settings: %+v %v", settings, err)
+	}
+	if _, err := s.SetImageSupplyEnabled(ctx, false, 1); !errors.Is(err, ErrImageStale) {
+		t.Fatalf("same-value pause accepted stale revision: %v", err)
+	}
+	settings, err = s.SetImageSupplyEnabled(ctx, true, 1)
+	if !errors.Is(err, ErrImageStale) || settings.Enabled || settings.Revision != 2 {
+		t.Fatalf("stale restore undid pause: %+v %v", settings, err)
+	}
 
 	req := ImageSupplyAction{RequestKey: "image-remove-1", AccountID: account.ID, Action: "remove",
 		ExpectedRevision: row.ImageSupply.Revision, ExpectedSourceVersion: row.SourceVersion}
@@ -328,6 +346,9 @@ func TestImageSupplyPlanReviewStopsAfterManualPause(t *testing.T) {
 		t.Fatalf("claim plan=%+v err=%v", plan, err)
 	}
 	row := imageSupplyBindingRow(t, s, ctx, account.ID)
+	if current := row.ImageSupply.CurrentTask; current == nil || current.Phase != "review" || current.State != "running" || current.Trigger != nil {
+		t.Fatalf("active plan review hidden by an older task: %+v", current)
+	}
 	if _, _, err = s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "pause-review", AccountID: account.ID, Action: "pause",
 		ExpectedRevision: row.ImageSupply.Revision, ExpectedSourceVersion: row.SourceVersion}); err != nil {
 		t.Fatal(err)
@@ -402,6 +423,48 @@ func TestImageSupplyCurrentReauthorization(t *testing.T) {
 		task.State != "retry_wait" || task.Attempts != 0 || task.NextRetryAt == nil || !task.NextRetryAt.Equal(now) {
 		t.Fatalf("expected scheduled first retry: %+v", task)
 	}
+	recovery = claim("login")
+	if err := s.MarkImageLoginStarted(ctx, recovery); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SettleImageTask(ctx, recovery, "review_required", "account_unavailable", nil); err != nil {
+		t.Fatal(err)
+	}
+	st := status()
+	task = st.CurrentTask
+	if st.State != "review_required" || st.Reason != "account_confirmation_required" || st.NextRetryAt != nil || st.NextCheckAt != nil ||
+		task == nil || task.Phase != "review" || task.State != "queued" || task.Attempts != 0 || task.Trigger != nil {
+		t.Fatalf("missing automatic account review: %+v %+v", st, task)
+	}
+	var originalAttempts int
+	var originalObservation, originalState string
+	if err := s.db.QueryRow(`SELECT attempts,source_observation_id,state FROM image_tasks WHERE id=?`, recovery.ID).
+		Scan(&originalAttempts, &originalObservation, &originalState); err != nil || originalAttempts != 1 || originalObservation != ob.ID || originalState != "review_required" {
+		t.Fatalf("review replaced original failure evidence: attempts=%d observation=%q state=%q err=%v", originalAttempts, originalObservation, originalState, err)
+	}
+	// A later receipt from another observation/version cannot explain this
+	// recovery, even if it reports the same type of credential failure.
+	changed := *ob
+	changed.ID = "different-observation"
+	remote.Observation = &changed
+	reconcile()
+	if current := status().CurrentTask; current == nil || current.Trigger != nil {
+		t.Fatalf("incorrectly attributed another observation: %+v", current)
+	}
+	changed.ID, changed.CredentialRevision, remote.CredentialRevision = ob.ID, 2, 2
+	reconcile()
+	if current := status().CurrentTask; current == nil || current.Trigger != nil {
+		t.Fatalf("incorrectly attributed another credential: %+v", current)
+	}
+	row := imageSupplyBindingRow(t, s, ctx, account.ID)
+	_, _, err := s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "pause-after-review", Action: "pause", AccountID: account.ID,
+		ExpectedRevision: row.ImageSupply.Revision, ExpectedSourceVersion: row.SourceVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current := status().CurrentTask; current == nil || current.Phase != "apply" || current.Reauthorization || current.Trigger != nil {
+		t.Fatalf("superseded task still displayed: %+v", current)
+	}
 }
 
 func TestImageSupplyLoginBreakerIsIndependentFromManagementPause(t *testing.T) {
@@ -415,10 +478,10 @@ func TestImageSupplyLoginBreakerIsIndependentFromManagementPause(t *testing.T) {
 		t.Fatalf("claim image login task=%+v err=%v", task, err)
 	}
 	for i := 0; i < 3; i++ {
-		if err = s.RecordImageLoginFailure(ctx, *task, "invalid_client"); err != nil {
+		if err = s.RecordImageLoginFailure(ctx, *task, Failure{Code: "invalid_client"}); err != nil {
 			t.Fatal(err)
 		}
-		if err = s.RecordImageLoginFailure(ctx, *task, "invalid_client"); err != nil {
+		if err = s.RecordImageLoginFailure(ctx, *task, Failure{Code: "invalid_client"}); err != nil {
 			t.Fatal(err)
 		}
 		if i < 2 {
@@ -650,7 +713,7 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 		t.Fatalf("filtered generated order=%+v err=%v", filtered, err)
 	}
 	candidates, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{View: "backfill"})
-	if err != nil || candidates.Total != want.Backfill || candidates.Overview != nil {
+	if err != nil || candidates.Total != 3 || candidates.Overview != nil {
 		t.Fatalf("backfill=%+v err=%v", candidates, err)
 	}
 }

@@ -42,23 +42,26 @@ type sub2RecoveryService struct {
 	checkLoginProxy  func(context.Context, string) (login.ProxyCheckResult, error)
 	sub2             *sub2ImportService
 
-	timeout                time.Duration
-	ctx                    context.Context
-	cancel                 context.CancelFunc
-	wg                     sync.WaitGroup
-	wake                   chan struct{}
-	paused                 atomic.Bool
-	autoRecovery           atomic.Bool
-	checker                *accountCheckService
-	monitorMu              sync.Mutex
-	monitorWake            chan struct{}
-	monitorState           sub2MonitorState
-	monitorGeneration      uint64
-	scanCursor             monitorScanCursor
-	retryMaintenanceID     int64
-	retryDueTime           int64
-	retryDueID             int64
-	workspaceMaintenanceID int64
+	timeout                 time.Duration
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	wg                      sync.WaitGroup
+	wake                    chan struct{}
+	paused                  atomic.Bool
+	autoRecovery            atomic.Bool
+	checker                 *accountCheckService
+	monitorMu               sync.Mutex
+	monitorWake             chan struct{}
+	monitorState            sub2MonitorState
+	monitorGeneration       uint64
+	scanCursor              monitorScanCursor
+	retryMaintenanceID      int64
+	retryDueTime            int64
+	retryDueID              int64
+	workspaceMaintenanceID  int64
+	inspectionMu            sync.Mutex
+	inspectionCursor        *inspectionCursor
+	inspectionStorageFailed atomic.Bool
 }
 
 type sub2RecoveryRequest struct {
@@ -178,11 +181,11 @@ func (s *sub2RecoveryService) worker() {
 // A successful turn yields to the next class. Empty or deferred queues do not
 // monopolize the worker; a storage pause stops every subsequent claim.
 func (s *sub2RecoveryService) processNextWork(next *int) bool {
-	for n := 0; n < 3; n++ {
+	for n := 0; n < 4; n++ {
 		if s.ctx.Err() != nil || s.paused.Load() {
 			return false
 		}
-		queue := (*next + n) % 3
+		queue := (*next + n) % 4
 		var worked bool
 		switch queue {
 		case 0:
@@ -191,9 +194,11 @@ func (s *sub2RecoveryService) processNextWork(next *int) bool {
 			worked = s.processNextCredentialRepair()
 		case 2:
 			worked = s.configured() && s.processNextRecheck()
+		case 3:
+			worked = s.processNextInspection()
 		}
 		if worked {
-			*next = (queue + 1) % 3
+			*next = (queue + 1) % 4
 			return true
 		}
 	}
@@ -314,6 +319,10 @@ func (s *sub2RecoveryService) handleCollection(w http.ResponseWriter, r *http.Re
 
 func (s *sub2RecoveryService) handleAction(w http.ResponseWriter, r *http.Request) {
 	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/account-recovery/"), "/")
+	if path == "inspection" || path == "inspection/scope" {
+		s.handleInspection(w, r, path == "inspection/scope")
+		return
+	}
 	if path == "check" {
 		s.handleRecoveryCheck(w, r)
 		return
@@ -413,7 +422,10 @@ func (s *sub2RecoveryService) enqueueWithIntent(ctx context.Context, accountID i
 	if task, found, err := s.store.GetActiveAccountRecoveryTaskForDestination(ctx, accountID, s.sub2.destinationKey); err != nil {
 		return task, false, err
 	} else if found {
-		return task, false, s.validateRecoveryCheck(ctx, task)
+		if err := s.validateRecoveryCheck(ctx, task); err != nil {
+			return task, false, err
+		}
+		return task, false, s.store.AttachInspectionRecovery(ctx, task.ID)
 	}
 	binding, err := s.sub2.store.GetSub2Import(ctx, s.sub2.destinationKey, accountID)
 	if err != nil || binding.State != "imported" || binding.Sub2AccountID <= 0 {
@@ -637,6 +649,9 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		require(store.RecoveryValidating, "account_unavailable")
 		return
 	}
+	if s.stopInspectionPaidRecoveryOnHealthy(ctx, currentTask, detail) {
+		return
+	}
 	scheduled, ok := boolField(detail, "schedulable")
 	if !ok {
 		require(store.RecoveryValidating, "checkpoint_unconfirmed")
@@ -654,7 +669,7 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 			return
 		}
 	} else if status, _ := detail["status"].(string); strings.EqualFold(status, "active") && !scheduled && task.OriginalSchedulable &&
-		(task.ResultCredentialAttemptID == 0 || task.Purpose == "delivery") {
+		(task.ResultCredentialAttemptID == 0 || task.Purpose == "delivery" || task.BindingSnapshot != nil && task.BindingSnapshot.InspectionPlanItemID > 0) {
 		require(store.RecoveryValidating, "manual_pause")
 		return
 	}
@@ -676,6 +691,9 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		detail, err = s.checkedTaskDetail(ctx, task, account, binding)
 		if err != nil {
 			fail(store.RecoveryDisablingSchedule, err)
+			return
+		}
+		if s.stopInspectionPaidRecoveryOnHealthy(ctx, currentTask, detail) {
 			return
 		}
 		if now, known := boolField(detail, "schedulable"); !known || !now || recoveryAccountDisabled(detail) {
@@ -794,6 +812,9 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		require(store.RecoveryIdentityVerified, "account_unavailable")
 		return
 	}
+	if s.stopInspectionPaidRecoveryOnHealthy(ctx, task, beforeApply) {
+		return
+	}
 	if value, ok := boolField(beforeApply, "schedulable"); !ok || value {
 		require(store.RecoveryIdentityVerified, "manual_pause")
 		return
@@ -845,21 +866,13 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		if workspacePaused() {
 			return
 		}
-		dispatched, storeErr := s.store.StartRecoveryApply(ctx, task, binding)
-		if storeErr != nil {
-			if errors.Is(storeErr, store.ErrRecoveryBindingChanged) || errors.Is(storeErr, store.ErrRecoveryBindingUnconfirmed) {
-				fail(store.RecoveryApplyingCredentials, storeErr)
-				return
+		if err := s.applyCredentials(ctx, task, binding, oauth); err != nil {
+			var checkpoint *recoveryApplyCheckpointError
+			if errors.As(err, &checkpoint) {
+				s.pauseRecovery(task.ID, checkpoint)
+			} else {
+				fail(store.RecoveryApplyingCredentials, err)
 			}
-			s.pauseRecovery(task.ID, storeErr)
-			return
-		}
-		if !dispatched {
-			require(store.RecoveryApplyingCredentials, "checkpoint_unconfirmed")
-			return
-		}
-		if err := s.applyCredentials(ctx, task, oauth); err != nil {
-			fail(store.RecoveryApplyingCredentials, err)
 			return
 		}
 	}
@@ -1177,6 +1190,15 @@ func (s *sub2RecoveryService) loginAgain(ctx context.Context, task store.Account
 	}
 	stored := &store.Result{AccessToken: out.AccessToken, RefreshToken: out.RefreshToken, ChatGPTAccountID: out.ChatGPTAccountID, OrganizationID: out.OrganizationID, PlanType: out.PlanType, ExpiresAt: out.ExpiresAt, ExpiresIn: out.ExpiresIn, AccessTokenExpiresAt: out.AccessTokenExpiresAt}
 	if err := lease.FinishAttempt(finishCtx, taskID, attempt.ID, true, stored, nil); err != nil {
+		if errors.Is(err, store.ErrRecoveryBindingChanged) {
+			// The success transaction was rolled back. Close the login attempt
+			// without adopting credentials from a different workspace.
+			if closeErr := lease.FinishAttempt(finishCtx, taskID, attempt.ID, false, nil, &store.Failure{Stage: login.LoginStageToken, Code: "workspace_target_changed", Message: "授权结果与原绑定工作区不一致"}); closeErr != nil {
+				s.pauseRecovery(taskID, closeErr)
+				return recoveryOAuthCredentials{}, closeErr
+			}
+			return recoveryOAuthCredentials{}, classifyRecoveryError(err)
+		}
 		if !recoveryTaskGone(err) {
 			s.pauseRecovery(taskID, err)
 		}
@@ -1268,6 +1290,9 @@ func (s *sub2RecoveryService) setSchedulableReceipt(ctx context.Context, id int6
 		return err
 	}
 	for _, binding := range bindings {
+		if err := s.inspectionBindingGate(ctx, binding); err != nil {
+			return err
+		}
 		if binding.State == store.Sub2CleanupQuarantined {
 			return store.ErrSub2CleanupQuarantined
 		}
@@ -1282,11 +1307,26 @@ func (s *sub2RecoveryService) setSchedulableReceipt(ctx context.Context, id int6
 	return s.sub2JSONBody(ctx, http.MethodPost, "/admin/accounts/"+strconv.FormatInt(id, 10)+"/schedulable", map[string]any{"schedulable": enabled}, response)
 }
 
-func (s *sub2RecoveryService) applyCredentials(ctx context.Context, task store.AccountRecoveryTask, credentials recoveryOAuthCredentials) error {
+type recoveryApplyCheckpointError struct{ error }
+
+func (s *sub2RecoveryService) applyCredentials(ctx context.Context, task store.AccountRecoveryTask, binding store.Sub2Import, credentials recoveryOAuthCredentials) error {
 	if failure, err := s.automationFailure(ctx, task.AccountID); err != nil {
 		return err
 	} else if failure != nil {
 		return failure
+	}
+	dispatched, err := s.store.StartRecoveryApply(ctx, task, binding)
+	if errors.Is(err, store.ErrInspectionStale) {
+		return &recoveryOperationError{Code: "inspection_scope_paused"}
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrRecoveryBindingChanged) || errors.Is(err, store.ErrRecoveryBindingUnconfirmed) {
+			return err
+		}
+		return &recoveryApplyCheckpointError{err}
+	}
+	if !dispatched {
+		return &recoveryOperationError{Code: "checkpoint_unconfirmed", RequiresAction: true}
 	}
 	values := map[string]any{"access_token": credentials.AccessToken, "refresh_token": credentials.RefreshToken, "client_id": recoveryClientID,
 		"organization_id": credentials.OrganizationID}
@@ -1613,7 +1653,15 @@ func (s *sub2RecoveryService) verifyRecoveryRetry(ctx context.Context, task stor
 	priorMarker, _ := extra["kkai_auth_recovery"].(map[string]any)
 	priorVersion := int64(toFloat(priorMarker["credential_attempt_id"]))
 	priorTask := int64(toFloat(priorMarker["task_id"]))
-	originalMarker := !hasMarker || (priorTask > 0 && priorTask < task.ID && priorVersion == task.SourceCredentialAttemptID)
+	originalSource := task.SourceCredentialAttemptID
+	if task.BindingSnapshot != nil && task.BindingSnapshot.InspectionPlanItemID > 0 {
+		var err error
+		originalSource, err = s.store.InspectionPaidRecoverySourceVersion(ctx, task)
+		if err != nil {
+			return &recoveryStorageReadError{err}
+		}
+	}
+	originalMarker := !hasMarker || (priorTask > 0 && priorTask < task.ID && priorVersion == originalSource)
 	if task.Purpose == "delivery" && priorTask > 0 && priorTask < task.ID && priorVersion > 0 && priorVersion <= task.SourceCredentialAttemptID {
 		originalMarker = true
 	}

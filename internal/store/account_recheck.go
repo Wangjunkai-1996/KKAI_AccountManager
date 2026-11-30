@@ -279,8 +279,13 @@ func (s *Store) QueueAccountRecoveryFromRecheck(ctx context.Context, parentID in
 		if readErr == nil {
 			proofErr := proveRecoveryBinding(ctx, tx, parent, b)
 			if proofErr == nil {
+				if err := recordInspectionRecheckTx(ctx, tx, parent, b); err != nil {
+					return AccountRecoveryTask{}, err
+				}
 				if parent.BindingSnapshot != nil {
-					raw, marshalErr := json.Marshal(parent.BindingSnapshot)
+					childBinding := *parent.BindingSnapshot
+					childBinding.ApplyFindingID = 0
+					raw, marshalErr := json.Marshal(childBinding)
 					err = marshalErr
 					value := string(raw)
 					inherited = &value
@@ -304,6 +309,9 @@ func (s *Store) QueueAccountRecoveryFromRecheck(ctx context.Context, parentID in
 	}
 	id, err := result.LastInsertId()
 	if err != nil {
+		return AccountRecoveryTask{}, err
+	}
+	if err := attachInspectionRecoveryTx(ctx, tx, id); err != nil {
 		return AccountRecoveryTask{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE account_recovery_rechecks SET state='recovery_queued',next_check_at=NULL,last_error='Sub2 实际凭据已失效，已自动重新登录',manual_action='',recovery_task_id=?,updated_at=? WHERE task_id=?`, id, now, parent.ID); err != nil {

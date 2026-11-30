@@ -15,6 +15,12 @@ const officialCleanupGrant = "(" + legacyOfficialCleanupGrant + ` OR (i.create_a
 	AND EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=i.account_id
 	AND e.source_credential_version=i.credential_version AND ` + quarantinePersonalGrant + `)))`
 
+// Inspection-managed targets follow a fresh retirement decision. The legacy
+// grant must not relabel their frozen binding version or bypass that decision.
+const inspectionManagedBindingSQL = `EXISTS(SELECT 1 FROM sub2_inspection_findings f
+ WHERE f.destination=i.destination_key AND f.remote_id=i.sub2_account_id AND f.account_id=i.account_id
+ AND f.binding_id=i.id AND f.operation=i.operation_id AND f.category IN ('plus','team','terminal','free','retire'))`
+
 const legacyOfficialCleanupGrant = `i.create_acknowledged=1 AND i.credential_version=(SELECT MAX(id) FROM login_attempts WHERE account_id=i.account_id AND status='success')
     AND EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=i.account_id AND e.source IN ('official','cleanup_authorization') AND (lower(trim(e.code)) IN
 		('deleted','account_deleted','user_deleted','deactivated','account_deactivated','user_deactivated','account_disabled','user_disabled','deleted_or_deactivated')
@@ -35,7 +41,7 @@ func (s *Store) HasOfficialSub2CleanupEvidence(ctx context.Context, binding Sub2
 	var authorized bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sub2_imports i WHERE i.id=? AND i.account_id=?
         AND i.destination_key=? AND i.sub2_account_id=? AND i.operation_id=? AND i.credential_version=? AND i.state=?
-        AND `+officialCleanupGrant+`)`, binding.ID, binding.AccountID, binding.DestinationKey, binding.Sub2AccountID,
+        AND NOT (`+inspectionManagedBindingSQL+`) AND `+officialCleanupGrant+`)`, binding.ID, binding.AccountID, binding.DestinationKey, binding.Sub2AccountID,
 		binding.OperationID, binding.CredentialVersion, binding.State).Scan(&authorized)
 	return authorized, err
 }
@@ -48,6 +54,7 @@ func (s *Store) HasDiscardedSub2CleanupEvidence(ctx context.Context, binding Sub
 		WHERE i.id=? AND i.account_id=? AND i.destination_key=? AND i.sub2_account_id=?
 		AND i.operation_id=? AND i.credential_version=? AND i.state='cleanup_pending' AND i.create_acknowledged=1
 		AND a.status='discarded' AND a.sub2_policy='discarded'
+		AND NOT (`+inspectionManagedBindingSQL+`)
 		AND i.credential_version=(SELECT MAX(id) FROM login_attempts WHERE account_id=i.account_id AND status='success')
 		AND e.source='cleanup_authorization' AND e.status='discarded'
 		AND e.dedupe_key='sub2-discarded:'||i.id||':'||i.sub2_account_id||':'||i.credential_version||':'||i.operation_id`,
@@ -69,6 +76,7 @@ func (s *Store) HasFreeSub2CleanupEvidence(ctx context.Context, binding Sub2Impo
 		WHERE i.id=? AND i.account_id=? AND i.destination_key=? AND i.sub2_account_id=?
 		AND i.operation_id=? AND i.credential_version=? AND i.state='cleanup_pending'
 		AND a.sub2_policy='free_local' AND i.create_acknowledged=1 AND la.status='success'
+		AND NOT (`+inspectionIndependentBindingSQL+`)
 		AND NOT EXISTS(SELECT 1 FROM login_attempts newer WHERE newer.account_id=a.id AND newer.status='success'
 			AND newer.id>la.id AND lower(trim(COALESCE(newer.plan_type,''))) NOT IN ('','free'))`,
 		binding.ID, binding.AccountID, binding.DestinationKey, binding.Sub2AccountID, binding.OperationID, binding.CredentialVersion).Scan(&currentPlan, &priorPlan)

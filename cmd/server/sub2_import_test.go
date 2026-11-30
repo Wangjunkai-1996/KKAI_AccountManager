@@ -324,7 +324,7 @@ func TestSub2ImportMissingPlanReleasesQueueAndHoldsDelivery(t *testing.T) {
 		{"missing_plan", "", "plus", "eligible", store.RecoveryPlanUnconfirmedMessage},
 		{"revoked_policy", "plus", "plus", "unknown", "当前账号未获准进入 Sub2 付费池，请核实套餐及账号策略"},
 		{"unconfirmed_account_plan", "plus", "", "eligible", "当前账号未获准进入 Sub2 付费池，请核实套餐及账号策略"},
-		{"free", "free", "free", "free_local", "当前账号仅保留在 AUTH 本地"},
+		{"free", "free", "free", "free_local", "Free 账号不进入 Sub2；可用后按供应设置自动接入生图号池"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()

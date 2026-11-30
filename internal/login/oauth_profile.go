@@ -154,7 +154,7 @@ func (p oauthProfile) callbackCode(raw, expectedState string) (string, error) {
 		if normalized == "" {
 			normalized = LoginErrorOAuth
 		}
-		return "", &authRejectionError{Code: normalized, Message: sanitizeLoginText(query.Get("error_description")), Stage: "oauth"}
+		return "", &authRejectionError{Code: normalized, Message: sanitizeLoginText(query.Get("error_description")), Stage: "oauth", webImagePersonalResponse: p == webImageOAuth}
 	}
 	if code := query.Get("code"); strings.TrimSpace(code) != "" {
 		return code, nil

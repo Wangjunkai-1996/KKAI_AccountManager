@@ -128,7 +128,7 @@ CREATE INDEX IF NOT EXISTS plan_confirmation_due ON plan_confirmation_items(stat
 }
 
 func normalizePlanConfirmationRequest(key string, ids []int64, internal bool) ([]int64, string, error) {
-	if len(key) < 1 || len(key) > 128 || len(ids) < 1 || len(ids) > 100 || (!internal && (strings.HasPrefix(key, "workspace-") || strings.HasPrefix(key, "image-"))) {
+	if len(key) < 1 || len(key) > 128 || len(ids) < 1 || len(ids) > 100 || (!internal && (strings.HasPrefix(key, "workspace-") || strings.HasPrefix(key, "image-") || strings.HasPrefix(key, "inspection-"))) {
 		return nil, "", ErrPlanConfirmationInvalid
 	}
 	for _, c := range key {
@@ -186,8 +186,12 @@ func lookupPlanConfirmationTx(ctx context.Context, tx *sql.Tx, key, hash string)
 var errWorkspaceOwnerVersion = errors.New("workspace review waiting for an older owner")
 
 func (s *Store) createPlanConfirmation(ctx context.Context, key string, ids []int64, eventID int64, imageWork ...ImageTask) (PlanConfirmationBatch, bool, error) {
+	return s.createPlanConfirmationSource(ctx, key, ids, eventID, nil, imageWork...)
+}
+
+func (s *Store) createPlanConfirmationSource(ctx context.Context, key string, ids []int64, eventID int64, inspection *InspectionFinding, imageWork ...ImageTask) (PlanConfirmationBatch, bool, error) {
 	var empty PlanConfirmationBatch
-	ids, hash, err := normalizePlanConfirmationRequest(key, ids, eventID > 0 || len(imageWork) > 0)
+	ids, hash, err := normalizePlanConfirmationRequest(key, ids, eventID > 0 || len(imageWork) > 0 || inspection != nil)
 	if err != nil {
 		return empty, false, err
 	}
@@ -198,6 +202,11 @@ func (s *Store) createPlanConfirmation(ctx context.Context, key string, ids []in
 	defer tx.Rollback()
 	if existing, found, err := lookupPlanConfirmationTx(ctx, tx, key, hash); found || err != nil {
 		return existing, found, err
+	}
+	if inspection != nil {
+		if err = validateInspectionPlanSource(ctx, tx, *inspection); err != nil {
+			return empty, false, err
+		}
 	}
 	if len(imageWork) > 0 {
 		if err := s.checkImageTaskTx(ctx, tx, imageWork[0], true); err != nil {
@@ -219,6 +228,9 @@ func (s *Store) createPlanConfirmation(ctx context.Context, key string, ids []in
 	}
 	for _, accountID := range ids {
 		account, reason, err := planConfirmationEligibilityTx(ctx, tx, accountID)
+		if err == nil && inspection != nil && reason == "outside_scope" {
+			reason, err = inspectionPlanCredentialsReason(ctx, tx, accountID)
+		}
 		if err != nil {
 			return empty, false, err
 		}
@@ -457,7 +469,9 @@ func (s *Store) ClaimPlanConfirmation(ctx context.Context, autoEnabled bool) (*P
 	// starts. Settle that receipt so it cannot block another plan request.
 	rows, err := tx.QueryContext(ctx, `UPDATE plan_confirmation_items AS item SET state='superseded',reason_code='version_changed',next_retry_at=NULL,finished_at=?1,updated_at=?1
  WHERE item.id IN (SELECT i.id FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id
- WHERE i.disposition='accepted' AND i.state IN ('queued','retry_wait') AND b.request_key LIKE 'image-%' AND NOT `+imagePlanCurrent+`)
+ WHERE i.disposition='accepted' AND i.state IN ('queued','retry_wait') AND
+ ((b.request_key LIKE 'image-%' AND NOT `+imagePlanCurrent+`) OR
+ (b.request_key LIKE 'inspection-%' AND NOT `+inspectionPlanIdentityCurrent+`)))
  RETURNING batch_id`, time.Now().UnixMilli())
 	if err != nil {
 		return nil, err
@@ -483,7 +497,13 @@ func (s *Store) ClaimPlanConfirmation(ctx context.Context, autoEnabled bool) (*P
 			return nil, err
 		}
 	}
-	err = tx.QueryRowContext(ctx, `SELECT i.id,i.account_id,i.source_version,COALESCE(i.attempt_id,0),i.retry_count,COALESCE(i.workspace_event_id,0),i.batch_id,CASE WHEN b.request_key LIKE 'image-%' THEN 'image' ELSE b.trigger END FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id WHERE i.disposition='accepted' AND i.state IN ('queued','retry_wait') AND (i.next_retry_at IS NULL OR i.next_retry_at<=?) AND b.state='active' AND (CASE WHEN b.request_key LIKE 'image-%' THEN ? AND `+imagePlanCurrent+` ELSE (b.trigger='manual' OR ?) END) ORDER BY i.id LIMIT 1`, time.Now().UnixMilli(), imageCfg.Enabled && imageCfg.Configured && imagePausedReason(imageCfg) == "", autoEnabled).Scan(&work.ID, &work.AccountID, &work.SourceVersion, &work.AttemptID, &work.RetryCount, &work.WorkspaceEventID, &work.BatchID, &work.Trigger)
+	err = tx.QueryRowContext(ctx, `SELECT i.id,i.account_id,i.source_version,COALESCE(i.attempt_id,0),i.retry_count,COALESCE(i.workspace_event_id,0),i.batch_id,
+ CASE WHEN b.request_key LIKE 'image-%' THEN 'image' WHEN b.request_key LIKE 'inspection-%' THEN 'inspection' ELSE b.trigger END
+ FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id WHERE i.disposition='accepted'
+ AND i.state IN ('queued','retry_wait') AND (i.next_retry_at IS NULL OR i.next_retry_at<=?) AND b.state='active'
+ AND (CASE WHEN b.request_key LIKE 'image-%' THEN ? AND `+imagePlanCurrent+`
+ WHEN b.request_key LIKE 'inspection-%' THEN ? AND `+inspectionPlanCurrent+`
+ ELSE (b.trigger='manual' OR ?) END) ORDER BY i.id LIMIT 1`, time.Now().UnixMilli(), imageCfg.Enabled && imageCfg.Configured && imagePausedReason(imageCfg) == "", autoEnabled, autoEnabled).Scan(&work.ID, &work.AccountID, &work.SourceVersion, &work.AttemptID, &work.RetryCount, &work.WorkspaceEventID, &work.BatchID, &work.Trigger)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, tx.Commit()
 	}
@@ -513,6 +533,15 @@ func (s *Store) BeginPlanConfirmation(ctx context.Context, lease *AccountRecover
 	if err = validatePlanWorkTx(ctx, tx, work, true); err != nil {
 		return Attempt{}, err
 	}
+	if work.Trigger == "inspection" {
+		var current bool
+		if err = tx.QueryRowContext(ctx, `SELECT `+inspectionPlanCurrent+` FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id WHERE i.id=?`, work.ID).Scan(&current); err != nil {
+			return Attempt{}, err
+		}
+		if !current {
+			return Attempt{}, ErrPlanConfirmationStale
+		}
+	}
 	if work.Trigger == "image" {
 		var current bool
 		if err = tx.QueryRowContext(ctx, `SELECT `+imagePlanCurrent+` FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id WHERE i.id=?`, work.ID).Scan(&current); err != nil {
@@ -539,6 +568,9 @@ func (s *Store) BeginPlanConfirmation(ctx context.Context, lease *AccountRecover
 		}
 	}
 	account, reason, err := planConfirmationEligibilityTx(ctx, tx, work.AccountID)
+	if err == nil && work.Trigger == "inspection" && reason == "outside_scope" {
+		reason, err = inspectionPlanCredentialsReason(ctx, tx, work.AccountID)
+	}
 	if err != nil {
 		return Attempt{}, err
 	}
@@ -716,7 +748,7 @@ func (s *Store) RecoverPlanConfirmations(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT i.id,i.account_id,i.batch_id,i.source_version,COALESCE(i.attempt_id,0),COALESCE(a.status,''),COALESCE(a.plan_type,''),COALESCE(a.error_code,''),COALESCE(a.retryable,0),i.next_retry_at FROM plan_confirmation_items i LEFT JOIN login_attempts a ON a.id=i.attempt_id AND a.account_id=i.account_id AND a.plan_confirmation_item_id=i.id WHERE i.disposition='accepted' AND i.state='running'`)
+	rows, err := tx.QueryContext(ctx, `SELECT i.id,i.account_id,i.batch_id,i.source_version,COALESCE(i.attempt_id,0),COALESCE(a.status,''),COALESCE(a.plan_type,''),COALESCE(a.error_code,''),COALESCE(a.retryable,0),i.next_retry_at,CASE WHEN b.request_key LIKE 'inspection-%' THEN 'inspection' ELSE b.trigger END FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id LEFT JOIN login_attempts a ON a.id=i.attempt_id AND a.account_id=i.account_id AND a.plan_confirmation_item_id=i.id WHERE i.disposition='accepted' AND i.state='running'`)
 	if err != nil {
 		return err
 	}
@@ -729,7 +761,7 @@ func (s *Store) RecoverPlanConfirmations(ctx context.Context) error {
 	var list []pending
 	for rows.Next() {
 		var p pending
-		if err = rows.Scan(&p.work.ID, &p.work.AccountID, &p.work.BatchID, &p.work.SourceVersion, &p.work.AttemptID, &p.status, &p.plan, &p.code, &p.retryable, &p.nextRetryAt); err != nil {
+		if err = rows.Scan(&p.work.ID, &p.work.AccountID, &p.work.BatchID, &p.work.SourceVersion, &p.work.AttemptID, &p.status, &p.plan, &p.code, &p.retryable, &p.nextRetryAt, &p.work.Trigger); err != nil {
 			rows.Close()
 			return err
 		}
@@ -752,6 +784,9 @@ func (s *Store) RecoverPlanConfirmations(ctx context.Context) error {
 			}
 		} else {
 			account, why, err := planConfirmationEligibilityTx(ctx, tx, p.work.AccountID)
+			if err == nil && p.work.Trigger == "inspection" && why == "outside_scope" {
+				why, err = inspectionPlanCredentialsReason(ctx, tx, p.work.AccountID)
+			}
 			if err != nil {
 				return err
 			}
