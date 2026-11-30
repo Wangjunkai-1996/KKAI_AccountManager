@@ -17,6 +17,10 @@
         retry_wait: '等待重试', review_required: '需处理', paused: '已暂停', removing: '移除中', removed: '已移除'
     };
     const actionLabels = {enroll: '接入生图', retry: '重试', pause: '暂停供应', resume: '恢复供应', remove: '移出生图池', backfill: '手动接入'};
+    const operationOutcomes = {
+        installed: '原操作已通过接入验收', paused: '原操作已确认暂停', removed: '原操作已确认移除',
+        validation_failed: '原操作未通过验收', superseded_unconfirmed: '原操作已被替代，接入结果未确认'
+    };
     const reasons = {
         invalid_password: '请更新登录资料', incorrect_password: '请更新登录资料', invalid_otp: '请更新 TOTP 资料',
         invalid_totp: '请更新 TOTP 资料', invalid_mfa: '请更新验证资料', needs_credentials: '请补齐登录资料',
@@ -111,6 +115,22 @@
         if (!batch) return;
         ui.Progress.textContent = `已登记 ${batch.accepted} 项 · 仍待核对或提交 ${batch.remaining.length} 项 · 状态冲突 ${batch.conflicts} 项` +
             (batch.rejected ? ` · 未接受 ${batch.rejected} 项` : '');
+    }
+
+    function operationNotice(data) {
+        const operation = data.operation;
+        if (operation?.operation_id !== data.operation_id || operation.account_id !== data.account_id) return '';
+        const outcome = operation.operation_outcome;
+        let label = own(operationOutcomes, outcome) ? operationOutcomes[outcome] : '';
+        if (operation.superseded && outcome !== 'superseded_unconfirmed') {
+            label = label ? label + ' · 后续操作已替代' : '原操作已被替代，接入结果待核对';
+        } else if (!label && ['review_required', 'canceled'].includes(operation.task_state)) {
+            label = '原操作需处理';
+        }
+        if (!label) return '';
+        const code = operation.operation_reason || operation.task_reason;
+        const reason = own(reasons, code) ? ' · ' + reasons[code] : '';
+        return label + reason + '。当前供应状态见账号列表。';
     }
 
     function controls() {
@@ -438,13 +458,15 @@
         const batch = pending;
         sending = true;
         controls();
+        let receiptNotice = '';
         try {
             while (batch.remaining.length && isOpen()) {
                 const request = batch.remaining[0];
                 batch.uncertain = true;
                 persist();
                 const response = await fetchJSON('actions', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});
-                const data = await response.json();
+                // The administrator wrapper can reject an origin with plain text.
+                const data = response.status === 403 ? null : await response.json();
                 if (response.status === 409) {
                     batch.conflicts++;
                     ui.Notice.textContent = own(conflicts, data?.code) ? conflicts[data.code] : '账号状态已更新，请刷新后重新选择。';
@@ -454,6 +476,7 @@
                 } else if ([200, 202].includes(response.status) && data?.account_id === request.account_id &&
                     typeof data.operation_id === 'string' && data.operation_id && data.image_supply && Array.isArray(data.image_actions)) {
                     batch.accepted++;
+                    receiptNotice = operationNotice(data);
                 } else throw Error();
                 batch.remaining.shift();
                 batch.uncertain = false;
@@ -462,7 +485,7 @@
             }
             if (!batch.remaining.length) {
                 pending = null;
-                if (!batch.conflicts && !batch.rejected) ui.Notice.textContent = '操作已登记，后台继续处理。';
+                if (!batch.conflicts && !batch.rejected) ui.Notice.textContent = receiptNotice || '操作已登记，后台继续处理。';
             }
         } catch (_) {
             ui.Notice.textContent = '提交结果待核对。重试会沿用原请求。';

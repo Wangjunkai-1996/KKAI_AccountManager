@@ -64,7 +64,12 @@ func (cfg imageConfig) public() ImageSupplySettings {
 }
 
 func (s *Store) migrateImageSupply() error {
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
 CREATE TABLE IF NOT EXISTS image_bindings (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  source_instance TEXT NOT NULL, target_instance TEXT NOT NULL, auth_account_id INTEGER NOT NULL CHECK(auth_account_id>0),
@@ -97,7 +102,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS image_tasks_one_active ON image_tasks(binding_
 CREATE UNIQUE INDEX IF NOT EXISTS image_tasks_invalid_revision ON image_tasks(binding_id,invalid_active_revision,invalid_credential_revision) WHERE invalid_active_revision IS NOT NULL;
 CREATE INDEX IF NOT EXISTS image_tasks_due ON image_tasks(state,phase,next_retry_at,id);
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	if err = migrateImageOperationHistory(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type imageQuerier interface {
@@ -290,6 +301,10 @@ func (s *Store) SetImageSupplyStatus(ctx context.Context, pausedReason string, c
 		case "configuration", "integration_auth", "target_instance_mismatch", "target_unavailable":
 			cfg.PausedReason = ""
 		}
+	} else if (cfg.PausedReason == "reconcile_conflict" || cfg.PausedReason == "target_state_regressed") &&
+		(pausedReason == "configuration" || pausedReason == "integration_auth" || pausedReason == "target_instance_mismatch" || pausedReason == "target_unavailable") {
+		// Recovered connectivity cannot prove that the target's data is current.
+		return nil
 	} else {
 		cfg.PausedReason = pausedReason
 	}
@@ -487,8 +502,7 @@ func enqueueImageTaskTx(ctx context.Context, tx *sql.Tx, b imageBinding, intent 
 	if err != nil {
 		return 0, "", err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='canceled',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
- WHERE binding_id=? AND state IN ('queued','running','retry_wait','review_required')`, now, b.ID); err != nil {
+	if err = supersedeImageTasks(ctx, tx, b.ID, now, true); err != nil {
 		return 0, "", err
 	}
 	rev := max(b.ManagedRevision, b.AcceptedRevision) + 1
@@ -720,10 +734,11 @@ type ImageSupplyRow struct {
 }
 
 type ImageSupplyReceipt struct {
-	OperationID  string             `json:"operation_id"`
-	AccountID    int64              `json:"account_id"`
-	ImageSupply  *ImageSupplyStatus `json:"image_supply"`
-	ImageActions []string           `json:"image_actions"`
+	OperationID  string                 `json:"operation_id"`
+	AccountID    int64                  `json:"account_id"`
+	ImageSupply  *ImageSupplyStatus     `json:"image_supply"`
+	ImageActions []string               `json:"image_actions"`
+	Operation    *ImageOperationHistory `json:"operation,omitempty"`
 }
 
 type ImageSupplyFilter struct {
@@ -1130,6 +1145,10 @@ func (s *Store) ApplyImageSupplyAction(ctx context.Context, req ImageSupplyActio
 		return receipt, replay, err
 	}
 	receipt.ImageActions, receipt.ImageSupply = row.ImageActions, row.ImageSupply
+	receipt.Operation, err = imageOperationHistory(ctx, tx, cfg, receipt.OperationID)
+	if err != nil {
+		return receipt, replay, err
+	}
 	return receipt, replay, tx.Commit()
 }
 
@@ -1162,7 +1181,8 @@ func (s *Store) scanImageTask(row scanner) (ImageTask, error) {
 }
 
 func (s *Store) recoverImageTasks() error {
-	_, err := s.db.Exec(`UPDATE image_tasks SET state='retry_wait',claim_generation=claim_generation+1,next_retry_at=?,updated_at=? WHERE state='running'`,
+	_, err := s.db.Exec(`UPDATE image_tasks SET state='retry_wait',claim_generation=claim_generation+1,
+ last_reason=coalesce(last_reason,'interrupted'),next_retry_at=?,updated_at=? WHERE state='running'`,
 		time.Now().UnixMilli(), time.Now().UnixMilli())
 	return err
 }
@@ -1274,7 +1294,7 @@ func (s *Store) MarkImageLoginStarted(ctx context.Context, task ImageTask) error
 		return err
 	}
 	now := time.Now().UnixMilli()
-	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET attempts=attempts+1,updated_at=? WHERE id=?`, now, task.ID); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET attempts=attempts+1,last_reason=NULL,updated_at=? WHERE id=?`, now, task.ID); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET state=CASE WHEN intent_reason='reauthorize' THEN 'recovering' ELSE 'logging_in' END,updated_at=? WHERE id=?`, now, task.BindingID); err != nil {
@@ -1311,7 +1331,7 @@ func (s *Store) SaveImageLoginResult(ctx context.Context, task ImageTask, creden
 		return err
 	}
 	now := time.Now().UnixMilli()
-	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET phase='apply',state='queued',payload_cipher=?,updated_at=? WHERE id=?`, cipher, now, task.ID); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET phase='apply',state='queued',last_reason=NULL,payload_cipher=?,updated_at=? WHERE id=?`, cipher, now, task.ID); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET state='delivering',updated_at=? WHERE id=?`, now, task.BindingID); err != nil {
@@ -1332,7 +1352,7 @@ func (s *Store) MarkImageTaskSent(ctx context.Context, task ImageTask) error {
 	if err = s.checkImageTaskTx(ctx, tx, task, true); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE image_tasks SET sent=1,updated_at=? WHERE id=?`, time.Now().UnixMilli(), task.ID)
+	_, err = tx.ExecContext(ctx, `UPDATE image_tasks SET sent=1,last_reason=NULL,updated_at=? WHERE id=?`, time.Now().UnixMilli(), task.ID)
 	if err != nil {
 		return err
 	}
@@ -1356,10 +1376,10 @@ func (s *Store) SettleImageTask(ctx context.Context, task ImageTask, state, reas
 		nextAt = next.UnixMilli()
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE image_tasks SET phase=CASE WHEN sent=1 AND phase='apply' THEN 'verify' ELSE phase END,
- state=?,next_retry_at=?,updated_at=?,payload_cipher=CASE WHEN ? IN ('review_required','canceled') THEN NULL ELSE payload_cipher END
+ state=?,last_reason=?,next_retry_at=?,updated_at=?,payload_cipher=CASE WHEN ? IN ('review_required','canceled') THEN NULL ELSE payload_cipher END
  WHERE id=? AND operation_id=? AND claim_generation=? AND state='running' AND phase=? AND EXISTS
  (SELECT 1 FROM image_bindings b WHERE b.id=image_tasks.binding_id AND b.managed_revision=image_tasks.managed_revision)`,
-		state, nextAt, now, state, task.ID, task.OperationID, task.ClaimGeneration, task.Phase)
+		state, imageTaskReason(reason), nextAt, now, state, task.ID, task.OperationID, task.ClaimGeneration, task.Phase)
 	if err != nil {
 		return err
 	}
@@ -1508,10 +1528,16 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 	installed := !row.TerminalBlocked && row.DesiredState == "active" && row.ActiveRevision == row.AcceptedRevision &&
 		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
 	if installed {
-		if row.WebUserID == nil || strings.TrimSpace(*row.WebUserID) == "" || row.CredentialRevision == 0 {
+		if !imageInstalledIdentity(b, row) {
 			return ErrImageConflict
 		}
 		webUser = strings.TrimSpace(*row.WebUserID)
+	}
+	operationResult := imageReceiptResult(b, row, receiptCreated, time.Now().UTC())
+	if row.AcceptedRevision < b.ManagedRevision && operationResult.Outcome != "" {
+		if err = archiveSupersededImageResult(ctx, tx, receiptID, row.OperationID, operationResult); err != nil {
+			return err
+		}
 	}
 	now := time.Now().UnixMilli()
 	row.mergeUsage(b.Remote)
@@ -1552,21 +1578,24 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 	confirmedInvalid := activeObservation && imageAuthInvalid(ob, webUser)
 	if row.AcceptedRevision == b.ManagedRevision {
 		desired, permanent := row.DesiredState, row.Permanent
+		if err = recordImageReceiptResult(ctx, tx, receiptID, operationResult); err != nil {
+			return err
+		}
 		switch {
 		case row.State == "review_required" && desired == "active" && !row.TerminalBlocked:
 			state, reason = "review_required", "plan_unconfirmed"
 			if ob != nil {
 				reason = ob.Code
 			}
-			if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='review_required',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
- WHERE id=? AND state IN `+imageWorkStates, now, receiptID); err != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='review_required',last_reason=?,payload_cipher=NULL,next_retry_at=NULL,updated_at=?
+ WHERE id=? AND state IN `+imageWorkStates, imageTaskReason(reason), now, receiptID); err != nil {
 				return err
 			}
 		case row.ActiveRevision == b.ManagedRevision && (desired == "active" && !row.TerminalBlocked &&
 			(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required" && confirmedInvalid) ||
 			desired == "paused" && row.State == "paused" || desired == "removed" && row.State == "removed" && (!permanent || row.TerminalBlocked)):
 			state, reason = row.State, b.IntentReason
-			result, err := tx.ExecContext(ctx, `UPDATE image_tasks SET state='done',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
+			result, err := tx.ExecContext(ctx, `UPDATE image_tasks SET state='done',last_reason=NULL,payload_cipher=NULL,next_retry_at=NULL,updated_at=?
  WHERE id=? AND state IN `+imageWorkStates, now, receiptID)
 			if err != nil {
 				return err
@@ -1592,7 +1621,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 	}
 	if row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" {
 		state, reason = "review_required", "official_terminal_unconfirmed"
-		if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='review_required',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
+		if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='review_required',last_reason='official_terminal_unconfirmed',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
  WHERE binding_id=? AND desired_state='active' AND state IN `+imageWorkStates, now, b.ID); err != nil {
 			return err
 		}
@@ -1654,8 +1683,9 @@ func (s *Store) enqueueImageReviewTx(ctx context.Context, tx *sql.Tx, b imageBin
 	if b.ReviewStreak > 0 {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE image_tasks SET state='canceled',payload_cipher=NULL,next_retry_at=NULL,updated_at=?
- WHERE binding_id=? AND state IN `+imageWorkStates, now, b.ID); err != nil {
+	// Review shares the failed operation's management revision. Its diagnosis
+	// remains available to the operator while the review is pending.
+	if err := supersedeImageTasks(ctx, tx, b.ID, now, false); err != nil {
 		return err
 	}
 	op, err := newImageOperationID()

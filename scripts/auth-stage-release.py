@@ -29,6 +29,7 @@ ROOT = Path("/opt/openai-login")
 DB = Path("/var/lib/openai-login/data/accounts.db")
 KEY = Path("/var/lib/openai-login/data/accounts.key")
 SERVICE = "openai-login"
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
 def call(argv, *, timeout=120, check=True, capture=False, env=None):
@@ -129,7 +130,7 @@ def runtime_check(release: Path, smoke: Path, env: dict[str, str], out: Path):
     if not all(required.values()):
         raise RuntimeError("candidate did not expose DISPLAY and XAUTHORITY")
     runtime_env = {
-        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": SYSTEM_PATH,
         "HOME": "/var/lib/openai-login",
         "DISPLAY": required["DISPLAY"],
         "XAUTHORITY": required["XAUTHORITY"],
@@ -137,10 +138,12 @@ def runtime_check(release: Path, smoke: Path, env: dict[str, str], out: Path):
         "PLAYWRIGHT_DRIVER_PATH": str(release / "driver"),
         "OPENAI_LOGIN_STARTUP_SMOKE": "1",
     }
-    cmd = ["runuser", "-u", SERVICE, "--", "env"]
+    if env.get("OPENAI_LOGIN_CHROME_PATH"):
+        runtime_env["OPENAI_LOGIN_CHROME_PATH"] = env["OPENAI_LOGIN_CHROME_PATH"]
+    cmd = ["runuser", "-u", SERVICE, "--", "/usr/bin/env", "-i"]
     cmd += [f"{k}={v}" for k, v in runtime_env.items()]
     cmd += [str(release / "verify-runtime.sh"), str(release), str(smoke)]
-    result = call(cmd, timeout=180, capture=True, check=False)
+    result = call(cmd, timeout=180, capture=True, check=False, env={"PATH": SYSTEM_PATH})
     evidence = result.stdout + result.stderr
     out.write_text(evidence, encoding="utf-8")
     if result.returncode:
@@ -150,20 +153,27 @@ def runtime_check(release: Path, smoke: Path, env: dict[str, str], out: Path):
 
 def launch(release: Path, db: Path, key: Path, port: int, log: Path):
     env = {
-        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": SYSTEM_PATH,
         "HOME": "/var/lib/openai-login", "OPENAI_LOGIN_DB": str(db),
         "OPENAI_LOGIN_ADMIN_CONFIG": os.environ["OPENAI_LOGIN_ADMIN_CONFIG"],
         "OPENAI_LOGIN_KEY": str(key), "PLAYWRIGHT_NODEJS_PATH": str(release / "node"),
         "PLAYWRIGHT_DRIVER_PATH": str(release / "driver"), "OPENAI_LOGIN_PROXY": "",
         "SUB2API_BASE_URL": "", "SUB2API_ADMIN_API_KEY": "", "AUTH_INSTANCE_ID": "default",
     }
-    command = ["runuser", "-u", SERVICE, "--", "env"] + [f"{k}={v}" for k, v in env.items()]
+    if os.environ.get("OPENAI_LOGIN_CHROME_PATH"):
+        env["OPENAI_LOGIN_CHROME_PATH"] = os.environ["OPENAI_LOGIN_CHROME_PATH"]
+    command = ["runuser", "-u", SERVICE, "--", "/usr/bin/env", "-i"] + [f"{k}={v}" for k, v in env.items()]
     command += ["/usr/bin/xvfb-run", "-a", "--server-args=-screen 0 1920x1080x24 -nolisten tcp",
                 str(release / "openai-login-web"), "-bind=127.0.0.1", f"-port={port}",
                 "-headless=false", "-open-browser=false", "-max-concurrent=1", "-rate-limit=30",
                 "-login-timeout=3m", "-browser-compat=false"]
     handle = log.open("w", encoding="utf-8")
-    proc = subprocess.Popen(command, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        proc = subprocess.Popen(command, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True,
+                                env={"PATH": SYSTEM_PATH})
+    except BaseException:
+        handle.close()
+        raise
     return proc, handle
 
 
@@ -238,40 +248,46 @@ def stop_candidate_plan_confirmations(db, now):
                   WHERE state IN ('active','stopping')""", (now,))
 
 
+def isolate_candidate_work(db, now):
+    tables = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for pair in ({"account_check_batches", "account_checks"}, {"image_bindings", "image_tasks"}):
+        if tables & pair and not pair <= tables:
+            raise RuntimeError(f"incomplete candidate schema: {sorted(pair)}")
+
+    def stop(table, assignments, predicate, args=()):
+        if table in tables:
+            db.execute(f"UPDATE {table} SET {assignments} WHERE {predicate}", args)
+            if db.execute(f"SELECT 1 FROM {table} WHERE {predicate} LIMIT 1").fetchone():
+                raise RuntimeError(f"candidate still has active work in {table}")
+
+    db.execute("""INSERT INTO recovery_settings(id,enabled) VALUES(1,0)
+                  ON CONFLICT(id) DO UPDATE SET enabled=0""")
+    stop_candidate_plan_confirmations(db, now)
+    stop("login_attempts", "status='interrupted',finished_at=?", "status='running'", (now // 1000,))
+    stop("accounts", "status='interrupted',updated_at=?", "status='running'", (now // 1000,))
+    for table, states in (
+        ("account_deliveries", "'queued','checking','importing','retry_wait'"),
+        ("account_credential_repairs", "'queued','checking','retry_wait','recovery_queued','image_waiting_receipt','image_queued'"),
+        ("account_recovery_rechecks", "'pending','checking'"),
+        ("account_recovery_tasks", "'queued','validating','disabling_schedule','logging_in','login_succeeded','identity_verified','refreshing_credentials','applying_credentials','credentials_applied','enabling_schedule'"),
+    ):
+        stop(table, "state='canceled',manual_action='candidate_stage',updated_at=?",
+             f"state IN ({states})", (now,))
+    stop("account_check_batches", "state='stopped',finished_at=?", "state IN ('active','stopping')", (now,))
+    stop("account_checks", "state='canceled',finished_at=?", "state IN ('queued','running')", (now,))
+    stop("sub2_imports", "state=CASE WHEN state='queued' THEN 'failed' ELSE 'unknown' END,last_error='candidate staging',updated_at=?",
+         "state IN ('queued','sending','confirming')", (now // 1000,))
+    stop("image_tasks", "state='canceled',payload_cipher=NULL,next_retry_at=NULL,updated_at=?",
+         "state IN ('queued','running','retry_wait','review_required','superseded_pending')", (now,))
+    stop("image_tasks", "payload_cipher=NULL", "payload_cipher IS NOT NULL")
+
+
 def prepare_candidate(source: Path, target: Path, key_source: Path, key_target: Path, workspace_migration: Path):
     backup_database(source, target)
     shutil.copy2(key_source, key_target)
     migration = rehearse_workspace_migration(target, workspace_migration)
-    now = int(time.time() * 1000)
     with sqlite3.connect(target) as db:
-        db.execute("""INSERT INTO recovery_settings(id,enabled) VALUES(1,0)
-                      ON CONFLICT(id) DO UPDATE SET enabled=0""")
-        stop_candidate_plan_confirmations(db, now)
-        try:
-            db.execute("UPDATE login_attempts SET status='interrupted',finished_at=? WHERE status='running'", (now,))
-            db.execute("UPDATE accounts SET status='interrupted',updated_at=? WHERE status='running'", (now,))
-        except sqlite3.OperationalError:
-            pass
-        # Candidate-only work must never call production APIs during staging.
-        for table, states in (("account_deliveries", ("queued", "checking", "importing")),
-                              ("account_credential_repairs", ("queued", "checking")),
-                              ("account_recovery_rechecks", ("pending", "checking")),
-                              ("account_recovery_tasks", ("queued", "validating", "disabling_schedule", "logging_in", "login_succeeded", "identity_verified", "refreshing_credentials", "applying_credentials", "credentials_applied", "enabling_schedule"))):
-            try:
-                marks = ",".join("?" for _ in states)
-                db.execute(f"UPDATE {table} SET state='canceled',manual_action='candidate_stage',updated_at=? WHERE state IN ({marks})", (now, *states))
-            except sqlite3.OperationalError:
-                pass
-        try:
-            db.execute("UPDATE account_check_batches SET state='stopped',finished_at=? WHERE state IN ('active','stopping')", (now,))
-            db.execute("UPDATE account_checks SET state='canceled',finished_at=? WHERE state IN ('queued','running')", (now,))
-        except sqlite3.OperationalError:
-            pass
-        try:
-            db.execute("UPDATE sub2_imports SET state=CASE WHEN state='queued' THEN 'failed' ELSE 'unknown' END,last_error='candidate staging',updated_at=? WHERE state IN ('queued','sending','confirming')", (now,))
-        except sqlite3.OperationalError:
-            pass
-        db.commit()
+        isolate_candidate_work(db, int(time.time() * 1000))
     if integrity(target) != "ok":
         raise RuntimeError(f"candidate integrity check failed: {target}")
     return migration
@@ -350,6 +366,8 @@ def main():
         compat.mkdir(mode=0o700)
         compat_db, compat_key = compat / "accounts.db", compat / "accounts.key"
         backup_database(cdb, compat_db); shutil.copy2(ckey, compat_key)
+        with sqlite3.connect(compat_db) as db:
+            isolate_candidate_work(db, int(time.time() * 1000))
         os.chown(compat, account.pw_uid, account.pw_gid); os.chown(compat_db, account.pw_uid, account.pw_gid); os.chown(compat_key, account.pw_uid, account.pw_gid)
         old_proc, old_handle = launch(current, compat_db, compat_key, 28083, compat / "compat.log")
         try:

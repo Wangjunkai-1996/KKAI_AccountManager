@@ -71,20 +71,32 @@ func (s *imageSupplyService) loop(lane string) {
 	var nextReconcile time.Time
 	for s.ctx.Err() == nil {
 		if !s.storageFailed.Load() {
-			if lane == "control" && time.Now().After(nextReconcile) {
-				s.reconcile()
-				nextReconcile = time.Now().Add(time.Minute)
-			}
-			task, err := s.store.ClaimImageTask(s.ctx, lane)
-			if err != nil {
-				s.storageError(err)
-			}
-			if task != nil {
-				if lane == "login" {
-					s.executeLogin(*task)
-				} else {
-					s.executeControl(*task)
+			reconciledOld := false
+			if lane == "control" {
+				if time.Now().After(nextReconcile) {
+					s.reconcile()
+					nextReconcile = time.Now().Add(time.Minute)
 				}
+				// Each pass can inspect one old operation and advance one current
+				// task, so neither backlog can starve the other.
+				if !s.storageFailed.Load() {
+					reconciledOld = s.reconcileSuperseded()
+				}
+			}
+			if !s.storageFailed.Load() {
+				task, err := s.store.ClaimImageTask(s.ctx, lane)
+				if err != nil {
+					s.storageError(err)
+				} else if task != nil {
+					if lane == "login" {
+						s.executeLogin(*task)
+					} else {
+						s.executeControl(*task)
+					}
+					continue
+				}
+			}
+			if reconciledOld && !s.storageFailed.Load() {
 				continue
 			}
 		}
@@ -94,6 +106,52 @@ func (s *imageSupplyService) loop(lane string) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (s *imageSupplyService) reconcileSuperseded() bool {
+	task, err := s.store.NextSupersededImageTask(s.ctx)
+	if err != nil {
+		s.storageError(err)
+		return false
+	}
+	if task == nil {
+		return false
+	}
+	var row *store.ImageRemoteAccount
+	var pointErr error
+	if task.SourceInstance != s.client.source || task.TargetInstance != s.client.target {
+		pointErr = &imageManagementError{code: "target_instance_mismatch"}
+	} else {
+		ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+		row, pointErr = s.client.point(ctx, task.AccountID)
+		cancel()
+	}
+	if s.ctx.Err() != nil {
+		return false
+	}
+	if row != nil && (row.AcceptedRevision <= 0 || row.ActiveRevision < 0 || row.ActiveRevision > row.AcceptedRevision || row.CredentialRevision < 0) {
+		pointErr = &imageManagementError{code: "invalid_response"}
+	}
+	settleCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	delay := time.Minute
+	if pointErr != nil {
+		// A failed read supplies no evidence about the older operation.
+		row = nil
+		var remote *imageManagementError
+		if errors.As(pointErr, &remote) {
+			if remote.retryAfter > delay {
+				delay = remote.retryAfter
+			}
+			switch remote.code {
+			case "configuration", "integration_auth", "target_instance_mismatch":
+				s.storageError(s.store.SetImageSupplyStatus(settleCtx, remote.code, nil))
+			}
+		}
+	}
+	err = s.store.ReconcileSupersededImageTask(settleCtx, *task, row, time.Now().Add(delay))
+	s.storageError(err)
+	return err == nil
 }
 func (s *imageSupplyService) storageError(err error) {
 	if err == nil || errors.Is(err, store.ErrImageStale) || errors.Is(err, context.Canceled) {

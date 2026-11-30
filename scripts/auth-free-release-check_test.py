@@ -21,7 +21,12 @@ class FreeReleaseCheckTests(unittest.TestCase):
     def test_release_metadata_no_personal_output(self):
         row = dict.fromkeys(check.ROW)
         row.update(account_id=1, email='synthetic@example.test', has_oauth=True, has_login_credentials=True,
-                   can_confirm=True, candidate_reasons=[], source='first_free', eligibility='available')
+                   can_confirm=True, candidate_reasons=[], image_actions=['pause'], source='first_free', eligibility='available')
+        supply = dict.fromkeys(check.IMAGE)
+        event = dict(seq=1, at='now', outcome='failure', charge='unknown',
+                     diagnostic=dict(id='0' * 32, stage='generate', code='upstream_timeout'))
+        supply.update(recent_usage=[event], cycle_success_ranges=[[2, 3]], current_task=dict.fromkeys(check.IMAGE_TASK))
+        row['image_supply'] = supply
         batch = dict(id='1' * 32, state='active', trigger='manual', pause_reason=None, created_at='now',
                      finished_at=None, counts=dict.fromkeys(check.TOTALS, 0))
         batch['counts'].update(accepted=1, requested=1)
@@ -53,10 +58,26 @@ class FreeReleaseCheckTests(unittest.TestCase):
             self.assertNotIn(batch['id'], json.dumps(result))
             with self.assertRaisesRegex(check.CheckFailed, 'static digest mismatch'):
                 check.check(28082, hashes | {'/': '0' * 64})
+            event['diagnostic']['access_token'] = 'fixture'
+            with self.assertRaisesRegex(check.CheckFailed, 'metadata field mismatch'):
+                check.check(28082, hashes)
+            del event['diagnostic']['access_token']
+            row['image_supply'] = None
+            check.list_counts(self.page([row]), 'free')
             row['access_token'] = 'synthetic-secret-value'
             with self.assertRaisesRegex(check.CheckFailed, 'metadata field mismatch'):
                 check.check(28082, hashes)
         self.assertNotIn('/api/history', requests)
+
+    def test_static_manifest_matches_registered_scripts(self):
+        root = Path(__file__).resolve().parents[1] / 'cmd/server'
+        server = (root / 'main.go').read_text()
+        import re
+        scripts = set(re.findall(r'mux\.HandleFunc\("(/api/[^"]+\.js)"', server))
+        self.assertEqual(set(check.ASSETS), {'/'} | scripts)
+        for name in check.ASSETS.values():
+            self.assertIn('//go:embed ' + name + '\n', server)
+            self.assertTrue((root / name).is_file())
 
 
 if __name__ == '__main__':

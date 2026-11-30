@@ -33,6 +33,9 @@ for counters in ({'login': None}, {'login': 1}):
     else:
         raise AssertionError(f'unsafe task counts accepted: {counters}')
 
+deploy.assert_idle({'image_tasks_running': 0, 'image_writes_unresolved': 0,
+                    'durable_image_work': {'unsent_queue': 4, 'readonly_reconciliation': 1}})
+
 
 def failed_release(counts, fail_start=False, fail_migration=False):
     with tempfile.TemporaryDirectory() as directory:
@@ -91,9 +94,9 @@ def failed_release(counts, fail_start=False, fail_migration=False):
         return commands, (root / 'current').resolve().name
 
 
-commands, active = failed_release([{'login': 0}, {'login': 1}])
+commands, active = failed_release([{'image_tasks_running': 0}, {'image_tasks_running': 1}])
 assert commands == [] and active == 'old', (commands, active)
-commands, active = failed_release([{'login': 0}, {'login': 0}, {'login': 1}])
+commands, active = failed_release([{'image_writes_unresolved': 0}, {'image_writes_unresolved': 0}, {'image_writes_unresolved': 1}])
 assert commands == [['systemctl', 'stop', deploy.SERVICE], ['systemctl', 'start', deploy.SERVICE]], commands
 assert active == 'old', active
 commands, active = failed_release([{'login': 0}] * 3, fail_start=True)
@@ -228,3 +231,29 @@ def poll_fixture(snapshots, expect_success):
 poll_fixture([baseline, first], True)
 poll_fixture([baseline], False)
 print("PASS: fresh progress, valid empty and partial rounds, latest failures, restart, missing fields and polling deadline")
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "image.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE account_credential_repairs(state TEXT)")
+        conn.commit()
+        assert deploy.counts(path)["image_tasks_running"] == 0
+        conn.execute("CREATE TABLE image_bindings(id INTEGER, accepted_revision INTEGER)")
+        conn.commit()
+        assert deploy.counts(path)["image_writes_unresolved"] is None
+        conn.executescript("""CREATE TABLE image_tasks(binding_id INTEGER, managed_revision INTEGER, state TEXT, sent INTEGER);
+            INSERT INTO account_credential_repairs VALUES('checking'),('retry_wait');
+            INSERT INTO image_bindings VALUES(1,3),(2,0);
+            INSERT INTO image_tasks VALUES(1,4,'running',0),(1,3,'retry_wait',1),
+                (1,2,'superseded_pending',1),(2,1,'superseded_pending',1),
+                (2,2,'superseded_pending',0),(1,1,'queued',0),(2,1,'retry_wait',0),
+                (1,2,'done',1),(1,1,'receipt',0);""")
+    report = deploy.counts(path)
+    assert (report["repairs_active"], report["image_tasks_running"], report["image_writes_unresolved"]) == (1, 1, 2)
+    assert report["durable_image_work"] == {"unsent_queue": 2, "readonly_reconciliation": 2}
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE image_bindings RENAME COLUMN accepted_revision TO invalid_column")
+    report = deploy.counts(path)
+    assert report["image_writes_unresolved"] is None
+    assert report["durable_image_work"]["readonly_reconciliation"] is None
+print("PASS: running and unresolved image writes block, durable work is reported, and SQL failure is explicit")

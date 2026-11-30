@@ -11,9 +11,15 @@ from urllib.error import HTTPError
 from auth_ops import open_local
 
 ASSETS = {'/': 'index.html', '/api/client.js': 'client.js',
-          '/api/account-checks.js': 'account-checks.js', '/api/free-accounts.js': 'free-accounts.js'}
+          '/api/account-checks.js': 'account-checks.js', '/api/free-accounts.js': 'free-accounts.js',
+          '/api/free-image-supply.js': 'free-image-supply.js', '/api/image-supply-quota.js': 'image-supply-quota.js'}
 ROW = set('account_id email credential_version current_plan plan_observed_at last_free_at source eligibility expires_at '
-          'has_login_credentials has_oauth can_confirm active_item_id last_result_code candidate_reasons'.split())
+          'has_login_credentials has_oauth can_confirm active_item_id last_result_code candidate_reasons '
+          'image_supply image_actions'.split())
+IMAGE = set('revision state reason quota_remaining quota_reset_at checked_at next_retry_at updated_at stale '
+            'quota_total last_used_at usage_revision recent_usage cycle_success_ranges'.split())
+IMAGE_TASK = set('phase state automatic reauthorization blocked_by_settings attempts created_at updated_at'.split())
+IMAGE_EVENT = set('seq at outcome charge'.split())
 STATES = set('available needs_reconfirmation plan_unconfirmed needs_credentials'.split())
 BATCH = set('id state trigger pause_reason created_at finished_at counts'.split())
 TOTALS = set('requested accepted already_running skipped finished free paid plan_unconfirmed failed '
@@ -39,6 +45,38 @@ def count_map(value, expected):
     require(all(type(num) is int and num >= 0 for num in value.values()), 'invalid count')
 
 
+def metadata(value, required, optional=(), nested=()):
+    require(isinstance(value, dict) and required <= set(value) <= required | set(optional), 'metadata field mismatch')
+    require(all(v is None or type(v) in (int, str, bool) for k, v in value.items() if k not in nested),
+            'unexpected nested account data')
+
+
+def validate_image(row):
+    actions = row['image_actions']
+    require(isinstance(actions, list) and all(a in ('enroll', 'backfill', 'retry', 'pause', 'resume', 'remove')
+                                             for a in actions), 'invalid image actions')
+    supply = row['image_supply']
+    if supply is None:
+        return
+    metadata(supply, IMAGE, ('successful_images_total', 'next_check_at', 'current_task'),
+             ('recent_usage', 'cycle_success_ranges', 'current_task'))
+    require(supply['recent_usage'] is None or isinstance(supply['recent_usage'], list), 'invalid image usage')
+    for event in supply['recent_usage'] or ():
+        metadata(event, IMAGE_EVENT, ('cycle_reset_at', 'slot', 'stage', 'code', 'http_status', 'diagnostic'),
+                 ('diagnostic',))
+        if 'diagnostic' in event:
+            metadata(event['diagnostic'], {'id', 'stage', 'code'})
+    ranges = supply['cycle_success_ranges']
+    require(ranges is None or isinstance(ranges, list) and
+            all(isinstance(pair, list) and len(pair) == 2 and all(type(n) is int for n in pair) for pair in ranges),
+            'invalid image usage ranges')
+    if 'current_task' in supply:
+        task = supply['current_task']
+        metadata(task, IMAGE_TASK, ('next_retry_at', 'trigger'), ('trigger',))
+        if 'trigger' in task:
+            metadata(task['trigger'], {'stage', 'code', 'http_status', 'checked_at'})
+
+
 def fetch(port, path, authenticated=True):
     try:
         response = open_local(f'http://127.0.0.1:{port}{path}', authenticated=authenticated)
@@ -60,7 +98,7 @@ def list_counts(data, view):
     require(data['matched_total'] == counts['total'], 'all-status count mismatch')
     require(isinstance(data['rows'], list) and len(data['rows']) == min(counts['total'], 5), 'list page mismatch')
     for row in data['rows']:
-        fields(row, ROW)
+        metadata(row, ROW, nested=('candidate_reasons', 'image_supply', 'image_actions'))
         require(type(row['account_id']) is int and row['account_id'] > 0 and isinstance(row['email'], str)
                 and all(type(row[key]) is bool for key in ('has_oauth', 'has_login_credentials', 'can_confirm')),
                 'invalid account metadata')
@@ -69,8 +107,7 @@ def list_counts(data, view):
                 isinstance(row['candidate_reasons'], list) and
                 all(v in ('historical_paid', 'workspace_issue') for v in row['candidate_reasons']),
                 'invalid classification')
-        require(all(v is None or type(v) in (int, str, bool) for k, v in row.items()
-                    if k != 'candidate_reasons'), 'unexpected nested account data')
+        validate_image(row)
     if view == 'candidates':
         require(counts['available'] == counts['plan_unconfirmed'] == 0, 'candidate count mismatch')
     return counts
@@ -98,7 +135,7 @@ def check(port, hashes):
     for path, expected in hashes.items():
         require(isinstance(expected, str) and re.fullmatch('[0-9a-f]{64}', expected), 'invalid expected SHA-256')
         require(hashlib.sha256(fetch(port, path)).hexdigest() == expected, 'static digest mismatch for ' + path)
-    for path in ('/api/free-accounts', '/api/plan-confirmations?state=active', '/api/free-accounts.js'):
+    for path in ('/api/free-accounts', '/api/plan-confirmations?state=active', *sorted(ASSETS.keys() - {'/'})):
         denied = json.loads(fetch(port, path, False))
         require(denied.get('code') == 'admin_auth_required', 'missing administrator boundary')
     views = {}

@@ -88,6 +88,8 @@ let listRows = [];
 const overview = {free_available: 63, free_ready: 6, free_unbound: 57, free_bound_other: 0, backfill: 28, first_free: 6, unknown: 23,
     needs_credentials: 0, unconfigured: 0, bindings: 6, ready: 6, generated_images: 432, quota_remaining: 133, quota_unknown: 0, quota_total: 150, quota_total_unknown: 0};
 let failActions = true;
+let actionHistory = null;
+let rejectOrigin = false;
 let failSettings = false;
 const response = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
 window.adminFetch = async (url, options = {}) => {
@@ -110,8 +112,10 @@ window.adminFetch = async (url, options = {}) => {
     }
     if (url === '/api/image-supply/actions') {
         if (failActions) { failActions = false; throw Error('lost response'); }
+        if (rejectOrigin) return {status: 403, ok: false, json: async () => { throw Error('plain text origin rejection'); }};
         const request = JSON.parse(options.body);
         return response(202, {operation_id: 'op-' + request.account_id, account_id: request.account_id,
+            operation: actionHistory,
             image_supply: {revision: request.expected_revision + 1, state: 'queued'}, image_actions: ['retry']});
     }
     throw Error('unexpected URL ' + url);
@@ -164,6 +168,34 @@ async function main() {
     assert.equal(requests.filter(item => item.url === '/api/image-supply/actions').length, 2);
     assert.deepEqual(JSON.parse(requests.filter(item => item.url === '/api/image-supply/actions').at(-1).options.body), firstBody);
     assert.equal(storage.has('auth-free-image-supply-pending'), false);
+
+    // A replay describes its own historical result even after the binding moves on.
+    actionHistory = {operation_id: 'op-7', account_id: 7, operation_outcome: 'installed', superseded: true,
+        task_state: 'completed', task_reason: 'SECRET_PROVIDER_TEXT'};
+    const [replayHost] = await showRows([row]);
+    await replayHost.querySelectorAll('[data-image-supply-action]')[0].emit('click'); await tick();
+    assert.match(supply('Notice').textContent, /原操作已通过接入验收.*后续操作已替代/);
+    assert.doesNotMatch(supply('Notice').textContent, /SECRET_PROVIDER_TEXT|后台继续处理/);
+    assert.equal(storage.has('auth-free-image-supply-pending'), false);
+
+    actionHistory = {...actionHistory, operation_outcome: 'superseded_unconfirmed'};
+    const [unconfirmedHost] = await showRows([row]);
+    await unconfirmedHost.querySelectorAll('[data-image-supply-action]')[0].emit('click'); await tick();
+    assert.match(supply('Notice').textContent, /原操作已被替代，接入结果未确认/);
+    assert.doesNotMatch(supply('Notice').textContent, /通过接入验收/);
+
+    actionHistory = {...actionHistory, account_id: 99};
+    const [wrongReceiptHost] = await showRows([row]);
+    await wrongReceiptHost.querySelectorAll('[data-image-supply-action]')[0].emit('click'); await tick();
+    assert.equal(supply('Notice').textContent, '操作已登记，后台继续处理。');
+    actionHistory = null;
+
+    rejectOrigin = true;
+    const [rejectedHost] = await showRows([row]);
+    await rejectedHost.querySelectorAll('[data-image-supply-action]')[0].emit('click'); await tick();
+    assert.match(supply('Notice').textContent, /请求未被接受/);
+    assert.equal(storage.has('auth-free-image-supply-pending'), false);
+    rejectOrigin = false;
 
     const unknown = {...row, image_supply: {...row.image_supply, state: 'future_state'}, image_actions: ['retry']};
     const [unknownHost,queuedHost] = await showRows([unknown, {...row, account_id: 8, image_supply: {...row.image_supply, state: 'queued'}}]);

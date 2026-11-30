@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -199,6 +201,180 @@ func TestImageSupplyRecoversLostReceiptAfterRestart(t *testing.T) {
 	_, original, err := history.GetOAuthResultByID(ctx, task.AccountID)
 	if err != nil || original.RefreshToken != "codex-rt" {
 		t.Fatal("web delivery changed the Codex credentials")
+	}
+}
+
+func TestImageSupplyArchivesSupersededOperationThroughReadOnlyPoint(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "accounts.db")
+	history, err := store.Open(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	if err := history.ConfigureImageSupply(ctx, "auth-test", "image-test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := history.SetImageSupplyEnabled(ctx, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	const email = "superseded@example.test"
+	for _, plan := range []string{"team", "free"} {
+		_, attempt, err := history.BeginAttempt(ctx, store.Credentials{Email: email, Password: "only-a-test-password"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = history.FinishAttempt(ctx, attempt.ID, true, &store.Result{PlanType: plan, AccessToken: "only-a-test-codex-at", RefreshToken: "only-a-test-codex-rt"}, nil)
+		attempt.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending, err := history.ClaimImageTask(ctx, "login")
+	if err != nil || pending == nil {
+		t.Fatalf("missing login task: %v", err)
+	}
+	if err := history.MarkImageLoginStarted(ctx, *pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := history.SaveImageLoginResult(ctx, *pending, store.ImageCredentials{AccessToken: "only-a-test-web-at", RefreshToken: "only-a-test-web-rt", ExpectedEmail: email}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := history.ClaimImageTask(ctx, "control")
+	if err != nil || old == nil {
+		t.Fatalf("missing control task: %v", err)
+	}
+	if err := history.MarkImageTaskSent(ctx, *old); err != nil {
+		t.Fatal(err)
+	}
+	list, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{View: "bindings"})
+	if err != nil || len(list.Rows) != 1 || list.Rows[0].ImageSupply == nil {
+		t.Fatalf("missing binding: %v", err)
+	}
+	row := list.Rows[0]
+	pause := store.ImageSupplyAction{
+		RequestKey: "fixture-explicit-pause", AccountID: row.AccountID, Action: "pause",
+		ExpectedRevision: row.ImageSupply.Revision, ExpectedSourceVersion: row.SourceVersion,
+	}
+	applyPause := func() *httptest.ResponseRecorder {
+		t.Helper()
+		raw, err := json.Marshal(pause)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/api/image-supply/actions", strings.NewReader(string(raw)))
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		(&imageSupplyService{store: history}).handleActions(response, request)
+		if response.Header().Get("Cache-Control") != "no-store" || strings.Contains(response.Body.String(), "only-a-test-") {
+			t.Fatal("action response cached or exposed a secret")
+		}
+		return response
+	}
+	applied := applyPause()
+	if applied.Code != http.StatusAccepted {
+		t.Fatalf("pause HTTP status = %d", applied.Code)
+	}
+	var accepted store.ImageSupplyReceipt
+	if err := json.Unmarshal(applied.Body.Bytes(), &accepted); err != nil || accepted.OperationID == "" || accepted.OperationID == old.OperationID {
+		t.Fatalf("invalid pause receipt: %v", err)
+	}
+
+	current, err := history.ClaimImageTask(ctx, "control")
+	if err != nil || current == nil || current.OperationID != accepted.OperationID {
+		t.Fatalf("new pause could not advance independently of the old operation: %v", err)
+	}
+	if err := history.MarkImageTaskSent(ctx, *current); err != nil {
+		t.Fatal(err)
+	}
+	// Model an acknowledgement lost after the newer command reached the target.
+	var calls, responseStatus atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/internal/accounts" || r.URL.Query().Get("source_instance") != "auth-test" {
+			t.Error("superseded lane must use only an account point read")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if status := responseStatus.Load(); status != 0 {
+			w.WriteHeader(int(status))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(imageRemotePoint{
+			Target: "image-test", Row: &store.ImageRemoteAccount{
+				SourceInstance: "auth-test", AccountID: old.AccountID, OperationID: accepted.OperationID,
+				AcceptedRevision: current.ManagedRevision, ActiveRevision: current.ManagedRevision, DesiredState: "paused", State: "paused",
+			},
+		})
+	}))
+	defer target.Close()
+	service := &imageSupplyService{store: history, ctx: ctx, client: &imageSupplyClient{
+		base: target.URL, source: "auth-test", target: "image-test", http: target.Client(),
+	}}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	makeDue := func() {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, "UPDATE image_tasks SET next_retry_at=0 WHERE operation_id=?", old.OperationID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertUnknown := func() {
+		t.Helper()
+		snapshot, err := history.GetImageOperationHistory(ctx, old.OperationID)
+		if err != nil || snapshot == nil || snapshot.OperationOutcome != "unknown" || snapshot.TaskState != "superseded_pending" {
+			t.Fatalf("failed point check produced operation evidence: %+v err=%v", snapshot, err)
+		}
+		if service.reconcileSuperseded() {
+			t.Fatal("point failure was not deferred")
+		}
+	}
+	service.client.http = &http.Client{Transport: recoveryConcurrencyTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet {
+			t.Error("old operation attempted a write on timeout")
+		}
+		return nil, context.DeadlineExceeded
+	})}
+	if !service.reconcileSuperseded() {
+		t.Fatal("transport failure was not deferred")
+	}
+	assertUnknown()
+
+	makeDue()
+	service.client.http = target.Client()
+	responseStatus.Store(http.StatusUnauthorized)
+	if !service.reconcileSuperseded() || calls.Load() != 1 {
+		t.Fatal("authentication fault was not observed")
+	}
+	assertUnknown()
+	cfg, err := history.ImageSupplySettings(ctx)
+	if err != nil || cfg.PausedReason != "integration_auth" {
+		t.Fatalf("integration failure did not pause: %+v err=%v", cfg, err)
+	}
+
+	makeDue()
+	responseStatus.Store(0)
+	if !service.reconcileSuperseded() || calls.Load() != 2 || service.storageFailed.Load() {
+		t.Fatalf("superseded operation was not inspected: calls=%d", calls.Load())
+	}
+	operation, err := history.GetImageOperationHistory(ctx, old.OperationID)
+	if err != nil || operation == nil || operation.OperationOutcome != "superseded_unconfirmed" || operation.TaskState != "superseded" {
+		t.Fatalf("old operation history = %+v err=%v", operation, err)
+	}
+	if service.reconcileSuperseded() || calls.Load() != 2 {
+		t.Fatal("finalized operation was queried again")
+	}
+	replayed := applyPause()
+	if replayed.Code != http.StatusOK {
+		t.Fatalf("replay HTTP status = %d", replayed.Code)
+	}
+	var replay store.ImageSupplyReceipt
+	if err := json.Unmarshal(replayed.Body.Bytes(), &replay); err != nil || replay.Operation == nil || replay.Operation.OperationID != accepted.OperationID ||
+		replay.Operation.OperationOutcome != "unknown" || replay.Operation.TaskState != "running" {
+		t.Fatalf("read-only old operation affected current receipt: %+v err=%v", replay.Operation, err)
 	}
 }
 

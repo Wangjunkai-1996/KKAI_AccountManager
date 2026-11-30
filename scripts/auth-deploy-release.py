@@ -97,6 +97,29 @@ def counts(path: Path):
             queries["plan_confirmation_items_active"] = "SELECT count(*) FROM plan_confirmation_items WHERE state IN ('queued','running','retry_wait')"
         else:
             out["plan_confirmation_batches_active"] = out["plan_confirmation_items_active"] = 0 if plan_tables == 0 else None
+        image_tables = db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+            AND name IN ('image_bindings','image_tasks')""").fetchone()[0]
+        out["durable_image_work"] = {"unsent_queue": 0, "readonly_reconciliation": 0}
+        if image_tables == 2:
+            # A larger accepted revision on this binding fences off a late PUT
+            # from the superseded operation. Without that receipt it can still write.
+            superseded_fenced = """EXISTS (SELECT 1 FROM image_bindings b
+                WHERE b.id=t.binding_id AND b.accepted_revision>t.managed_revision)"""
+            queries["image_tasks_running"] = "SELECT count(*) FROM image_tasks WHERE state='running'"
+            queries["image_writes_unresolved"] = f"""SELECT count(*) FROM image_tasks t WHERE sent=1 AND
+                (state IN ('queued','retry_wait') OR (state='superseded_pending' AND NOT {superseded_fenced}))"""
+            durable = {
+                "unsent_queue": "SELECT count(*) FROM image_tasks WHERE sent=0 AND state IN ('queued','retry_wait')",
+                "readonly_reconciliation": f"""SELECT count(*) FROM image_tasks t
+                    WHERE state='superseded_pending' AND (sent=0 OR {superseded_fenced})""",
+            }
+            for key, query in durable.items():
+                try:
+                    out["durable_image_work"][key] = db.execute(query).fetchone()[0]
+                except sqlite3.OperationalError:
+                    out["durable_image_work"][key] = None
+        else:
+            out["image_tasks_running"] = out["image_writes_unresolved"] = 0 if image_tables == 0 else None
         for key, query in queries.items():
             try:
                 out[key] = db.execute(query).fetchone()[0]
@@ -106,9 +129,11 @@ def counts(path: Path):
 
 
 def assert_idle(value):
-    if any(v is None for v in value.values()):
+    counters = {k: v for k, v in value.items() if k != "durable_image_work"}
+    durable = value.get("durable_image_work", {})
+    if any(type(v) is not int or v < 0 for v in (*counters.values(), *durable.values())):
         raise RuntimeError("in-flight task counters are incomplete")
-    active = {k: v for k, v in value.items() if isinstance(v, int) and v}
+    active = {k: v for k, v in counters.items() if v}
     if active:
         raise RuntimeError(f"in-flight work is not empty: {active}")
 
@@ -410,7 +435,7 @@ def main():
     stopped = False
     migration = None
     try:
-        assert_idle(counts(DB))
+        before_stop = counts(DB); assert_idle(before_stop)
         call(["systemctl", "stop", SERVICE], timeout=45); wait_service(False, 45)
         stopped = True
         after_stop = counts(DB); assert_idle(after_stop)
@@ -451,6 +476,7 @@ def main():
         verify_admin_boundary(18082)
         if public_guard(args.auth_mode) != "401": raise RuntimeError("public unauthenticated guard failed")
         immediate = evidence(release, args, old, backup, before, started, ready, health, smoke, errors, "immediate")
+        immediate.update(before_stop_counts=before_stop, after_stop_counts=after_stop)
         if migration is not None:
             immediate["workspace_migration"] = migration
         baseline = immediate["recovery_settings"]
@@ -465,6 +491,7 @@ def main():
         delayed_ready, delayed_health = wait_http(45)
         delayed_errors = journal(started)
         delayed = evidence(release, args, old, backup, before, started, delayed_ready, delayed_health, smoke, delayed_errors, "delayed")
+        delayed.update(before_stop_counts=before_stop, after_stop_counts=after_stop)
         if migration is not None:
             delayed["workspace_migration"] = migration
         delayed["delay_seconds"] = args.delay_seconds
