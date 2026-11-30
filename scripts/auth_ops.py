@@ -27,7 +27,7 @@ def admin_config():
     return config
 
 
-def admin_request(url, *, authenticated=True):
+def admin_request(url, *, authenticated=True, payload=None):
     target = urlsplit(url)
     if target.scheme != 'http' or target.hostname != '127.0.0.1' or target.username:
         raise ValueError('release probes only support explicit IPv4 loopback HTTP')
@@ -39,7 +39,11 @@ def admin_request(url, *, authenticated=True):
         body = f'{int(time.time()) + 60}.{secrets.token_hex(16)}'
         signature = base64.urlsafe_b64encode(hmac.new(key, ('session\0' + body).encode(), hashlib.sha256).digest()).decode().rstrip('=')
         headers['Cookie'] = '__Host-kkai_auth=' + body + '.' + signature
-    return urllib.request.Request(url, headers=headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers['Content-Type'] = 'application/json'
+    return urllib.request.Request(url, data=data, headers=headers)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -47,10 +51,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def open_local(url, *, timeout=8, authenticated=True):
+def open_local(url, *, timeout=8, authenticated=True, payload=None):
     # Ignore proxy environment variables; session material stays on loopback.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    return opener.open(admin_request(url, authenticated=authenticated), timeout=timeout)
+    return opener.open(admin_request(url, authenticated=authenticated, payload=payload), timeout=timeout)
 
 
 def verify_admin_boundary(port):

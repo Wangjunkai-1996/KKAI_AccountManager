@@ -77,6 +77,7 @@ def failed_release(counts, fail_start=False, fail_migration=False):
                 patch.object(deploy, 'Path', side_effect=local_path), \
                 patch.object(deploy, 'counts', side_effect=counts), \
                 patch.object(deploy, 'service_pid', return_value=123), \
+                patch.object(deploy, 'require_image_rollback_rehearsal'), \
                 patch.object(deploy, 'runtime_smoke'), patch.object(deploy, 'wait_service'), \
                 patch.object(deploy, 'wait_http'), patch.object(deploy, 'call', side_effect=call):
             try:
@@ -312,7 +313,7 @@ with tempfile.TemporaryDirectory() as directory:
         conn.commit()
         assert deploy.counts(path)["image_writes_unresolved"] is None
         conn.executescript("""CREATE TABLE image_tasks(binding_id INTEGER, managed_revision INTEGER, state TEXT, sent INTEGER);
-            INSERT INTO account_credential_repairs VALUES('checking'),('retry_wait');
+            INSERT INTO account_credential_repairs VALUES('checking'),('retry_wait'),('image_queued'),('image_waiting_receipt');
             INSERT INTO image_bindings VALUES(1,3),(2,0);
             INSERT INTO image_tasks VALUES(1,4,'running',0),(1,3,'retry_wait',1),
                 (1,2,'superseded_pending',1),(2,1,'superseded_pending',1),
@@ -320,10 +321,35 @@ with tempfile.TemporaryDirectory() as directory:
                 (1,2,'done',1),(1,1,'receipt',0);""")
     report = deploy.counts(path)
     assert (report["repairs_active"], report["image_tasks_running"], report["image_writes_unresolved"]) == (1, 1, 2)
-    assert report["durable_image_work"] == {"unsent_queue": 2, "readonly_reconciliation": 2}
+    assert report["durable_image_work"] == {"unsent_queue": 2, "readonly_reconciliation": 2, "credential_repairs": 2}
     with sqlite3.connect(path) as conn:
         conn.execute("ALTER TABLE image_bindings RENAME COLUMN accepted_revision TO invalid_column")
     report = deploy.counts(path)
     assert report["image_writes_unresolved"] is None
     assert report["durable_image_work"]["readonly_reconciliation"] is None
 print("PASS: running and unresolved image writes block, durable work is reported, and SQL failure is explicit")
+
+with tempfile.TemporaryDirectory() as directory:
+    old = Path(directory)
+    (old / "openai-login-web").write_bytes(b"actual legacy binary fixture")
+    proof = {"behavior": {"mode": "image_disabled_direct_accounts_read_only",
+        "binary_sha256": deploy.sha(old / "openai-login-web"), "protected_state_unchanged": True,
+        "ordinary_credential_http": 200, "ordinary_credential_revision": 1,
+        "direct_credential_http": [503, 503, 503]},
+        "process": {"image_integration_disabled": True, "sub2_integration_disabled": True},
+        "upgrade_after_explicit_release": {"status": "ready", "database_ready": True}}
+    deploy.require_image_rollback_rehearsal({"rollback_compatibility": proof}, old)
+    for section, key, value in (("behavior", "binary_sha256", "0" * 64),
+            ("behavior", "direct_credential_http", [200, 503, 503]),
+            ("behavior", "protected_state_unchanged", False),
+            ("process", "image_integration_disabled", False),
+            ("upgrade_after_explicit_release", "database_ready", False)):
+        changed = json.loads(json.dumps(proof))
+        changed[section][key] = value
+        try:
+            deploy.require_image_rollback_rehearsal({"rollback_compatibility": changed}, old)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("unsafe legacy rollback evidence accepted")
+print("PASS: rollback proof binds the actual legacy binary, frozen writes and explicit re-upgrade")

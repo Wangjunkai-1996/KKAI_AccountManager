@@ -24,6 +24,9 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 from auth_ops import admin_config, open_local, verify_admin_boundary
+from auth_image_rollback import (
+    install_guard, release_guard, seed_rehearsal, verify_legacy_http, verify_legacy_process,
+)
 
 
 ROOT = Path("/opt/openai-login")
@@ -382,6 +385,8 @@ def main():
         # Commit and close before handing the SQLite WAL files to the service user.
         with closing(sqlite3.connect(compat_db)) as db, db:
             isolate_candidate_work(db, int(time.time() * 1000))
+            rollback_fixture = seed_rehearsal(db)
+            rollback_guard = install_guard(db, digest(current / "openai-login-web"))
         os.chown(compat, account.pw_uid, account.pw_gid)
         for path in (*compat.glob("accounts.db*"), compat_key):
             os.chown(path, account.pw_uid, account.pw_gid)
@@ -392,17 +397,31 @@ def main():
             old_status, old_health = get_json("/health", 28083)
             if old_status != 200 or old_health.get("status") != "ok":
                 raise RuntimeError(f"rollback compatibility health mismatch: {old_health}")
+            rollback_process = verify_legacy_process(current, compat_db)
+            rollback_behavior = verify_legacy_http(compat_db, rollback_guard["rollback_binary_sha256"], rollback_fixture, 28083)
         finally:
             stop_group(old_proc); old_handle.close()
 
+        # This explicit release affects only the stopped rehearsal copy. Neither
+        # staging nor application startup removes a production rollback barrier.
+        with closing(sqlite3.connect(compat_db)) as db, db:
+            release_guard(db, rollback_guard["rollback_binary_sha256"])
+        upgrade_proc, upgrade_handle = launch(release, compat_db, compat_key, 28083, compat / "upgrade.log")
+        try:
+            upgrade_ready = wait_ready(upgrade_proc, 28083)
+        finally:
+            stop_group(upgrade_proc); upgrade_handle.close()
+
         static = {}
-        for route in ("/", "/api/client.js"):
+        for route in ("/", "/api/client.js", "/api/image-batch-login.js"):
             with open_local(f"http://127.0.0.1:28082{route}", timeout=10) as response:
                 static[route] = {"status": response.status, "sha256": hashlib.sha256(response.read()).hexdigest()}
         evidence = {"release_id": release_id, "rollback_release": str(current), "binary_sha256": digest(release / "openai-login-web"),
                     "admin_guard": verify_admin_boundary(28082), "ready": ready, "health": health, "recovery_settings": settings, "candidate_database_integrity": integrity(cdb),
                     "candidate_runtime": candidate_runtime, "rollback_runtime": old_runtime, "workspace_migration": workspace_migration,
-                    "rollback_compatibility": {"ready": old_ready, "health": old_health}, "static_sha256": static,
+                    "rollback_compatibility": {"ready": old_ready, "health": old_health,
+                        "process": rollback_process, "behavior": rollback_behavior,
+                        "upgrade_after_explicit_release": upgrade_ready}, "static_sha256": static,
                     "candidate_pid": pid}
         (release / "CANDIDATE_ACCEPTANCE.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chown(release / "CANDIDATE_ACCEPTANCE.json", 0, 0); os.chmod(release / "CANDIDATE_ACCEPTANCE.json", 0o644)

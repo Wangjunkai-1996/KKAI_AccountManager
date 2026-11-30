@@ -116,7 +116,7 @@ def counts(path: Path):
             out["plan_confirmation_batches_active"] = out["plan_confirmation_items_active"] = 0 if plan_tables == 0 else None
         image_tables = db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
             AND name IN ('image_bindings','image_tasks')""").fetchone()[0]
-        out["durable_image_work"] = {"unsent_queue": 0, "readonly_reconciliation": 0}
+        out["durable_image_work"] = {"unsent_queue": 0, "readonly_reconciliation": 0, "credential_repairs": 0}
         if image_tables == 2:
             # A larger accepted revision on this binding fences off a late PUT
             # from the superseded operation. Without that receipt it can still write.
@@ -129,6 +129,9 @@ def counts(path: Path):
                 "unsent_queue": "SELECT count(*) FROM image_tasks WHERE sent=0 AND state IN ('queued','retry_wait')",
                 "readonly_reconciliation": f"""SELECT count(*) FROM image_tasks t
                     WHERE state='superseded_pending' AND (sent=0 OR {superseded_fenced})""",
+                # Image repairs use the same worker task, so running or sent
+                # work is already covered by the blocking counts above.
+                "credential_repairs": "SELECT count(*) FROM account_credential_repairs WHERE state IN ('image_queued','image_waiting_receipt')",
             }
             for key, query in durable.items():
                 try:
@@ -198,9 +201,11 @@ def runtime_smoke(release: Path, pid: int, output: Path):
     return {"pid": pid, "release": str(release), "output": str(output), "returncode": 0}
 
 
-def static_hashes():
+def static_hashes(routes):
     result = {}
-    for route in ("/", "/api/client.js"):
+    for route in sorted({"/", "/api/client.js"} | set(routes)):
+        if route not in ("/", "/api/client.js", "/api/image-batch-login.js"):
+            raise RuntimeError("unexpected staged static route")
         with open_local("http://127.0.0.1:18082" + route, timeout=10) as r:
             body = r.read()
             result[route] = {"status": r.status, "sha256": hashlib.sha256(body).hexdigest()}
@@ -322,7 +327,7 @@ def migrate_workspace(script, folder, staged):
     return summary
 
 
-def evidence(release, args, old, backup, before, started, ready, health, smoke, errors, phase):
+def evidence(release, args, old, backup, before, started, ready, health, smoke, errors, phase, static):
     settings = {}
     try:
         settings = read_monitor_settings()
@@ -333,7 +338,7 @@ def evidence(release, args, old, backup, before, started, ready, health, smoke, 
             "backup_db": str(backup), "backup_integrity": integrity(backup), "before_counts": before,
             "after_counts": counts(DB), "ready": ready, "health": health, "socket_health": socket_health(),
             "auth_mode": args.auth_mode, "admin_guard": verify_admin_boundary(18082),
-            "public_unauthenticated_status": public_guard(args.auth_mode), "static_hashes": static_hashes(),
+            "public_unauthenticated_status": public_guard(args.auth_mode), "static_hashes": static,
             "runtime_smoke": smoke, "recovery_settings": settings, "journal_errors": errors,
             "service_state": subprocess.check_output(["systemctl", "is-active", SERVICE], text=True).strip(),
             "nrestarts": subprocess.check_output(["systemctl", "show", "-p", "NRestarts", "--value", SERVICE], text=True).strip()}
@@ -479,6 +484,24 @@ def wait_monitor_progress(baseline):
     raise RuntimeError("no new effective recovery scan within the delayed acceptance window")
 
 
+def require_image_rollback_rehearsal(acceptance, old):
+    proof = acceptance.get("rollback_compatibility", {})
+    behavior = proof.get("behavior", {})
+    process = proof.get("process", {})
+    upgrade = proof.get("upgrade_after_explicit_release", {})
+    if (behavior.get("mode") != "image_disabled_direct_accounts_read_only"
+            or behavior.get("binary_sha256") != sha(old / "openai-login-web")
+            or behavior.get("protected_state_unchanged") is not True
+            or behavior.get("ordinary_credential_http") != 200
+            or behavior.get("ordinary_credential_revision") != 1
+            or len(behavior.get("direct_credential_http", [])) != 3
+            or any(code not in (409, 500, 503) for code in behavior.get("direct_credential_http", []))
+            or process.get("image_integration_disabled") is not True
+            or process.get("sub2_integration_disabled") is not True
+            or upgrade.get("status") != "ready" or upgrade.get("database_ready") is not True):
+        raise RuntimeError("missing safe legacy rollback and explicit re-upgrade rehearsal")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--release-id", required=True)
@@ -510,6 +533,7 @@ def main():
             raise SystemExit("workspace migration script is missing or differs from staged acceptance")
     if Path(acceptance.get("rollback_release", "")) != old:
         raise SystemExit(f"rollback target changed since staging: {old}")
+    require_image_rollback_rehearsal(acceptance, old)
     before = counts(DB); assert_idle(before)
     old_pid = service_pid(old)
     # Rollback runtime is a gate before stopping the only production service.
@@ -551,15 +575,15 @@ def main():
         if health.get("sub2_configured") is not True: raise RuntimeError(f"production Sub2 configuration disappeared: {health}")
         pid = service_pid(release)
         smoke = runtime_smoke(release, pid, release / "PRODUCTION_RUNTIME.txt")
-        static = static_hashes()
         expected = acceptance.get("static_sha256", {})
+        static = static_hashes(expected)
         if expected and any(static.get(k, {}).get("sha256") != v.get("sha256") for k, v in expected.items()):
             raise RuntimeError(f"static resources differ from staged candidate: {static} != {expected}")
         errors = journal(started)
         if any(errors.values()): raise RuntimeError(f"startup journal errors: {errors}")
         verify_admin_boundary(18082)
         if public_guard(args.auth_mode) != "401": raise RuntimeError("public unauthenticated guard failed")
-        immediate = evidence(release, args, old, backup, before, started, ready, health, smoke, errors, "immediate")
+        immediate = evidence(release, args, old, backup, before, started, ready, health, smoke, errors, "immediate", static)
         immediate.update(before_stop_counts=before_stop, after_stop_counts=after_stop)
         if migration is not None:
             immediate["workspace_migration"] = migration
@@ -574,7 +598,7 @@ def main():
         wait_monitor_progress(baseline)
         delayed_ready, delayed_health = wait_http(45)
         delayed_errors = journal(started)
-        delayed = evidence(release, args, old, backup, before, started, delayed_ready, delayed_health, smoke, delayed_errors, "delayed")
+        delayed = evidence(release, args, old, backup, before, started, delayed_ready, delayed_health, smoke, delayed_errors, "delayed", static_hashes(expected))
         delayed.update(before_stop_counts=before_stop, after_stop_counts=after_stop)
         if migration is not None:
             delayed["workspace_migration"] = migration

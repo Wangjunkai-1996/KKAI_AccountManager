@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sys
+import uuid
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -12,14 +13,20 @@ from auth_ops import open_local
 
 ASSETS = {'/': 'index.html', '/api/client.js': 'client.js',
           '/api/account-checks.js': 'account-checks.js', '/api/free-accounts.js': 'free-accounts.js',
-          '/api/free-image-supply.js': 'free-image-supply.js', '/api/image-supply-quota.js': 'image-supply-quota.js'}
+          '/api/free-image-supply.js': 'free-image-supply.js', '/api/image-supply-quota.js': 'image-supply-quota.js',
+          '/api/image-batch-login.js': 'image-batch-login.js'}
+IMAGE_LOGIN = '/api/image-supply/login-requests'
 ROW = set('account_id email credential_version current_plan plan_observed_at last_free_at source eligibility expires_at '
           'has_login_credentials has_oauth can_confirm active_item_id last_result_code candidate_reasons '
           'image_supply image_actions'.split())
 IMAGE = set('revision state reason quota_remaining quota_reset_at checked_at next_retry_at updated_at stale '
-            'quota_total last_used_at usage_revision recent_usage cycle_success_ranges'.split())
-IMAGE_TASK = set('phase state automatic reauthorization blocked_by_settings attempts created_at updated_at'.split())
+            'quota_total last_used_at usage_revision recent_usage cycle_success_ranges enrollment_source'.split())
+IMAGE_TASK = set('operation_id required_action phase state automatic reauthorization blocked_by_settings attempts created_at updated_at'.split())
 IMAGE_EVENT = set('seq at outcome charge'.split())
+IMAGE_OVERVIEW = set('generated_images free_available free_ready free_ready_auth_free free_ready_direct_image '
+                     'free_covered free_covered_auth_free free_covered_direct_image free_bound_other free_unbound '
+                     'backfill first_free unknown needs_credentials unconfigured bindings bindings_auth_free '
+                     'bindings_direct_image ready quota_remaining quota_unknown quota_total quota_total_unknown quota_max'.split())
 STATES = set('available needs_reconfirmation plan_unconfirmed needs_credentials'.split())
 BATCH = set('id state trigger pause_reason created_at finished_at counts'.split())
 TOTALS = set('requested accepted already_running skipped finished free paid plan_unconfirmed failed '
@@ -60,6 +67,7 @@ def validate_image(row):
         return
     metadata(supply, IMAGE, ('successful_images_total', 'next_check_at', 'current_task'),
              ('recent_usage', 'cycle_success_ranges', 'current_task'))
+    require(supply['enrollment_source'] in ('auth_free', 'direct_image'), 'invalid image source')
     require(supply['recent_usage'] is None or isinstance(supply['recent_usage'], list), 'invalid image usage')
     for event in supply['recent_usage'] or ():
         metadata(event, IMAGE_EVENT, ('cycle_reset_at', 'slot', 'stage', 'code', 'http_status', 'diagnostic'),
@@ -73,17 +81,22 @@ def validate_image(row):
     if 'current_task' in supply:
         task = supply['current_task']
         metadata(task, IMAGE_TASK, ('next_retry_at', 'trigger'), ('trigger',))
+        require(isinstance(task['operation_id'], str) and
+                re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', task['operation_id']) and
+                task['required_action'] in ('none', 'edit_credentials', 'review_identity', 'review_plan', 'view_supply', 'repair_configuration'),
+                'invalid image task metadata')
         if 'trigger' in task:
             metadata(task['trigger'], {'stage', 'code', 'http_status', 'checked_at'})
 
 
-def fetch(port, path, authenticated=True):
+def fetch(port, path, authenticated=True, *, payload=None, expected=None):
     try:
-        response = open_local(f'http://127.0.0.1:{port}{path}', authenticated=authenticated)
+        response = open_local(f'http://127.0.0.1:{port}{path}', authenticated=authenticated, payload=payload)
     except HTTPError as exc:
         response = exc
     with response:
-        require(response.status == (200 if authenticated else 401), 'unexpected HTTP status')
+        require(response.status == (expected if expected is not None else (200 if authenticated else 401)),
+                'unexpected HTTP status')
         data = response.read((4 << 20) + 1)
         require(len(data) <= 4 << 20, 'response size limit')
         return data
@@ -138,6 +151,27 @@ def check(port, hashes):
     for path in ('/api/free-accounts', '/api/plan-confirmations?state=active', *sorted(ASSETS.keys() - {'/'})):
         denied = json.loads(fetch(port, path, False))
         require(denied.get('code') == 'admin_auth_required', 'missing administrator boundary')
+    query_path = IMAGE_LOGIN + '/query'
+    for path in (IMAGE_LOGIN, query_path):
+        denied = json.loads(fetch(port, path, False, payload={}))
+        require(denied.get('code') == 'admin_auth_required', 'missing image login administrator boundary')
+    request_key = 'image-login-' + str(uuid.uuid4())
+    queried = json.loads(fetch(port, query_path, payload={'request_keys': [request_key]}))
+    fields(queried, {'success', 'as_of', 'items'})
+    require(queried['success'] is True and isinstance(queried['as_of'], str) and
+            queried['items'] == [{'request_key': request_key, 'found': False, 'receipt': None}],
+            'invalid image login query result')
+    invalid = json.loads(fetch(port, query_path, payload={'request_keys': []}, expected=400))
+    require(invalid.get('code') == 'invalid_request', 'invalid image login query accepted')
+    supply = json.loads(fetch(port, '/api/image-supply/accounts?view=bindings&page_size=1'))
+    fields(supply, {'overview', 'rows', 'total', 'page', 'page_size', 'as_of'})
+    overview = supply['overview']
+    count_map(overview, IMAGE_OVERVIEW)
+    for total in ('free_ready', 'free_covered', 'bindings'):
+        require(overview[total] == overview[total + '_auth_free'] + overview[total + '_direct_image'], 'invalid image source totals')
+    require(overview['free_ready'] <= overview['free_covered'] <= overview['free_available'] and
+            overview['free_available'] == overview['free_ready'] + overview['free_bound_other'] + overview['free_unbound'] and
+            overview['free_covered'] <= overview['bindings'], 'invalid Free image coverage')
     views = {}
     for view in ('free', 'candidates'):
         data = json.loads(fetch(port, '/api/free-accounts?view=' + view + '&status=all&page_size=5'))
@@ -154,7 +188,7 @@ def check(port, hashes):
         fields(detail, {'success', 'batch'})
         require(detail['success'] is True and detail['batch']['id'] == first, 'batch detail mismatch')
         validate_batch(detail['batch'], detail=True)
-    return {'port': port, 'asset_sha256': hashes, 'counts': views,
+    return {'port': port, 'asset_sha256': hashes, 'counts': views, 'image_pool': overview,
             'active_batches': len(data['batches']), 'sampled_batch_details': int(bool(data['batches']))}
 
 
