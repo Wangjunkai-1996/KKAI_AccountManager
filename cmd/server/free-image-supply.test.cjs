@@ -59,28 +59,36 @@ class Document extends Element {
 const document = new Document();
 const window = new Element('window', document);
 const location = { hash: '#free-accounts' };
-const ids = ['imageSupplyView', 'imageSupplyEnabled', 'imageSupplySettings', 'imageSupplyNotice', 'imageSupplyRetry',
-    'imageSupplyProgress', 'imageSupplyList', 'imageSupplySearch', 'imageSupplyBackfill', 'imageSupplySelectPage',
-    'imageSupplySelection', 'imageSupplyClear', 'imageSupplySubmit', 'imageSupplyListNotice', 'imageSupplyRows',
-    'imageSupplyPageInfo', 'imageSupplyPageSize', 'imageSupplyPrev', 'imageSupplyNext', 'freePlanContent', 'freeRefresh',
-    'freePanel', 'freeTitle', ...['Overview', 'ReadyCount', 'FreeCount', 'Matrix', 'Legend', 'ReasonLink', 'EnabledState',
-        'DirectoryHead', 'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'Scale',
-        'Pending', 'ListBody', 'ColumnHead', 'Sort', 'Toggle', 'ToolbarSetting', 'CardSetting'].map(name => 'imageSupply' + name)];
+const ids = ['openFreeAccounts', 'freeBack', 'freeRefresh', 'freeTitle',
+    ...['Enabled', 'Settings', 'Notice', 'Retry', 'Progress', 'Search', 'ListNotice', 'Rows',
+        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'Generated', 'DirectoryTabs', 'EnabledState',
+        'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'TotalLimit',
+        'Pending', 'ListBody', 'Sort', 'GeneratedSort', 'RecentSort'].map(name => 'imageSupply' + name)];
 document.nodes = new Map(ids.map(id => [id, new Element('div', document)]));
 for (const [id, node] of document.nodes) node.id = id;
 document.append(...document.nodes.values());
 document.getElementById('imageSupplyPageSize').value = '25';
-document.getElementById('imageSupplyView').value = 'free';
 document.getElementById('imageSupplySearch').value = '';
 
+// Exercise the page controller through its rendered actions. Slot rendering has its own tests.
+window.imageSupplyQuota = {
+    capture() {}, restore() {}, updateCountdowns() {},
+    renderRow(row, {details}) {
+        const item = document.createElement('section');
+        item.dataset.imageSupplyId = String(row.account_id);
+        item.append(...details);
+        return item;
+    }
+};
 const timers = new Map(); let nextTimer = 0;
 const storage = new Map();
 const requests = [];
 let settings = {enabled: false, revision: 1, configured: true, paused_reason: null, last_reconciled_at: null};
 let listRows = [];
 const overview = {free_available: 63, free_ready: 6, free_unbound: 57, free_bound_other: 0, backfill: 28, first_free: 6, unknown: 23,
-    needs_credentials: 0, unconfigured: 0, bindings: 6, ready: 6, quota_remaining: 133, quota_unknown: 0, quota_max: 25};
+    needs_credentials: 0, unconfigured: 0, bindings: 6, ready: 6, generated_images: 432, quota_remaining: 133, quota_unknown: 0, quota_total: 150, quota_total_unknown: 0};
 let failActions = true;
+let failSettings = false;
 const response = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
 window.adminFetch = async (url, options = {}) => {
     requests.push({url, options});
@@ -88,11 +96,16 @@ window.adminFetch = async (url, options = {}) => {
         settings = {...settings, enabled: JSON.parse(options.body).enabled, revision: settings.revision + 1};
         return response(200, settings);
     }
-    if (url === '/api/image-supply/settings') return response(200, settings);
+    if (url === '/api/image-supply/settings') {
+        if (failSettings) throw Error('settings unavailable');
+        return response(200, settings);
+    }
     if (url.startsWith('/api/image-supply/accounts?')) {
         const query = new URL(url, 'http://localhost').searchParams;
         const page = Number(query.get('page')); const pageSize = Number(query.get('page_size'));
-        return response(200, {rows: listRows.slice((page - 1) * pageSize, page * pageSize), total: listRows.length, overview,
+        const search = query.get('q');
+        const matched = search ? listRows.filter(row => row.email?.includes(search) || String(row.account_id) === search) : listRows;
+        return response(200, {rows: matched.slice((page - 1) * pageSize, page * pageSize), total: matched.length, overview,
             page, page_size: pageSize, as_of: null});
     }
     if (url === '/api/image-supply/actions') {
@@ -110,6 +123,7 @@ const context = {
         setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)},
     confirmAction: async () => true,
     setTimeout(fn, ms) { const id = ++nextTimer; timers.set(id, {fn, ms}); return id; },
+    setInterval() { return ++nextTimer; }, clearInterval() {},
     clearTimeout(id) { timers.delete(id); }
 };
 window.setTimeout = context.setTimeout; window.clearTimeout = context.clearTimeout;
@@ -129,53 +143,149 @@ async function main() {
 
     const row = {account_id: 7, email: '<redacted>@example.test', credential_version: 3,
         image_supply: {revision: 4, state: 'ready', quota_remaining: 0, checked_at: null, updated_at: null}, image_actions: ['retry']};
-    const content = window.freeImageSupply.accountContent(row, () => 'DATE', () => true);
-    const host = document.createElement('div'); host.append(...content);
+    const supply = name => document.getElementById('imageSupply' + name);
+    async function showRows(rows) {
+        listRows = rows;
+        await document.getElementById('freeRefresh').emit('click'); await tick();
+        return supply('Rows').children;
+    }
+    const [host] = await showRows([row]);
     assert.match(host.textContent, /剩余额度 0/);
     assert.ok(!host.textContent.includes('<redacted>'));
     const retry = host.querySelectorAll('[data-image-supply-action]')[0];
     assert.equal(retry.disabled, false);
     await retry.emit('click'); await tick();
     assert.equal(requests.filter(item => item.url === '/api/image-supply/actions').length, 1);
-    const firstBody = JSON.parse(requests.at(-1).options.body);
+    const firstBody = JSON.parse(requests.filter(item => item.url === '/api/image-supply/actions').at(-1).options.body);
     assert.match(firstBody.request_key, /^[A-Za-z0-9_.-]+$/);
     assert.ok(storage.has('auth-free-image-supply-pending'));
     assert.equal(document.getElementById('imageSupplyRetry').hidden, false);
     await document.getElementById('imageSupplyRetry').emit('click'); await tick();
     assert.equal(requests.filter(item => item.url === '/api/image-supply/actions').length, 2);
-    assert.deepEqual(JSON.parse(requests.at(-1).options.body), firstBody);
+    assert.deepEqual(JSON.parse(requests.filter(item => item.url === '/api/image-supply/actions').at(-1).options.body), firstBody);
     assert.equal(storage.has('auth-free-image-supply-pending'), false);
 
     const unknown = {...row, image_supply: {...row.image_supply, state: 'future_state'}, image_actions: ['retry']};
-    const unknownHost = document.createElement('div'); unknownHost.append(...window.freeImageSupply.accountContent(unknown, () => 'DATE', () => true));
+    const [unknownHost,queuedHost] = await showRows([unknown, {...row, account_id: 8, image_supply: {...row.image_supply, state: 'queued'}}]);
     assert.equal(unknownHost.querySelectorAll('[data-image-supply-action]')[0].disabled, true);
+    assert.match(queuedHost.textContent, /生图供应 · 排队中/);
 
-    listRows = Array.from({length: 101}, (_, index) => ({account_id: index + 1, email: `free-${index + 1}@example.test`, source_version: 1,
-        image_supply: null, image_actions: ['backfill']}));
-    const view = document.getElementById('imageSupplyView'); view.value = 'backfill'; await view.emit('change'); await runTimer(0);
-    assert.equal(document.getElementById('imageSupplyRows').children.length, 25);
-    const selectPage = document.getElementById('imageSupplySelectPage'); selectPage.checked = true; await selectPage.emit('change');
-    assert.match(document.getElementById('imageSupplySelection').textContent, /已选 25/);
-    assert.equal(document.getElementById('imageSupplySubmit').disabled, false);
-    listRows = [10, 0, null].map((remaining, i) => ({...row, account_id: i+1, image_supply: {...row.image_supply, quota_remaining: remaining}}));
-    view.value = 'bindings'; await view.emit('change'); await runTimer(0);
-    const supply = name => document.getElementById('imageSupply' + name);
-    assert.equal(supply('Matrix').children.length, 63);
+    const diagnostics = fields => ({...row, image_supply: {...row.image_supply, ...fields}});
+    const task = {automatic: true, reauthorization: true, phase: 'login', state: 'review_required', attempts: 1,
+        created_at: '2026-11-29T12:06:44Z', updated_at: '2026-11-29T12:06:54Z',
+        trigger: {stage: 'generate', code: 'token_revoked', http_status: 401, checked_at: '2026-11-29T12:06:31Z'}};
+    const [manual, scheduled, blocked, legacy, unsafe, quotaWait] = await showRows([
+        diagnostics({state: 'review_required', reason: 'account_unavailable', current_task: task}),
+        diagnostics({state: 'retry_wait', reason: 'network_error', current_task: {...task, trigger: undefined, state: 'retry_wait', next_retry_at: '2026-11-29T12:15:00Z'}}),
+        diagnostics({state: 'retry_wait', reason: 'timeout', current_task: {...task, state: 'retry_wait', blocked_by_settings: true, next_retry_at: '2026-11-29T12:15:00Z'}}),
+        diagnostics({state: 'review_required', reason: 'new_provider_error'}),
+        diagnostics({state: 'review_required', reason: 'upstream said Bearer PRIVATE'}),
+        diagnostics({state: 'quota_wait', reason: 'quota_exhausted', next_check_at: '2026-11-29T13:00:00Z'})
+    ]);
+    const lines = manual.children.map(node => node.textContent);
+    assert.ok(lines.some(text => /触发重授权.*20:06:31.*提交生图.*HTTP 401.*生图授权已撤销（token_revoked）/.test(text)));
+    assert.ok(lines.some(text => /自动重授权已登记.*20:06:44.*已自动重登 1 次/.test(text)));
+    assert.ok(lines.includes('当前网页登录问题 · 登录服务报告账号不可用（account_unavailable）'));
+    assert.ok(lines.some(text => /没有安排下次自动重试.*任务更新于.*20:06:54/.test(text)));
+    assert.doesNotMatch(manual.textContent, /已删除|已停用/);
+    const manualRetry = manual.querySelectorAll('[data-image-supply-action]')[0];
+    assert.equal(manualRetry.textContent, '手动重试');
+    assert.match(manualRetry.title, /再次尝试网页登录并重新授权生图/);
+    assert.match(scheduled.textContent, /登录网络连接失败（network_error）.*下次重试.*20:15:00/);
+    assert.doesNotMatch(scheduled.textContent, /触发重授权/);
+    assert.match(scheduled.querySelectorAll('[data-image-supply-action]')[0].title, /重新排队/);
+    assert.match(blocked.textContent, /受生图供应设置限制/);
+    assert.doesNotMatch(blocked.textContent, /下次重试.*20:15/);
+    assert.match(legacy.textContent, /原因待核实（new_provider_error）.*暂无下次重试时间记录/);
+    assert.doesNotMatch(legacy.textContent, /触发重授权|已自动重登/);
+    assert.match(unsafe.textContent, /服务未提供可显示的原因/);
+    assert.doesNotMatch(unsafe.textContent, /PRIVATE/);
+    assert.match(quotaWait.textContent, /下次额度检查.*21:00:00/);
+    assert.doesNotMatch(quotaWait.textContent, /下次重试/);
+
+    listRows = Array.from({length: 101}, (_, index) => ({...row, account_id: index + 1}));
+    await showRows(listRows);
+    assert.equal(supply('Rows').children.length, 25);
+    await supply('Next').emit('click');
+    assert.equal(supply('Rows').children[0].dataset.imageSupplyId, '26');
     assert.equal(supply('TotalValue').textContent, '133');
-    assert.equal(supply('FreeCount').textContent, '63');
-    const meters = supply('Rows').children.map(item => item.children[0].children.find(node => node.className === 'supply-quota').children[0]);
-    assert.equal(meters[0].children[0].children[0].style.width, '40%');
-    assert.equal(meters[1].children[0].children[0].style.width, '0%');
-    assert.equal(meters[2].children.length, 1);
-    assert.equal(meters[2].textContent, '未知');
-    await supply('ReasonLink').emit('click');
+    assert.equal(supply('TotalLimit').textContent, '/ 150');
+    assert.equal(supply('Generated').textContent, '432 张');
+    supply('Search').value = '101';
+    await supply('Search').emit('input'); await runTimer(250);
+    assert.equal(supply('Rows').children.length, 1);
+    assert.equal(supply('Rows').children[0].dataset.imageSupplyId, '101');
+    assert.equal(supply('Generated').textContent, '432 张');
+    assert.equal(supply('TotalValue').textContent, '133');
+    delete overview.generated_images;
+    await document.getElementById('freeRefresh').emit('click'); await tick();
+    assert.equal(supply('Generated').textContent, '—');
+    overview.generated_images = 0;
+    supply('Search').value = '';
+    await supply('Search').emit('input'); await runTimer(250);
+    assert.equal(supply('Generated').textContent, '0 张');
+    overview.quota_total_unknown = 1;
+    await document.getElementById('freeRefresh').emit('click'); await tick();
+    assert.equal(supply('TotalLimit').textContent, '');
+    assert.match(supply('OverviewCount').textContent, /已接入 6 个账号/);
+    assert.equal(supply('DirectoryTabs').hidden, false);
+    await supply('UnboundTab').emit('click');
     assert.equal(supply('Pending').hidden, false);
-    assert.equal(supply('Pending').children.length, 3);
+    assert.equal(supply('Pending').children.length, 1);
+    assert.match(supply('Pending').textContent, /等待开启自动供应/);
+    assert.match(supply('Pending').textContent, /57 个/);
+    assert.doesNotMatch(supply('Pending').textContent, /付费历史|逐号|排队中/);
     assert.equal(supply('ListBody').hidden, true);
-    await supply('BoundTab').emit('click');
+
+    supply('Enabled').checked = true;
+    await supply('Enabled').emit('change'); await tick();
+    assert.match(supply('Pending').textContent, /待自动接入/);
+    assert.doesNotMatch(supply('Pending').textContent, /等待开启自动供应/);
+
+    settings = {...settings, paused_reason: 'invalid_client'};
+    await document.getElementById('freeRefresh').emit('click'); await tick();
+    assert.equal(supply('EnabledState').textContent, '已暂停');
+    assert.match(supply('Pending').textContent, /自动接入已暂停/);
+
+    failSettings = true;
+    await document.getElementById('freeRefresh').emit('click'); await tick();
+    assert.match(supply('Pending').textContent, /接入设置待确认/);
+    failSettings = false;
+
+    settings = {...settings, configured: false, paused_reason: null};
+    await document.getElementById('freeRefresh').emit('click'); await tick();
+    assert.match(supply('Pending').textContent, /等待生图配置/);
+    overview.free_unbound = 0;
+    await document.getElementById('freeRefresh').emit('click'); await tick();
+    assert.equal(supply('DirectoryTabs').hidden, true);
+    assert.equal(supply('ListBody').hidden, false);
+    assert.equal(supply('Search').hidden, false);
     await supply('Sort').emit('click'); await runTimer(0);
     assert.match(requests.at(-1).url, /sort=quota_desc/);
+    await supply('Next').emit('click');
+    await supply('GeneratedSort').emit('click'); await runTimer(0);
+    const currentQuery = () => new URL(requests.at(-1).url, 'http://localhost').searchParams;
+    assert.equal(currentQuery().get('page'), '1');
+    assert.equal(currentQuery().get('sort'), 'generated_desc');
+    assert.equal(supply('GeneratedSort').textContent, '累计出图 ↓');
+    assert.equal(supply('Sort')['aria-pressed'], 'false');
+    assert.equal(supply('RecentSort')['aria-pressed'], 'false');
+    await supply('Next').emit('click');
+    assert.equal(currentQuery().get('page'), '2');
+    assert.equal(currentQuery().get('sort'), 'generated_desc');
+    await supply('GeneratedSort').emit('click'); await runTimer(0);
+    assert.equal(currentQuery().get('sort'), 'generated_asc');
+    assert.equal(supply('GeneratedSort').textContent, '累计出图 ↑');
+    supply('Search').value = '101';
+    await supply('Search').emit('input'); await runTimer(250);
+    assert.equal(currentQuery().get('sort'), 'generated_asc');
+    assert.equal(currentQuery().get('q'), '101');
+    await supply('RecentSort').emit('click'); await runTimer(0);
+    assert.doesNotMatch(requests.at(-1).url, /sort=/);
+    assert.equal(supply('RecentSort')['aria-pressed'], 'true');
+    assert.equal(supply('GeneratedSort')['aria-pressed'], 'false');
+    assert.ok(requests.every(item => !item.url.includes('view=backfill') && !item.url.includes('plan-confirmations')));
     location.hash = '#panel-history'; await window.emit('hashchange');
-    console.log('PASS: image supply dashboard, quota scale, zero and unknown, sort, durable retry, and paged backfill');
+    console.log('PASS: image supply dashboard, reauthorization diagnostics, retry schedule, usage sorting, pagination, and durable retry');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

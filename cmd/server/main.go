@@ -40,6 +40,9 @@ var freeAccountsJS string
 //go:embed free-image-supply.js
 var freeImageSupplyJS string
 
+//go:embed image-supply-quota.js
+var imageSupplyQuotaJS string
+
 //go:embed account-checks.js
 var accountChecksJS string
 
@@ -225,6 +228,11 @@ func runServer() error {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = io.WriteString(w, freeImageSupplyJS)
+	})
+	mux.HandleFunc("/api/image-supply-quota.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.WriteString(w, imageSupplyQuotaJS)
 	})
 	mux.HandleFunc("/api/free-accounts.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")

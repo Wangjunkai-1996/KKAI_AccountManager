@@ -177,7 +177,10 @@ func (c *imageSupplyClient) point(ctx context.Context, id int64) (*store.ImageRe
 	return row, nil
 }
 func (c *imageSupplyClient) list(ctx context.Context, after int64) ([]store.ImageRemoteAccount, *int64, error) {
-	query := url.Values{"source_instance": {c.source}, "after_account_id": {strconv.FormatInt(after, 10)}, "limit": {"100"}}
+	// A row may carry 64 attempts and the compressed slot history. Keep the
+	// largest valid response below call's 1 MiB limit.
+	const pageSize = 25
+	query := url.Values{"source_instance": {c.source}, "after_account_id": {strconv.FormatInt(after, 10)}, "limit": {strconv.Itoa(pageSize)}}
 	var result struct {
 		Target string                     `json:"target_instance"`
 		Rows   []store.ImageRemoteAccount `json:"rows"`
@@ -196,7 +199,7 @@ func (c *imageSupplyClient) list(ctx context.Context, after int64) ([]store.Imag
 		}
 		last = row.AccountID
 	}
-	if result.Rows == nil || len(result.Rows) > 100 || result.Next != nil && (*result.Next != last || *result.Next <= after) {
+	if result.Rows == nil || len(result.Rows) > pageSize || result.Next != nil && (*result.Next != last || *result.Next <= after) {
 		return nil, nil, &imageManagementError{code: "invalid_response"}
 	}
 	return result.Rows, result.Next, nil

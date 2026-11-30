@@ -258,9 +258,13 @@ func TestImageSupplyAccountsSortQuery(t *testing.T) {
 		query  string
 		status int
 	}{
+		{"?view=bindings&sort=last_used_desc", http.StatusOK},
 		{"?view=bindings&sort=quota_desc", http.StatusOK},
+		{"?view=bindings&sort=generated_desc", http.StatusOK},
+		{"?sort=generated_asc", http.StatusOK},
 		{"?sort=invalid", http.StatusBadRequest},
 		{"?view=backfill&sort=quota_asc", http.StatusBadRequest},
+		{"?view=backfill&sort=generated_desc", http.StatusBadRequest},
 	} {
 		w := httptest.NewRecorder()
 		handler.handleAccounts(w, httptest.NewRequest(http.MethodGet, "/api/image-supply/accounts"+tc.query, nil))

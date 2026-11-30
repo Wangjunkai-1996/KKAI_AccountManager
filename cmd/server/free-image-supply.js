@@ -1,26 +1,31 @@
 (() => {
     'use strict';
 
-    const names = ['View', 'Enabled', 'Settings', 'Notice', 'Retry', 'Progress', 'List', 'Search', 'Backfill',
-        'SelectPage', 'Selection', 'Clear', 'Submit', 'ListNotice', 'Rows', 'PageInfo', 'PageSize', 'Prev', 'Next',
-        'Overview', 'ReadyCount', 'FreeCount', 'Matrix', 'Legend', 'ReasonLink', 'EnabledState', 'DirectoryHead',
-        'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'Scale',
-        'Pending', 'ListBody', 'ColumnHead', 'Sort', 'Toggle', 'ToolbarSetting', 'CardSetting'];
+    const names = ['Enabled', 'Settings', 'Notice', 'Retry', 'Progress', 'Search', 'ListNotice', 'Rows',
+        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'Generated', 'DirectoryTabs', 'EnabledState',
+        'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'TotalLimit',
+        'Pending', 'ListBody', 'Sort', 'GeneratedSort', 'RecentSort'];
     const ui = Object.fromEntries(names.map(name => [name, document.getElementById('imageSupply' + name)]));
-    if (!ui.View) return;
-    const planContent = document.getElementById('freePlanContent');
+    if (!ui.Rows) return;
+    const quota = window.imageSupplyQuota;
+    const entry = document.getElementById('openFreeAccounts');
     const base = '/api/image-supply/';
     const storageKey = 'auth-free-image-supply-pending';
     const states = {
-        queued: '待接入', logging_in: '正在授权', delivering: '待交付', validating: '等待生效',
+        queued: '排队中', logging_in: '正在授权', delivering: '待交付', validating: '等待生效',
         ready: '可生图', quota_wait: '等待额度', reauth_required: '授权失效', recovering: '恢复中',
         retry_wait: '等待重试', review_required: '需处理', paused: '已暂停', removing: '移除中', removed: '已移除'
     };
-    const actionLabels = {enroll: '接入生图', retry: '重试', pause: '暂停供应', resume: '恢复供应', remove: '移出生图池', backfill: '接入存量'};
+    const actionLabels = {enroll: '接入生图', retry: '重试', pause: '暂停供应', resume: '恢复供应', remove: '移出生图池', backfill: '手动接入'};
     const reasons = {
         invalid_password: '请更新登录资料', incorrect_password: '请更新登录资料', invalid_otp: '请更新 TOTP 资料',
         invalid_totp: '请更新 TOTP 资料', invalid_mfa: '请更新验证资料', needs_credentials: '请补齐登录资料',
-        credentials_missing: '请补齐登录资料', login_required: '请检查登录资料或补充账号验证',
+        credentials_missing: '请补齐登录资料', credentials_incomplete: '登录返回的授权资料不完整', login_required: '请检查登录资料或补充账号验证',
+        account_unavailable: '登录服务报告账号不可用', timeout: '请求超时', interrupted: '操作中断',
+        account_busy: '账号正由其他任务使用', supply_paused: '自动供应已暂停', network_error: '登录网络连接失败',
+        login_failed: '网页登录失败', auth_page_timeout: '等待登录页面超时', auth_page_timeout_exhausted: '等待登录页面多次超时',
+        challenge: '登录服务要求安全验证', operation_conflict: '生图服务操作发生冲突', workspace_issue: '账号工作区需要复核',
+        official_terminal_unconfirmed: '账号的停用或删除状态待核实', plan_review_completed: '套餐复核已完成，等待人工核对',
         email_verification_required: '需要邮箱验证', phone_verification_required: '需要手机验证',
         identity_mismatch: '生图身份待核对', binding_conflict: '生图身份已关联其他账号',
         plan_unconfirmed: '个人套餐待复核', plan_missing: '个人套餐待复核', plan_conflict: '两边套餐待复核',
@@ -31,8 +36,10 @@
         upstream_401: '生图授权已失效', token_revoked: '生图授权已撤销', invalid_grant: '生图授权已失效',
         upstream_429: '上游请求限流', upstream_timeout: '上游请求超时', upstream_5xx: '上游服务暂不可用',
         invalid_client: '生图授权配置待检查', target_instance_mismatch: '生图服务实例待核对',
-        integration_error: '生图连接配置待检查'
+        integration_error: '生图连接配置待检查', pending_validation: '等待生图服务确认'
     };
+    const observationStages = {identity: '身份校验', plan: '套餐校验', quota: '额度检查', refresh: '授权刷新',
+        generate: '提交生图', poll: '等待出图', download: '下载图片'};
     const conflicts = {
         request_key_conflict: '请求与原回执不匹配，请核对账号进度。',
         image_supply_unconfigured: '生图服务尚未配置。',
@@ -45,7 +52,7 @@
     };
     const actionMessages = {
         enroll: '后台将使用已保存的登录资料授权这个账号。',
-        retry: '后台将继续当前生图任务。请先解决页面显示的原因。',
+        retry: '将重新登记此账号的生图供应操作。',
         pause: '暂停此账号的新生图任务。正在生成的任务可以收尾。',
         resume: '后台将重新授权这个账号。验收通过后恢复供应。',
         remove: '这个账号将移出生图池并清除生图凭据。AUTH 主档仍可查阅。'
@@ -53,15 +60,14 @@
     const validNumber = value => Number.isSafeInteger(value) && value >= 0;
     const own = (object, key) => Object.hasOwn(object, key);
     const isOpen = () => location.hash === '#free-accounts' && !document.hidden;
-    const isFreeView = () => ui.View.value !== 'bindings' && ui.View.value !== 'backfill';
     const formatDate = value => value && Number.isFinite(Date.parse(value))
         ? new Date(value).toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short'}) : '暂无记录';
-    const selected = new Map();
+    const diagnosticClock = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23'});
+    const diagnosticTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? diagnosticClock.format(new Date(value)) : '';
     let settings, settingsFresh = false, settingsSaving = false, settingsRead, listRead, listFresh = false;
-    let opening = false, sending = false, page = 1, pages = 1, rows = [], timer, searchTimer, lastHash = location.hash;
+    let opening = false, sending = false, page = 1, pages = 1, timer, countdownTimer, searchTimer, lastHash = location.hash;
     let pending = null;
-    let overview = null, showUnbound = false, quotaSort = '';
-    const shortDate = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+    let overview = null, showUnbound = false, listSort = '';
 
     function snapshot(row, action) {
         const sourceVersion = row.source_version ?? row.credential_version;
@@ -108,24 +114,15 @@
     }
 
     function controls() {
-        const busy = opening || sending || !!pending;
         ui.Enabled.checked = settings?.enabled === true;
         ui.Enabled.disabled = settingsSaving || !settingsFresh || !settings || (!settings.configured && !settings.enabled);
-        ui.EnabledState.textContent = settings ? (settings.enabled ? '已开启' : '已关闭') : '待核对';
+        ui.EnabledState.textContent = settings ? (settings.enabled ? (settings.paused_reason ? '已暂停' : '已开启') : '已关闭') : '待核对';
         ui.Retry.hidden = !pending;
         ui.Retry.disabled = sending;
         ui.Retry.textContent = pending?.uncertain ? '重试原提交' : '继续提交剩余账号';
-        const eligible = rows.filter(row => canAct(row, 'backfill'));
-        const pageSelection = rows.filter(row => selected.has(row.account_id)).length;
-        ui.Selection.textContent = `已选 ${selected.size}（本页 ${pageSelection}）`;
-        ui.SelectPage.checked = eligible.length > 0 && eligible.every(row => selected.has(row.account_id));
-        ui.SelectPage.disabled = !listFresh || busy || !eligible.length;
-        ui.Clear.disabled = busy || !selected.size;
-        ui.Submit.disabled = !listFresh || busy || !selected.size;
         ui.Prev.disabled = !listFresh || page <= 1;
         ui.Next.disabled = !listFresh || page >= pages;
         for (const button of document.querySelectorAll('[data-image-supply-action]')) button.disabled = !button.imageActionAvailable();
-        for (const checkbox of ui.Rows.querySelectorAll('[data-image-supply-select]')) checkbox.disabled = busy || !listFresh;
     }
 
     function showSettings() {
@@ -138,6 +135,7 @@
         }
         if (!settingsFresh && settings) labels.push('设置可能过期');
         ui.Settings.textContent = labels.join(' · ');
+        if (overview) drawOverview(overview);
         controls();
     }
 
@@ -186,7 +184,7 @@
         const title = enabled ? '启用自动供应' : '关闭自动供应';
         try {
             if (!await confirmAction({title, confirmLabel: title, message: enabled
-                ? '启用后，新确认降为 Free 的账号可自动接入，授权失效的受管账号会自动重新登录。历史账号请在存量接入中选择。'
+                ? '启用后，当前可用且已保存登录资料的 Free 账号会自动接入，包括存量账号。授权失效的受管账号会自动重新登录。自动接入会遵循人工暂停和移除设置。'
                 : '关闭后暂停自动接入和重新登录。已可生图的账号可以继续使用，移除任务继续处理。'})) return;
             const response = await fetchJSON('settings', {method: 'PUT', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({enabled, expected_revision: before.revision})});
@@ -228,82 +226,68 @@
         return node;
     }
 
-    function switchView(view) {
-        ui.View.value = view;
-        ui.Search.value = '';
-        ui.View.dispatchEvent(new Event('change'));
-        ui.View.focus();
-    }
-
     function showDirectory(unbound) {
         showUnbound = unbound;
         ui.BoundTab.setAttribute('aria-pressed', String(!unbound));
         ui.UnboundTab.setAttribute('aria-pressed', String(unbound));
         ui.Pending.hidden = !unbound;
         ui.ListBody.hidden = unbound;
-        ui.Total.hidden = unbound;
-        ui.Scale.hidden = unbound;
+        ui.Search.hidden = unbound;
     }
 
     function drawOverview(data) {
         overview = data || null;
-        ui.ReadyCount.textContent = data?.free_ready ?? '—';
-        ui.FreeCount.textContent = data?.free_available ?? '—';
+        ui.OverviewCount.textContent = !data ? '正在读取供应账号' : data.ready === data.bindings
+            ? '已接入 ' + data.bindings + ' 个账号' : '供应记录 ' + data.bindings + ' 个 · 可生图 ' + data.ready + ' 个';
         ui.BoundCount.textContent = data?.bindings ?? '—';
         ui.BoundLabel.textContent = data && data.ready !== data.bindings ? '供应记录' : '已接入';
         ui.UnboundCount.textContent = data?.free_unbound ?? '—';
+        ui.Generated.textContent = validNumber(data?.generated_images) ? data.generated_images + ' 张' : '—';
         ui.TotalValue.textContent = !data ? '—' : data.quota_unknown
             ? (data.ready === data.quota_unknown ? '未知' : data.quota_remaining + '（已知）') : data.quota_remaining;
-        ui.Total.title = data ? ('可生图账号的已知剩余额度合计，' + data.quota_unknown + ' 个账号额度未知') : '';
-        ui.Scale.textContent = data?.quota_max > 0 ? '横条按剩余额度对比，本组最高 ' + data.quota_max + '。' : '';
-        ui.ReasonLink.textContent = data ? '查看 ' + data.free_unbound + ' 个未接入账号的原因 →' : '查看未接入原因 →';
-        ui.ReasonLink.disabled = !data;
-        ui.Legend.replaceChildren();
-        ui.Matrix.replaceChildren();
+        ui.TotalLimit.textContent = validNumber(data?.quota_total) && data.quota_total_unknown === 0
+            ? '/ ' + data.quota_total : '';
+        ui.Total.title = data ? '可生图账号的剩余额度合计' + (data.quota_unknown ? '，其中 ' + data.quota_unknown + ' 个余额未知' : '') : '';
+        ui.DirectoryTabs.hidden = !(data?.free_unbound > 0);
+        if (ui.DirectoryTabs.hidden && showUnbound) {
+            showDirectory(false);
+            if (document.activeElement === ui.UnboundTab) ui.Search.focus();
+        }
         ui.Pending.replaceChildren();
         if (!data) return;
 
-        const groups = [
-            ['ready', '可生图', data.free_ready],
-            ['backfill', '可批量接入', data.backfill],
-            ['manual', '需逐号接入', data.first_free + data.unknown],
-            ['other', '其他供应状态', data.free_bound_other],
-            ['other', '待补资料或配置', data.needs_credentials + data.unconfigured]
-        ];
-        const cells = Math.min(63, data.free_available);
-        let cumulative = 0, drawn = 0;
-        for (const [tone, label, count] of groups) {
-            if (!count) continue;
-            const entry = element('span');
-            entry.dataset.tone = tone;
-            entry.append(element('i'), element('span', '', label), element('b', '', count));
-            ui.Legend.append(entry);
-            cumulative += count;
-            const end = Math.round(cells * cumulative / data.free_available);
-            for (; drawn < end; drawn++) {
-                const cell = element('i');
-                cell.dataset.tone = tone;
-                ui.Matrix.append(cell);
-            }
+        const awaitingEnrollment = data.backfill + data.first_free + data.unknown;
+        let enrollmentLabel = '待自动接入';
+        let enrollmentDescription = '当前已确认可用，后台会自动登记接入任务。登记后可在供应记录中查看排队和授权进度。';
+        if (!settingsFresh || !settings) {
+            enrollmentLabel = '接入设置待确认';
+            enrollmentDescription = '读取自动供应设置后，将显示这些账号的接入安排。';
+        } else if (!settings.configured) {
+            enrollmentLabel = '等待生图配置';
+            enrollmentDescription = '配置生图服务并开启自动供应后，后台会自动接入这些账号。';
+        } else if (!settings.enabled) {
+            enrollmentLabel = '等待开启自动供应';
+            enrollmentDescription = '开启自动供应后，后台会自动接入这些当前可用的 Free 账号。';
+        } else if (settings.paused_reason) {
+            enrollmentLabel = '自动接入已暂停';
+            enrollmentDescription = '请处理自动供应设置中显示的原因，恢复后后台会继续接入。';
         }
         const reasons = [
-            [data.backfill, '历史付费转 Free', '已有降级记录，可在「存量接入」中批量选择。', '查看存量接入', 'backfill'],
-            [data.first_free, '首次记录即为 Free', '可在 Free 账号列表中逐号选择「接入生图」。', '查看 Free 账号', 'free'],
-            [data.unknown, '付费历史未确认', '当前套餐已确认是 Free，可从账号详情逐号接入。', '查看 Free 账号', 'free'],
-            [data.needs_credentials, '缺少登录资料', '请在账号详情中补齐登录资料。', '查看 Free 账号', 'free'],
+            [awaitingEnrollment, enrollmentLabel, enrollmentDescription],
+            [data.needs_credentials, '缺少登录资料', '可在账号表中补齐登录资料。', '打开账号表'],
             [data.unconfigured, '生图服务尚未配置', '配置生图服务后可接入。']
         ];
-        for (const [count, title, description, action, view] of reasons) {
+        for (const [count, title, description, action] of reasons) {
             if (!count) continue;
             const group = element('div', 'supply-group');
             const icon = element('span', 'supply-group-icon');
             icon.setAttribute('aria-hidden', 'true');
             const body = element('div');
             body.append(element('h3', '', title), element('p', '', description));
-            if (view) {
+            if (action) {
                 const button = element('button', 'supply-link', action + ' →');
                 button.type = 'button';
-                button.addEventListener('click', () => switchView(view));
+                button.addEventListener('click', () => document.getElementById('freeBack').click());
                 body.append(button);
             }
             const number = element('strong', '', count);
@@ -311,43 +295,58 @@
             group.append(icon, body, number);
             ui.Pending.append(group);
         }
-        if (!data.free_unbound) ui.Pending.append(detail('当前可用 Free 账号均已有供应记录。'));
     }
 
-    function bindingSummary(row) {
-        const supply = row.image_supply || {};
-        const summary = element('summary', 'supply-row');
-        const identity = element('span', 'supply-identity');
-        const avatar = element('span', 'supply-avatar', row.email?.charAt(0).toUpperCase() || '#');
-        avatar.setAttribute('aria-hidden', 'true');
-        const who = element('span', 'supply-who');
-        who.append(element('b', '', row.email || '主档已清理'), element('small', '', 'ID ' + row.account_id));
-        identity.append(avatar, who);
-        const state = element('span', 'supply-state', statusLabel(row));
-        state.dataset.tone = supply.state === 'ready' ? 'ready' : ['reauth_required', 'review_required'].includes(supply.state) ? 'danger'
-            : ['queued', 'validating', 'quota_wait', 'retry_wait', 'logging_in', 'delivering', 'recovering'].includes(supply.state) ? 'wait' : 'neutral';
-        const quota = element('span', 'supply-quota');
-        quota.dataset.label = '剩余额度';
-        const meter = element('span', 'supply-meter');
-        const known = validNumber(supply.quota_remaining);
-        if (known && validNumber(overview?.quota_max)) {
-            const track = element('span', 'supply-track');
-            track.setAttribute('aria-hidden', 'true');
-            const fill = element('span', 'supply-fill');
-            fill.style.width = (overview.quota_max > 0 ? Math.min(100, supply.quota_remaining / overview.quota_max * 100) : 0) + '%';
-            track.append(fill);
-            meter.append(track);
+    function reasonText(code) {
+        if (typeof code !== 'string' || !/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(code) || code.length > 64) return '服务未提供可显示的原因';
+        const label = own(reasons, code) ? reasons[code] : '原因待核实';
+        return label + '（' + code + '）';
+    }
+
+    function retryDescription(supply) {
+        if (supply?.state === 'retry_wait') return '将当前任务重新排队，提前重试。';
+        if (supply?.state === 'review_required' && supply.current_task?.reauthorization) {
+            return '将使用此账号已保存的登录资料，再次尝试网页登录并重新授权生图。';
         }
-        meter.append(element('b', '', known ? supply.quota_remaining : '未知'));
-        quota.append(meter);
-        summary.append(identity, state, quota);
-        for (const [label, value] of [['预计重置', supply.quota_reset_at], ['最近检查', supply.checked_at]]) {
-            const time = element('span', 'supply-date', value && Number.isFinite(Date.parse(value)) ? shortDate.format(new Date(value)) : '未知');
-            time.dataset.label = label;
-            if (label === '最近检查' && supply.stale) time.append(element('small', '', ' · 可能过期'));
-            summary.append(time);
+        return actionMessages.retry;
+    }
+
+    function taskDetails(supply) {
+        const lines = [];
+        const task = supply.current_task;
+        const trigger = task?.reauthorization && task.trigger;
+        if (trigger) {
+            const when = diagnosticTime(trigger.checked_at);
+            const stage = own(observationStages, trigger.stage) ? observationStages[trigger.stage] : '';
+            const http = Number.isInteger(trigger.http_status) && trigger.http_status >= 100 && trigger.http_status <= 599 ? 'HTTP ' + trigger.http_status : '';
+            lines.push(['触发重授权', when, stage, http, reasonText(trigger.code)].filter(Boolean).join(' · '));
         }
-        return summary;
+        if (task?.reauthorization) {
+            const label = task.automatic ? '自动重授权' : '手动重授权';
+            const when = diagnosticTime(task.created_at);
+            const attempts = validNumber(task.attempts) && task.attempts > 0
+                ? (task.automatic ? '已自动重登 ' : '已尝试重登 ') + task.attempts + ' 次' : '';
+            lines.push([label + '已登记', when, attempts].filter(Boolean).join(' · '));
+        }
+        if (['review_required', 'reauth_required', 'retry_wait', 'paused', 'removed', 'removing', 'quota_wait'].includes(supply.state)) {
+            const loginStopped = task?.phase === 'login' && task?.attempts > 0 && ['review_required', 'retry_wait'].includes(task.state);
+            const label = loginStopped ? '当前网页登录问题' : '当前状态原因';
+            lines.push(label + ' · ' + reasonText(supply.reason));
+        }
+        if (task?.blocked_by_settings) {
+            lines.push('任务受生图供应设置限制，恢复后继续。');
+        } else if (task?.state === 'review_required') {
+            const when = diagnosticTime(task.updated_at);
+            lines.push('需人工处理 · 当前任务没有安排下次自动重试' + (when ? ' · 任务更新于 ' + when : ''));
+        } else if (task?.state === 'retry_wait' || !task && supply.next_retry_at) {
+            const next = diagnosticTime(task ? task.next_retry_at : supply.next_retry_at);
+            lines.push(next ? '下次重试 · ' + next : '等待重试 · 时间待确认');
+        } else if (!task && supply.state === 'review_required') {
+            lines.push('需人工处理 · 暂无下次重试时间记录');
+        } else if (!task && supply.state === 'quota_wait' && diagnosticTime(supply.next_check_at)) {
+            lines.push('下次额度检查 · ' + diagnosticTime(supply.next_check_at));
+        }
+        return lines.map(detail);
     }
 
     function accountContent(row, format, readable) {
@@ -357,11 +356,8 @@
             const quota = validNumber(supply.quota_remaining) ? String(supply.quota_remaining) : '未知';
             children.push(detail('剩余额度 ' + quota + (supply.quota_reset_at ? ' · 预计重置 ' + format(supply.quota_reset_at) : '')));
             children.push(detail('最近生图检查 ' + format(supply.checked_at) +
-                (supply.stale ? ' · 状态可能过期 · 上次更新 ' + format(supply.updated_at) : '') +
-                (supply.next_retry_at ? ' · 下次重试 ' + format(supply.next_retry_at) : '')));
-            if (supply.reason && ['review_required', 'reauth_required', 'retry_wait', 'paused', 'removed', 'removing', 'quota_wait'].includes(supply.state)) {
-                children.push(detail(own(reasons, supply.reason) ? reasons[supply.reason] : '请核对当前账号状态。'));
-            }
+                (supply.stale ? ' · 状态可能过期 · 上次更新 ' + format(supply.updated_at) : '')));
+            children.push(...taskDetails(supply));
         }
         const actions = Object.keys(actionMessages).filter(action => Array.isArray(row.image_actions) && row.image_actions.includes(action));
         if (!actions.length) return children;
@@ -371,14 +367,16 @@
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'btn-secondary';
-            button.textContent = actionLabels[action];
+            button.textContent = action === 'retry' ? '手动重试' : actionLabels[action];
+            const message = action === 'retry' ? retryDescription(supply) : actionMessages[action];
+            if (action === 'retry') button.title = message;
             button.dataset.imageSupplyAction = action;
             button.imageActionAvailable = () => isOpen() && readable() && canAct(row, action) && !opening && !sending && !pending;
             button.disabled = !button.imageActionAvailable();
             button.addEventListener('click', () => {
                 if (!button.imageActionAvailable()) return;
                 return prepare([snapshot(row, action)], {title: actionLabels[action], confirmLabel: actionLabels[action],
-                    message: `账号 ${row.account_id}。` + actionMessages[action], danger: action === 'remove'}, button);
+                    message: `账号 ${row.account_id}。` + message, danger: action === 'remove'}, button);
             });
             toolbar.append(button);
         }
@@ -386,72 +384,32 @@
         return children;
     }
 
-    function backfillChoice(row) {
-        const label = document.createElement('label');
-        const box = document.createElement('input');
-        const text = document.createElement('span');
-        box.type = 'checkbox';
-        box.dataset.imageSupplySelect = String(row.account_id);
-        box.checked = selected.has(row.account_id);
-        text.textContent = ' 选择账号 ' + row.account_id;
-        box.addEventListener('change', () => {
-            if (!listFresh || opening || sending || pending) {
-                box.checked = selected.has(row.account_id);
-                return;
-            }
-            choose([row], box.checked);
-            box.checked = selected.has(row.account_id);
-        });
-        label.append(box, text);
-        return label;
-    }
-
-    function choose(visibleRows, checked) {
-        const eligible = visibleRows.filter(row => canAct(row, 'backfill'));
-        if (checked && new Set([...selected.keys(), ...eligible.map(row => row.account_id)]).size > 100) {
-            ui.Notice.textContent = '每次最多选择 100 个账号。';
-        } else {
-            for (const row of eligible) {
-                if (!checked) selected.delete(row.account_id);
-                else if (!selected.has(row.account_id)) selected.set(row.account_id, snapshot(row, 'backfill'));
-            }
-        }
-        for (const box of ui.Rows.querySelectorAll('[data-image-supply-select]')) box.checked = selected.has(Number(box.dataset.imageSupplySelect));
-        controls();
-    }
-
-    function renderRows(expanded, focusID) {
-        const backfill = ui.View.value === 'backfill';
-        const items = rows.map(row => {
-            const item = document.createElement('details');
-            const summary = backfill ? element('summary', '', (row.email || '账号 ' + row.account_id) + ' · ' + statusLabel(row)) : bindingSummary(row);
-            item.open = expanded.has(row.account_id);
-            item.dataset.imageSupplyId = String(row.account_id);
-            item.append(summary, detail('账号 ID ' + row.account_id), ...accountContent(row, formatDate, () => listFresh && !isFreeView()));
-            if (backfill) item.append(canAct(row, 'backfill') ? backfillChoice(row) : detail('当前无法接入，请查看账号状态。'));
-            return item;
-        });
+    function renderRows(rows) {
+        const previous = quota.capture(ui.Rows);
+        const items = rows.map(row => quota.renderRow(row, {
+            details: accountContent(row, formatDate, () => listFresh),
+            status: statusLabel(row)
+        }));
         ui.Rows.replaceChildren(...items);
-        if (focusID) items.find(item => item.dataset.imageSupplyId === focusID)?.querySelector('summary')?.focus({preventScroll: true});
+        quota.restore(ui.Rows, previous);
         controls();
     }
 
     async function loadList() {
         listRead?.abort();
-        if (!isOpen() || isFreeView()) return;
+        if (!isOpen()) return;
         const read = new AbortController();
         listRead = read;
         listFresh = false;
         controls();
         const deadline = setTimeout(() => read.abort(), 15000);
-        const view = ui.View.value;
-        const query = new URLSearchParams({view, page: String(page), page_size: ui.PageSize.value, q: ui.Search.value.trim()});
-        if (view === 'bindings' && quotaSort) query.set('sort', quotaSort);
+        const query = new URLSearchParams({view: 'bindings', page: String(page), page_size: ui.PageSize.value, q: ui.Search.value.trim()});
+        if (listSort) query.set('sort', listSort);
         try {
             const response = await fetchJSON('accounts?' + query, {signal: read.signal});
             if (!response.ok) throw Error();
             const data = await response.json();
-            if (listRead !== read || !isOpen() || ui.View.value !== view) return;
+            if (listRead !== read || !isOpen()) return;
             if (!validNumber(data?.total) || !Array.isArray(data.rows) ||
                 !data.rows.every(row => validNumber(row?.account_id) && row.account_id > 0)) throw Error();
             pages = Math.max(1, Math.ceil(data.total / Number(ui.PageSize.value)));
@@ -459,17 +417,13 @@
                 page = pages;
                 return loadList();
             }
-            const expanded = new Set(Array.from(ui.Rows.querySelectorAll('details[open]'), node => Number(node.dataset.imageSupplyId)));
-            const focusID = document.activeElement?.closest?.('[data-image-supply-id]')?.dataset.imageSupplyId;
-            rows = data.rows;
-            if (view === 'bindings') drawOverview(data.overview);
-            for (const row of rows) if (selected.has(row.account_id) && !canAct(row, 'backfill')) selected.delete(row.account_id);
+            drawOverview(data.overview);
             listFresh = true;
             ui.PageInfo.textContent = `第 ${page} / ${pages} 页 · ${data.total} 个账号`;
-            ui.ListNotice.textContent = (!showUnbound && !rows.length ? '没有符合条件的账号。' : '') + '清单更新时间 ' + formatDate(data.as_of);
-            renderRows(expanded, focusID);
+            ui.ListNotice.textContent = (!showUnbound && !data.rows.length ? '没有符合条件的账号。' : '') + '清单更新时间 ' + formatDate(data.as_of);
+            renderRows(data.rows);
         } catch (_) {
-            if (listRead === read && isOpen() && ui.View.value === view) {
+            if (listRead === read && isOpen()) {
                 listFresh = false;
                 ui.ListNotice.textContent = '清单读取失败，请刷新后重试。';
                 controls();
@@ -515,10 +469,7 @@
         } finally {
             sending = false;
             controls();
-            if (isOpen()) {
-                if (isFreeView()) document.dispatchEvent(new Event('auth-free-image-supply-refresh'));
-                else await loadList();
-            }
+            if (isOpen()) await loadList();
         }
     }
 
@@ -532,7 +483,6 @@
             if (!accepted) return;
             pending = {remaining: snapshots.map(request => ({...request, request_key: crypto.randomUUID()})),
                 accepted: 0, conflicts: 0, rejected: 0, uncertain: false};
-            selected.clear();
             ui.Notice.textContent = '';
             persist();
             progress(pending);
@@ -544,18 +494,11 @@
         await sendPending();
     }
 
-    function resetList(delay = 0, clearSelection = false) {
+    function resetList(delay = 0) {
         listRead?.abort();
         listRead = null;
         listFresh = false;
         page = 1;
-        if (clearSelection) {
-            selected.clear();
-            rows = [];
-            ui.Rows.replaceChildren();
-            ui.PageInfo.textContent = '';
-            ui.ListNotice.textContent = '';
-        }
         controls();
         clearTimeout(searchTimer);
         searchTimer = setTimeout(loadList, delay);
@@ -563,6 +506,7 @@
 
     function refresh() {
         clearTimeout(timer);
+        clearInterval(countdownTimer);
         if (!isOpen()) {
             listRead?.abort();
             settingsRead?.abort();
@@ -572,55 +516,62 @@
             return;
         }
         void loadSettings();
-        if (!isFreeView()) void loadList();
+        quota.updateCountdowns(ui.Rows);
+        countdownTimer = setInterval(() => quota.updateCountdowns(ui.Rows), 1000);
+        void loadList();
         timer = setTimeout(refresh, 60000);
     }
 
     function navigate() {
         if (location.hash === lastHash) return;
         lastHash = location.hash;
+        if (isOpen()) document.getElementById('freeTitle').focus();
         refresh();
     }
 
-    window.freeImageSupply = {accountContent, isFreeView, controls};
-    ui.Enabled.addEventListener('change', saveSettings);
-    function setView() {
-        const bindings = ui.View.value === 'bindings';
-        document.getElementById('freePanel').dataset.supplyView = ui.View.value;
-        document.getElementById('freeTitle').textContent = bindings ? '生图供应' : isFreeView() ? 'Free 账号' : '存量接入';
-        (bindings ? ui.CardSetting : ui.ToolbarSetting).append(ui.Toggle, ui.Settings);
-        planContent.hidden = !isFreeView();
-        ui.List.hidden = isFreeView();
-        ui.Backfill.hidden = ui.View.value !== 'backfill';
-        ui.Overview.hidden = ui.DirectoryHead.hidden = ui.ColumnHead.hidden = !bindings;
-        showDirectory(false);
-        ui.Scale.hidden = !bindings;
-        drawOverview(null);
-    }
-    ui.View.addEventListener('change', () => {
-        setView();
-        resetList(0, true);
-        if (isFreeView()) document.dispatchEvent(new Event('auth-free-image-supply-refresh'));
+    entry.addEventListener('click', () => { location.hash = '#free-accounts'; });
+    document.getElementById('freeBack').addEventListener('click', () => {
+        location.hash = '#panel-history';
+        setTimeout(() => entry.focus(), 0);
     });
+    ui.Enabled.addEventListener('change', saveSettings);
     ui.BoundTab.addEventListener('click', () => showDirectory(false));
     ui.UnboundTab.addEventListener('click', () => showDirectory(true));
-    ui.ReasonLink.addEventListener('click', () => { showDirectory(true); ui.UnboundTab.focus(); });
-    ui.Sort.addEventListener('click', () => {
-        quotaSort = quotaSort === 'quota_desc' ? 'quota_asc' : 'quota_desc';
-        ui.Sort.textContent = quotaSort === 'quota_desc' ? '剩余额度 ↓' : '剩余额度 ↑';
-        ui.Sort.setAttribute('aria-label', quotaSort === 'quota_desc' ? '剩余额度从高到低，再次点击从低到高' : '剩余额度从低到高，再次点击从高到低');
+    const numericSorts = [
+        {button: ui.GeneratedSort, key: 'generated', label: '累计出图', heading: '累计出图'},
+        {button: ui.Sort, key: 'quota', label: '剩余额度', heading: '本周期额度 · 每格 1 份'}
+    ];
+    function updateSortHeadings() {
+        for (const {button, key, label, heading} of numericSorts) {
+            const descending = listSort === key + '_desc';
+            const ascending = listSort === key + '_asc';
+            const active = descending || ascending;
+            button.textContent = active ? label + (descending ? ' ↓' : ' ↑') : heading + ' ↕';
+            button.setAttribute('aria-pressed', String(active));
+            button.setAttribute('aria-label', active
+                ? label + (descending ? '从高到低，点击改为从低到高' : '从低到高，点击改为从高到低')
+                : '按' + label + '从高到低排序');
+        }
+        ui.RecentSort.textContent = listSort ? '最近使用' : '最近使用 ↓';
+        ui.RecentSort.setAttribute('aria-pressed', String(!listSort));
+    }
+    for (const {button, key} of numericSorts) {
+        button.addEventListener('click', () => {
+            listSort = key + (listSort === key + '_desc' ? '_asc' : '_desc');
+            updateSortHeadings();
+            resetList();
+        });
+    }
+    ui.RecentSort.addEventListener('click', () => {
+        if (!listSort) return;
+        listSort = '';
+        updateSortHeadings();
         resetList();
     });
     ui.Search.addEventListener('input', () => resetList(250));
     ui.PageSize.addEventListener('change', () => resetList());
     ui.Prev.addEventListener('click', () => { if (!ui.Prev.disabled) { page--; return loadList(); } });
     ui.Next.addEventListener('click', () => { if (!ui.Next.disabled) { page++; return loadList(); } });
-    ui.SelectPage.addEventListener('change', () => { if (!ui.SelectPage.disabled) choose(rows, ui.SelectPage.checked); });
-    ui.Clear.addEventListener('click', () => { if (!ui.Clear.disabled) { selected.clear(); choose(rows, false); } });
-    ui.Submit.addEventListener('click', () => {
-        if (!ui.Submit.disabled) return prepare([...selected.values()], {title: '接入所选账号', confirmLabel: '开始接入',
-            message: `为 ${selected.size} 个账号登记生图接入。已登记账号会在后台授权。`}, ui.Submit);
-    });
     ui.Retry.addEventListener('click', sendPending);
     document.getElementById('freeRefresh').addEventListener('click', refresh);
     window.addEventListener('hashchange', navigate);
@@ -633,7 +584,9 @@
         progress(pending);
         ui.Notice.textContent = '还有待核对的账号，请继续原提交。';
     }
-    setView();
+    showDirectory(false);
+    updateSortHeadings();
+    drawOverview(null);
     controls();
     refresh();
 })();

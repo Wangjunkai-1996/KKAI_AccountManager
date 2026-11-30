@@ -295,6 +295,7 @@ type ImageObservation struct {
 }
 
 type ImageRemoteAccount struct {
+	ImageUsageSnapshot
 	SourceInstance     string            `json:"source_instance"`
 	OperationID        string            `json:"operation_id"`
 	DesiredState       string            `json:"desired_state"`
@@ -550,15 +551,78 @@ type ImageSupplyAction struct {
 }
 
 type ImageSupplyStatus struct {
-	Revision       int64      `json:"revision"`
-	State          string     `json:"state"`
-	Reason         string     `json:"reason"`
-	QuotaRemaining *int       `json:"quota_remaining"`
-	QuotaResetAt   *time.Time `json:"quota_reset_at"`
-	CheckedAt      *time.Time `json:"checked_at"`
-	NextRetryAt    *time.Time `json:"next_retry_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	Stale          bool       `json:"stale"`
+	ImageUsageSnapshot
+	Revision       int64                  `json:"revision"`
+	State          string                 `json:"state"`
+	Reason         string                 `json:"reason"`
+	QuotaRemaining *int                   `json:"quota_remaining"`
+	QuotaResetAt   *time.Time             `json:"quota_reset_at"`
+	CheckedAt      *time.Time             `json:"checked_at"`
+	NextRetryAt    *time.Time             `json:"next_retry_at"`
+	NextCheckAt    *time.Time             `json:"next_check_at,omitempty"`
+	CurrentTask    *ImageSupplyTaskStatus `json:"current_task,omitempty"`
+	UpdatedAt      time.Time              `json:"updated_at"`
+	Stale          bool                   `json:"stale"`
+}
+
+// Attempts counts browser logins started by this task, including those before
+// it advanced to delivery. Claiming an existing task does not add an attempt.
+type ImageSupplyTaskStatus struct {
+	Phase             string                    `json:"phase"`
+	State             string                    `json:"state"`
+	Automatic         bool                      `json:"automatic"`
+	Reauthorization   bool                      `json:"reauthorization"`
+	BlockedBySettings bool                      `json:"blocked_by_settings"`
+	Attempts          int                       `json:"attempts"`
+	CreatedAt         time.Time                 `json:"created_at"`
+	UpdatedAt         time.Time                 `json:"updated_at"`
+	NextRetryAt       *time.Time                `json:"next_retry_at,omitempty"`
+	Trigger           *ImageSupplyReauthTrigger `json:"trigger,omitempty"`
+}
+
+type ImageSupplyReauthTrigger struct {
+	Stage      string    `json:"stage"`
+	Code       string    `json:"code"`
+	HTTPStatus int       `json:"http_status"`
+	CheckedAt  time.Time `json:"checked_at"`
+}
+
+func currentImageTask(ctx context.Context, q imageQuerier, cfg imageConfig, b imageBinding) (*ImageSupplyTaskStatus, error) {
+	var task ImageSupplyTaskStatus
+	var next, invalidActive, invalidCredential sql.NullInt64
+	var observation sql.NullString
+	var created, updated int64
+	var sent, active bool
+	err := q.QueryRowContext(ctx, `SELECT phase,state,automatic,reason='reauthorize',attempts,created_at,updated_at,next_retry_at,
+ invalid_active_revision,invalid_credential_revision,source_observation_id,sent,desired_state='active'
+ FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id IS NOT NULL
+ AND (state IN `+imageWorkStates+` OR (state='review_required' AND ?='review_required'))
+ ORDER BY (state='review_required'),id DESC LIMIT 1`, b.ID, b.ManagedRevision, b.State).Scan(
+		&task.Phase, &task.State, &task.Automatic, &task.Reauthorization, &task.Attempts, &created, &updated,
+		&next, &invalidActive, &invalidCredential, &observation, &sent, &active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	task.CreatedAt, task.UpdatedAt = time.UnixMilli(created).UTC(), time.UnixMilli(updated).UTC()
+	if next.Valid && task.State == "retry_wait" {
+		t := time.UnixMilli(next.Int64).UTC()
+		task.NextRetryAt = &t
+	}
+	task.BlockedBySettings = (task.State == "queued" || task.State == "retry_wait") &&
+		(!cfg.Configured || task.Automatic && active && !sent && (!cfg.Enabled || imagePausedReason(cfg) != ""))
+	ob := b.Remote.Observation
+	if active && task.Automatic && task.Reauthorization && observation.Valid && observation.String != "" && ob != nil &&
+		ob.ID == observation.String && !ob.CheckedAt.IsZero() && invalidActive.Int64 > 0 && ob.ManagedRevision == invalidActive.Int64 &&
+		invalidCredential.Int64 > 0 && ob.CredentialRevision == invalidCredential.Int64 && imageAuthInvalid(ob, b.WebUserID) {
+		switch ob.Stage {
+		case "identity", "plan", "quota", "refresh", "generate", "poll", "download":
+			task.Trigger = &ImageSupplyReauthTrigger{Stage: ob.Stage, Code: ob.Code, HTTPStatus: *ob.HTTPStatus, CheckedAt: ob.CheckedAt.UTC()}
+		}
+	}
+	return &task, nil
 }
 
 type ImageSupplyRow struct {
@@ -581,20 +645,23 @@ type ImageSupplyFilter struct {
 	Page, PageSize int
 }
 type ImageSupplyOverview struct {
-	FreeAvailable    int   `json:"free_available"`
-	FreeReady        int   `json:"free_ready"`
-	FreeBoundOther   int   `json:"free_bound_other"`
-	FreeUnbound      int   `json:"free_unbound"`
-	Backfill         int   `json:"backfill"`
-	FirstFree        int   `json:"first_free"`
-	Unknown          int   `json:"unknown"`
-	NeedsCredentials int   `json:"needs_credentials"`
-	Unconfigured     int   `json:"unconfigured"`
-	Bindings         int   `json:"bindings"`
-	Ready            int   `json:"ready"`
-	QuotaRemaining   int64 `json:"quota_remaining"`
-	QuotaUnknown     int   `json:"quota_unknown"`
-	QuotaMax         int64 `json:"quota_max"`
+	GeneratedImages   int64 `json:"generated_images"`
+	FreeAvailable     int   `json:"free_available"`
+	FreeReady         int   `json:"free_ready"`
+	FreeBoundOther    int   `json:"free_bound_other"`
+	FreeUnbound       int   `json:"free_unbound"`
+	Backfill          int   `json:"backfill"`
+	FirstFree         int   `json:"first_free"`
+	Unknown           int   `json:"unknown"`
+	NeedsCredentials  int   `json:"needs_credentials"`
+	Unconfigured      int   `json:"unconfigured"`
+	Bindings          int   `json:"bindings"`
+	Ready             int   `json:"ready"`
+	QuotaRemaining    int64 `json:"quota_remaining"`
+	QuotaUnknown      int   `json:"quota_unknown"`
+	QuotaTotal        int64 `json:"quota_total"`
+	QuotaTotalUnknown int   `json:"quota_total_unknown"`
+	QuotaMax          int64 `json:"quota_max"`
 }
 
 type ImageSupplyList struct {
@@ -657,47 +724,61 @@ func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid in
 	}
 	row.ImageActions = imageActions(cfg, a, b, backfill)
 	if b.ID != 0 {
-		var next sql.NullInt64
-		err = q.QueryRowContext(ctx, `SELECT MAX(next_retry_at) FROM image_tasks WHERE binding_id=? AND state IN `+imageWorkStates, b.ID).Scan(&next)
+		task, err := currentImageTask(ctx, q, cfg, b)
 		if err != nil {
 			return row, err
 		}
-		status := ImageSupplyStatus{Revision: b.ControlRevision, State: b.State, Reason: b.Reason,
+		status := ImageSupplyStatus{ImageUsageSnapshot: b.Remote.ImageUsageSnapshot, Revision: b.ControlRevision, State: b.State, Reason: b.Reason,
 			QuotaRemaining: b.Remote.QuotaRemaining, QuotaResetAt: b.Remote.QuotaResetAt, CheckedAt: b.Remote.CheckedAt,
 			UpdatedAt: time.UnixMilli(b.UpdatedAt).UTC(),
 			Stale:     cfg.LastReconciledAt == nil || now.Sub(*cfg.LastReconciledAt) > 3*time.Minute}
-		if next.Valid {
-			t := time.UnixMilli(next.Int64).UTC()
-			status.NextRetryAt = &t
+		total := status.successfulImages()
+		status.SuccessfulImagesTotal = &total
+		if task != nil {
+			status.CurrentTask, status.NextRetryAt = task, task.NextRetryAt
+		} else if b.State == "quota_wait" && b.Remote.State == "quota_wait" && b.Remote.ActiveRevision == b.ManagedRevision {
+			status.NextCheckAt = b.Remote.NextCheckAt
 		}
 		row.ImageSupply = &status
 	}
 	return row, nil
 }
 
+// Older receipts store only their recent events. Match ImageUsageSnapshot.successfulImages.
+const successfulImagesSQL = `COALESCE(json_extract(remote_json,'$.successful_images_total'),
+ (SELECT COUNT(*) FROM json_each(remote_json,'$.recent_usage')
+  WHERE json_extract(value,'$.seq')>0 AND json_extract(value,'$.outcome')='success'))`
+
 // Binding counts and quota cover the full instance pair. Free coverage uses the
 // same availability rules and timestamp as the Free account list.
 func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf time.Time) (*ImageSupplyOverview, error) {
 	result := &ImageSupplyOverview{}
 	states := make(map[int64]string)
-	rows, err := tx.QueryContext(ctx, `SELECT auth_account_id,state,json_extract(remote_json,'$.quota_remaining')
+	rows, err := tx.QueryContext(ctx, `SELECT auth_account_id,state,json_extract(remote_json,'$.quota_remaining'),json_extract(remote_json,'$.quota_total'),
+ `+successfulImagesSQL+`
  FROM image_bindings WHERE source_instance=? AND target_instance=?`, cfg.Source, cfg.Target)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id int64
+		var id, generated int64
 		var state string
-		var quota sql.NullInt64
-		if err := rows.Scan(&id, &state, &quota); err != nil {
+		var quota, total sql.NullInt64
+		if err := rows.Scan(&id, &state, &quota, &total, &generated); err != nil {
 			return nil, err
 		}
 		states[id] = state
 		result.Bindings++
+		result.GeneratedImages += generated
 		result.QuotaMax = max(result.QuotaMax, quota.Int64)
 		if state == "ready" {
 			result.Ready++
+			if total.Valid && total.Int64 >= 0 {
+				result.QuotaTotal += total.Int64
+			} else {
+				result.QuotaTotalUnknown++
+			}
 			if quota.Valid && quota.Int64 >= 0 {
 				result.QuotaRemaining += quota.Int64
 			} else {
@@ -758,16 +839,26 @@ func (s *Store) ListImageSupplyAccounts(ctx context.Context, filter ImageSupplyF
 		filter.PageSize = 25
 	}
 	list := ImageSupplyList{Rows: []ImageSupplyRow{}, Page: filter.Page, PageSize: filter.PageSize, AsOf: time.Now().UTC()}
-	order := "b.auth_account_id"
-	if filter.Sort != "" {
-		if filter.View != "bindings" || filter.Sort != "quota_asc" && filter.Sort != "quota_desc" {
-			return list, ErrImageInvalid
-		}
+	// Stored UTC timestamps can have fractional seconds. Dropping the Z
+	// preserves their chronological order when one timestamp has no fraction.
+	order := "rtrim(last_used_at,'Z') DESC NULLS LAST,b.auth_account_id"
+	if filter.View != "bindings" && filter.Sort != "" {
+		return list, ErrImageInvalid
+	}
+	switch filter.Sort {
+	case "", "last_used_desc":
+	case "generated_desc":
+		order = "generated DESC," + order
+	case "generated_asc":
+		order = "generated ASC," + order
+	case "quota_asc", "quota_desc":
 		direction := "ASC"
 		if filter.Sort == "quota_desc" {
 			direction = "DESC"
 		}
 		order = "CASE WHEN quota>=0 THEN quota END " + direction + " NULLS LAST,b.auth_account_id"
+	default:
+		return list, ErrImageInvalid
 	}
 	if filter.View != "bindings" && filter.View != "backfill" || filter.Page < 1 || filter.PageSize < 1 || filter.PageSize > 100 {
 		return list, ErrImageInvalid
@@ -794,7 +885,8 @@ func (s *Store) ListImageSupplyAccounts(ctx context.Context, filter ImageSupplyF
 	search := strings.ToLower(strings.TrimSpace(filter.Q))
 	if filter.View == "bindings" {
 		rows, err = tx.QueryContext(ctx, `SELECT b.auth_account_id FROM
- (SELECT auth_account_id,source_instance,target_instance,json_extract(remote_json,'$.quota_remaining') AS quota FROM image_bindings) b
+ (SELECT auth_account_id,source_instance,target_instance,json_extract(remote_json,'$.quota_remaining') AS quota,
+         json_extract(remote_json,'$.last_used_at') AS last_used_at, `+successfulImagesSQL+` AS generated FROM image_bindings) b
  LEFT JOIN accounts a ON a.id=b.auth_account_id
  WHERE b.source_instance=?2 AND b.target_instance=?3 AND (?1='' OR instr(lower(coalesce(a.email,'')),?1)>0 OR cast(b.auth_account_id AS TEXT)=?1)
  ORDER BY `+order, search, cfg.Source, cfg.Target)
@@ -1275,6 +1367,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 		}
 		webUser = strings.TrimSpace(*row.WebUserID)
 	}
+	row.mergeUsage(b.Remote)
 	now := time.Now().UnixMilli()
 	raw, err := json.Marshal(row)
 	if err != nil {

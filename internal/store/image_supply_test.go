@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -175,8 +176,40 @@ func TestImageSupplyRejectsStaleLoginAndRemoteRevision(t *testing.T) {
 	webID := "web-user-1"
 	remote := ImageRemoteAccount{SourceInstance: "auth", OperationID: control2.OperationID, DesiredState: "active", State: "ready",
 		AccountID: account2.ID, AcceptedRevision: control2.ManagedRevision, ActiveRevision: control2.ManagedRevision, CredentialRevision: 1, WebUserID: &webID}
+	revision, total, remaining, slot := int64(2), 5, 4, 1
+	used := time.Date(2026, 11, 29, 11, 30, 0, 0, time.UTC)
+	reset := used.Add(24 * time.Hour)
+	remote.QuotaRemaining, remote.QuotaResetAt = &remaining, &reset
+	remote.ImageUsageSnapshot = ImageUsageSnapshot{UsageRevision: &revision, QuotaTotal: &total,
+		CycleSuccessRanges: [][]int{{1, 1}}, RecentUsage: []ImageUsageEvent{
+			{Seq: 1, At: used.Add(-time.Minute), Outcome: "failure", Charge: "unused", CycleResetAt: &reset, Slot: &slot,
+				Stage: "do not expose upstream content", Code: "upstream content"},
+			{Seq: 2, At: used, Outcome: "success", Charge: "used", CycleResetAt: &reset, Slot: &slot}}}
 	if err = s2.ReconcileImageAccount(ctx2, "image", remote); err != nil {
 		t.Fatal(err)
+	}
+	revision, remaining = 1, 5
+	remote.RecentUsage = remote.RecentUsage[:1]
+	if err = s2.ReconcileImageAccount(ctx2, "image", remote); err != nil {
+		t.Fatal(err)
+	}
+	history := imageSupplyBindingRow(t, s2, ctx2, account2.ID).ImageSupply
+	if history.LastUsedAt == nil || !history.LastUsedAt.Equal(used) || history.QuotaTotal == nil || *history.QuotaTotal != total ||
+		*history.QuotaRemaining != 4 || len(history.RecentUsage) != 2 || history.RecentUsage[0].Stage != "" ||
+		history.RecentUsage[0].Code != "worker_failed" || len(history.CycleSuccessRanges) != 1 {
+		t.Fatalf("replayed usage or unsafe issue: %+v", history)
+	}
+	// A pre-telemetry producer can still report a new cycle. It must never
+	// carry the previous total or its successful slots into that period.
+	remote.ImageUsageSnapshot = ImageUsageSnapshot{}
+	nextReset := reset.Add(24 * time.Hour)
+	remote.QuotaResetAt = &nextReset
+	if err = s2.ReconcileImageAccount(ctx2, "image", remote); err != nil {
+		t.Fatal(err)
+	}
+	history = imageSupplyBindingRow(t, s2, ctx2, account2.ID).ImageSupply
+	if history.QuotaTotal != nil || len(history.CycleSuccessRanges) != 0 || len(history.RecentUsage) != 2 || !history.LastUsedAt.Equal(used) {
+		t.Fatalf("legacy cycle changed attempt history: %+v", history)
 	}
 	remote.CredentialRevision = 0
 	if err = s2.ReconcileImageAccount(ctx2, "image", remote); !errors.Is(err, ErrImageStale) {
@@ -309,6 +342,68 @@ func TestImageSupplyPlanReviewStopsAfterManualPause(t *testing.T) {
 	}
 }
 
+func TestImageSupplyCurrentReauthorization(t *testing.T) {
+	s, ctx, account := imageSupplyConfigured(t, true)
+	status := func() *ImageSupplyStatus { return imageSupplyBindingRow(t, s, ctx, account.ID).ImageSupply }
+	claim := func(lane string) ImageTask {
+		t.Helper()
+		task, err := s.ClaimImageTask(ctx, lane)
+		if err != nil || task == nil {
+			t.Fatalf("claim %s: %v", lane, err)
+		}
+		return *task
+	}
+	login := claim("login")
+	if err := s.SaveImageLoginResult(ctx, login, ImageCredentials{AccessToken: "web-at", RefreshToken: "web-rt", ExpectedEmail: account.Email}); err != nil {
+		t.Fatal(err)
+	}
+	apply := claim("control")
+	if err := s.MarkImageTaskSent(ctx, apply); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	next := now.Add(time.Hour)
+	remote := ImageRemoteAccount{SourceInstance: "auth", AccountID: account.ID, DesiredState: "active", State: "quota_wait",
+		OperationID: apply.OperationID, AcceptedRevision: apply.ManagedRevision, ActiveRevision: apply.ManagedRevision,
+		CredentialRevision: 1, WebUserID: strptr("test-web-user"), CheckedAt: &now, NextCheckAt: &next}
+	reconcile := func() {
+		t.Helper()
+		if err := s.ReconcileImageAccount(ctx, "image", remote); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	if st := status(); st.CurrentTask != nil || st.NextCheckAt == nil || !st.NextCheckAt.Equal(next) || st.NextRetryAt != nil {
+		t.Fatalf("quota maintenance shown as a login task: %+v", st)
+	}
+	httpStatus := 401
+	ob := &ImageObservation{ID: "id-not-for-display", Kind: "auth_invalid", Stage: "generate",
+		Code: "token_revoked", SourceEndpoint: strptr("web_generation"), HTTPStatus: &httpStatus,
+		ObservedWebUserID: remote.WebUserID, ManagedRevision: remote.ActiveRevision, CredentialRevision: remote.CredentialRevision, CheckedAt: now}
+	remote.State, remote.Observation = "reauth_required", ob
+	reconcile()
+	if _, err := s.SetImageSupplyEnabled(ctx, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	if task := status().CurrentTask; task == nil || task.State != "queued" || task.Trigger == nil || !task.BlockedBySettings {
+		t.Fatalf("expected a queued recovery held by settings: %+v", task)
+	}
+	if _, err := s.SetImageSupplyEnabled(ctx, true, 2); err != nil {
+		t.Fatal(err)
+	}
+	recovery := claim("login")
+	// Account busy delays the browser attempt; taking a claim does not count
+	// as a login until the worker actually starts the browser.
+	if err := s.SettleImageTask(ctx, recovery, "retry_wait", "account_busy", &now); err != nil {
+		t.Fatal(err)
+	}
+	task := status().CurrentTask
+	if task == nil || !task.Reauthorization || !task.Automatic || task.BlockedBySettings || task.Phase != "login" ||
+		task.State != "retry_wait" || task.Attempts != 0 || task.NextRetryAt == nil || !task.NextRetryAt.Equal(now) {
+		t.Fatalf("expected scheduled first retry: %+v", task)
+	}
+}
+
 func TestImageSupplyLoginBreakerIsIndependentFromManagementPause(t *testing.T) {
 	s, ctx, account := imageSupplyConfigured(t, true)
 	for _, email := range []string{"breaker-2@example.test", "breaker-3@example.test"} {
@@ -410,6 +505,70 @@ func TestImageSupplyLoginBreakerIsIndependentFromManagementPause(t *testing.T) {
 
 func strptr(value string) *string { return &value }
 
+func TestImageSupplyUsageDiagnostic(t *testing.T) {
+	const id = "1234567890abcdef1234567890abcdef"
+	revision := int64(12)
+	for _, tc := range []struct {
+		name, diagnostic, outcome string
+		want                      *ImageUsageDiagnostic
+	}{
+		{"recorded", `{"id":"` + id + `","stage":"stream","code":"upstream_stream_error","extra":"discard"}`, "failure", &ImageUsageDiagnostic{id, "stream", "upstream_stream_error"}},
+		{"existing observation", `{"id":"` + id + `","stage":"poll","code":"upstream_timeout"}`, "failure", &ImageUsageDiagnostic{id, "poll", "upstream_timeout"}},
+		{"unsafe fields", `{"id":"` + id + `","stage":"private stage","code":"private message"}`, "failure", &ImageUsageDiagnostic{id, "unknown", "worker_failed"}},
+		{"unsafe id", `{"id":"bad identifier","stage":"download","code":"upstream_http_error"}`, "failure", nil},
+		{"wrong type", `{"id":["invalid"]}`, "failure", nil},
+		{"legacy", `null`, "failure", nil},
+		{"success", `{"id":"` + id + `","stage":"process","code":"local_processing_error"}`, "success", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var event ImageUsageEvent
+			if err := json.Unmarshal([]byte(`{"diagnostic":`+tc.diagnostic+`}`), &event); err != nil {
+				t.Fatal(err)
+			}
+			event.Seq, event.At, event.Outcome, event.Charge = 12, time.Now(), tc.outcome, "used"
+			event.Stage, event.Code = "generate", "worker_failed"
+			snapshot := ImageUsageSnapshot{UsageRevision: &revision, RecentUsage: []ImageUsageEvent{event}}
+			if !snapshot.normalize() {
+				t.Fatal("optional diagnostics invalidated the usage snapshot")
+			}
+			got := snapshot.RecentUsage[0].Diagnostic
+			if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+				t.Fatalf("diagnostic=%+v want=%+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestImageSupplyGeneratedImagesAcrossProducerUpgrade(t *testing.T) {
+	now := time.Now().UTC()
+	snapshot := func(revision int64, total *int64, successes ...int64) ImageRemoteAccount {
+		s := ImageRemoteAccount{ImageUsageSnapshot: ImageUsageSnapshot{UsageRevision: &revision, SuccessfulImagesTotal: total}}
+		for _, seq := range successes {
+			s.RecentUsage = append(s.RecentUsage, ImageUsageEvent{Seq: seq, At: now, Outcome: "success", Charge: "used"})
+		}
+		return s
+	}
+	previous := snapshot(2, nil, 1, 2)
+	check := func(in ImageRemoteAccount, want int64) {
+		t.Helper()
+		in.mergeUsage(previous)
+		if got := in.successfulImages(); got != want {
+			t.Fatalf("after %+v: got %d, want %d", in, got, want)
+		}
+		previous = in
+	}
+	total := int64(20)
+	check(snapshot(2, &total, 1, 2), 20) // first absolute count has the same revision
+	check(snapshot(2, &total, 1, 2), 20)
+	check(snapshot(6, nil, 2, 4, 5), 22) // producer downgrade with overlapping window
+	check(snapshot(4, &total, 2, 4), 22)
+	check(ImageRemoteAccount{}, 22) // pre-telemetry producer
+	total = 80
+	check(snapshot(84, &total, 82, 83), 80) // actual count survives >64 events between reads
+	total = 1
+	check(snapshot(85, &total, 85), 81) // incremental evidence outruns reset/shorter baseline
+}
+
 func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := t.Context()
@@ -450,24 +609,45 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 	binding(nullQuota, "ready", nil)
 	binding(waiting, "quota_wait", 0)
 	binding(outside, "ready", 30)
+	// Removed bindings retain their history even after the primary account
+	// goes away. An old-format binding contributes its recorded successes only.
+	binding(9999, "removed", nil)
+	exec(`UPDATE image_bindings SET remote_json=json_set(remote_json,'$.successful_images_total',72) WHERE auth_account_id=9999`)
+	exec(`UPDATE image_bindings SET remote_json=json_set(remote_json,'$.recent_usage',json('[{"seq":1,"outcome":"success"},{"seq":2,"outcome":"failure","charge":"used"}]')) WHERE auth_account_id=?`, waiting)
+	exec(`UPDATE image_bindings SET remote_json=json_set(remote_json,'$.last_used_at','2026-11-29T12:00:00Z','$.quota_total',35) WHERE auth_account_id=?`, outside)
+	exec(`UPDATE image_bindings SET remote_json=json_set(remote_json,'$.last_used_at','2026-11-29T12:00:00.1Z','$.quota_total',5) WHERE auth_account_id=?`, waiting)
 	// An unrelated instance cannot affect either the coverage or the quota scale.
 	exec(`INSERT INTO image_bindings (source_instance,target_instance,auth_account_id,state,remote_json,updated_at)
- VALUES('other','image',?,'ready','{"quota_remaining":1000}',1)`, ready)
+ VALUES('other','image',?,'ready','{"quota_remaining":1000,"successful_images_total":100}',1)`, ready)
 	want := ImageSupplyOverview{FreeAvailable: 7, FreeReady: 2, FreeBoundOther: 1, FreeUnbound: 4, Backfill: 1,
-		FirstFree: 1, Unknown: 1, NeedsCredentials: 1, Bindings: 4, Ready: 3, QuotaRemaining: 45, QuotaUnknown: 1, QuotaMax: 30}
+		FirstFree: 1, Unknown: 1, NeedsCredentials: 1, Bindings: 5, Ready: 3, QuotaRemaining: 45, QuotaUnknown: 1, QuotaMax: 30,
+		QuotaTotal: 35, QuotaTotalUnknown: 2, GeneratedImages: 73}
 	for _, tc := range []struct {
 		sort   string
 		page   int
 		wantID int64
-	}{{"", 1, ready}, {"quota_asc", 1, waiting}, {"quota_asc", 2, ready}, {"quota_desc", 1, outside}, {"quota_desc", 4, nullQuota}} {
+	}{
+		{"", 1, waiting}, {"last_used_desc", 2, outside}, {"last_used_desc", 3, ready},
+		{"quota_asc", 1, waiting}, {"quota_asc", 2, ready}, {"quota_desc", 1, outside}, {"quota_desc", 4, nullQuota},
+		{"generated_desc", 1, 9999}, {"generated_desc", 2, waiting}, {"generated_desc", 3, outside},
+		{"generated_desc", 4, ready}, {"generated_desc", 5, nullQuota},
+		{"generated_asc", 1, outside}, {"generated_asc", 2, ready}, {"generated_asc", 4, waiting}, {"generated_asc", 5, 9999},
+	} {
 		got, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{Sort: tc.sort, Page: tc.page, PageSize: 1})
-		if err != nil || got.Overview == nil || *got.Overview != want || got.Total != 4 || len(got.Rows) != 1 || got.Rows[0].AccountID != tc.wantID {
+		if err != nil || got.Overview == nil || *got.Overview != want || got.Total != 5 || len(got.Rows) != 1 || got.Rows[0].AccountID != tc.wantID {
 			t.Fatalf("sort %q page %d: overview=%+v rows=%+v err=%v", tc.sort, tc.page, got.Overview, got.Rows, err)
+		}
+		if tc.wantID == waiting && *got.Rows[0].ImageSupply.SuccessfulImagesTotal != 1 {
+			t.Fatal("old-format row disagrees with overview")
 		}
 	}
 	filtered, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{Q: "no-matches"})
 	if err != nil || filtered.Total != 0 || filtered.Overview == nil || *filtered.Overview != want {
 		t.Fatalf("filtered overview=%+v total=%d err=%v", filtered.Overview, filtered.Total, err)
+	}
+	filtered, err = s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{Q: "example.test", Sort: "generated_desc", PageSize: 1})
+	if err != nil || filtered.Total != 4 || filtered.Overview == nil || *filtered.Overview != want || len(filtered.Rows) != 1 || filtered.Rows[0].AccountID != waiting {
+		t.Fatalf("filtered generated order=%+v err=%v", filtered, err)
 	}
 	candidates, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{View: "backfill"})
 	if err != nil || candidates.Total != want.Backfill || candidates.Overview != nil {
