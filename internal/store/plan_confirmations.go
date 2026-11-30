@@ -15,10 +15,11 @@ import (
 )
 
 var (
-	ErrPlanConfirmationNotFound = errors.New("plan confirmation not found")
-	ErrPlanConfirmationConflict = errors.New("plan confirmation request key conflict")
-	ErrPlanConfirmationInvalid  = errors.New("invalid plan confirmation request")
-	ErrPlanConfirmationStale    = errors.New("plan confirmation changed")
+	ErrPlanConfirmationNotFound       = errors.New("plan confirmation not found")
+	ErrPlanConfirmationConflict       = errors.New("plan confirmation request key conflict")
+	ErrPlanConfirmationInvalid        = errors.New("invalid plan confirmation request")
+	ErrInspectionConfirmationDeferred = errors.New("inspection confirmation deferred")
+	ErrPlanConfirmationStale          = errors.New("plan confirmation changed")
 )
 
 const (
@@ -49,29 +50,31 @@ type PlanConfirmationCounts struct {
 }
 
 type PlanConfirmationItem struct {
-	ID               int64      `json:"id"`
-	AccountID        int64      `json:"account_id"`
-	Disposition      string     `json:"disposition"`
-	State            string     `json:"state"`
-	Outcome          *string    `json:"outcome"`
-	ReasonCode       *string    `json:"reason_code"`
-	OwnerBatchID     *string    `json:"owner_batch_id"`
-	NextRetryAt      *time.Time `json:"next_retry_at"`
-	SourceVersion    int64      `json:"-"`
-	AttemptID        int64      `json:"-"`
-	RetryCount       int        `json:"-"`
-	WorkspaceEventID int64      `json:"-"`
+	InspectionBatchID string     `json:"-"`
+	ID                int64      `json:"id"`
+	AccountID         int64      `json:"account_id"`
+	Disposition       string     `json:"disposition"`
+	State             string     `json:"state"`
+	Outcome           *string    `json:"outcome"`
+	ReasonCode        *string    `json:"reason_code"`
+	OwnerBatchID      *string    `json:"owner_batch_id"`
+	NextRetryAt       *time.Time `json:"next_retry_at"`
+	SourceVersion     int64      `json:"-"`
+	AttemptID         int64      `json:"-"`
+	RetryCount        int        `json:"-"`
+	WorkspaceEventID  int64      `json:"-"`
 }
 
 type PlanConfirmationBatch struct {
-	ID          string                 `json:"id"`
-	State       string                 `json:"state"`
-	Trigger     string                 `json:"trigger"`
-	PauseReason *string                `json:"pause_reason"`
-	CreatedAt   time.Time              `json:"created_at"`
-	FinishedAt  *time.Time             `json:"finished_at"`
-	Counts      PlanConfirmationCounts `json:"counts"`
-	Items       []PlanConfirmationItem `json:"items,omitempty"`
+	InspectionResume *InspectionConfirmationResume `json:"inspection_resume,omitempty"`
+	ID               string                        `json:"id"`
+	State            string                        `json:"state"`
+	Trigger          string                        `json:"trigger"`
+	PauseReason      *string                       `json:"pause_reason"`
+	CreatedAt        time.Time                     `json:"created_at"`
+	FinishedAt       *time.Time                    `json:"finished_at"`
+	Counts           PlanConfirmationCounts        `json:"counts"`
+	Items            []PlanConfirmationItem        `json:"items,omitempty"`
 }
 
 type PlanConfirmationWork struct {
@@ -433,6 +436,9 @@ func (s *Store) StopPlanConfirmation(ctx context.Context, id string) (PlanConfir
 		return PlanConfirmationBatch{}, err
 	}
 	now := time.Now().UnixMilli()
+	if err = stopCanceledInspectionTx(ctx, tx, id, now); err != nil {
+		return PlanConfirmationBatch{}, err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE plan_confirmation_batches SET state='stopping' WHERE id=? AND state='active'`, id); err != nil {
 		return PlanConfirmationBatch{}, err
 	}
@@ -454,7 +460,12 @@ const imagePlanCurrent = `EXISTS (SELECT 1 FROM image_tasks task JOIN image_bind
  AND binding.managed_revision=task.managed_revision AND task.source_auth_version=i.source_version AND task.phase='review'
  AND task.state IN ('queued','running','retry_wait') AND b.request_key=printf('image-%d-%d',task.id,task.source_auth_version))`
 
+// ClaimPlanConfirmation preserves the existing store API for non-service callers.
 func (s *Store) ClaimPlanConfirmation(ctx context.Context, autoEnabled bool) (*PlanConfirmationWork, error) {
+	return s.ClaimPlanConfirmationWithInspectionGate(ctx, autoEnabled, true)
+}
+
+func (s *Store) ClaimPlanConfirmationWithInspectionGate(ctx context.Context, autoEnabled, inspectionDispatchAllowed bool) (*PlanConfirmationWork, error) {
 	tx, err := s.beginQueueTx(ctx)
 	if err != nil {
 		return nil, err
@@ -503,7 +514,7 @@ func (s *Store) ClaimPlanConfirmation(ctx context.Context, autoEnabled bool) (*P
  AND i.state IN ('queued','retry_wait') AND (i.next_retry_at IS NULL OR i.next_retry_at<=?) AND b.state='active'
  AND (CASE WHEN b.request_key LIKE 'image-%' THEN ? AND `+imagePlanCurrent+`
  WHEN b.request_key LIKE 'inspection-%' THEN ? AND `+inspectionPlanCurrent+`
- ELSE (b.trigger='manual' OR ?) END) ORDER BY i.id LIMIT 1`, time.Now().UnixMilli(), imageCfg.Enabled && imageCfg.Configured && imagePausedReason(imageCfg) == "", autoEnabled, autoEnabled).Scan(&work.ID, &work.AccountID, &work.SourceVersion, &work.AttemptID, &work.RetryCount, &work.WorkspaceEventID, &work.BatchID, &work.Trigger)
+ ELSE (b.trigger='manual' OR ?) END) ORDER BY i.id LIMIT 1`, time.Now().UnixMilli(), imageCfg.Enabled && imageCfg.Configured && imagePausedReason(imageCfg) == "", autoEnabled && inspectionDispatchAllowed, autoEnabled).Scan(&work.ID, &work.AccountID, &work.SourceVersion, &work.AttemptID, &work.RetryCount, &work.WorkspaceEventID, &work.BatchID, &work.Trigger)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, tx.Commit()
 	}
@@ -534,12 +545,8 @@ func (s *Store) BeginPlanConfirmation(ctx context.Context, lease *AccountRecover
 		return Attempt{}, err
 	}
 	if work.Trigger == "inspection" {
-		var current bool
-		if err = tx.QueryRowContext(ctx, `SELECT `+inspectionPlanCurrent+` FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id WHERE i.id=?`, work.ID).Scan(&current); err != nil {
+		if err = checkInspectionConfirmationTx(ctx, tx, work); err != nil {
 			return Attempt{}, err
-		}
-		if !current {
-			return Attempt{}, ErrPlanConfirmationStale
 		}
 	}
 	if work.Trigger == "image" {
@@ -629,6 +636,10 @@ func (s *Store) SettlePlanConfirmation(ctx context.Context, work PlanConfirmatio
 }
 
 func finishPlanItemTx(ctx context.Context, tx *sql.Tx, work PlanConfirmationWork, state, outcome, reason string, next *time.Time) error {
+	return finishPlanItemCountedTx(ctx, tx, work, state, outcome, reason, next, true)
+}
+
+func finishPlanItemCountedTx(ctx context.Context, tx *sql.Tx, work PlanConfirmationWork, state, outcome, reason string, next *time.Time, countRetry bool) error {
 	if !slices.Contains([]string{PlanRetryWait, PlanCompleted, PlanRequiresAction, PlanFailed, PlanCanceled, PlanSuperseded}, state) {
 		return ErrPlanConfirmationInvalid
 	}
@@ -647,7 +658,7 @@ func finishPlanItemTx(ctx context.Context, tx *sql.Tx, work PlanConfirmationWork
 	if state == PlanRetryWait && next != nil {
 		retry = next.UnixMilli()
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE plan_confirmation_items SET state=?,outcome=?,reason_code=?,next_retry_at=?,finished_at=?,updated_at=?,retry_count=retry_count+? WHERE id=?`, state, nullString(outcome), nullString(reason), retry, finished, now, boolInt(state == PlanRetryWait && reason != "account_busy" && reason != "auto_recovery_disabled"), work.ID)
+	_, err := tx.ExecContext(ctx, `UPDATE plan_confirmation_items SET state=?,outcome=?,reason_code=?,next_retry_at=?,finished_at=?,updated_at=?,retry_count=retry_count+? WHERE id=?`, state, nullString(outcome), nullString(reason), retry, finished, now, boolInt(countRetry && state == PlanRetryWait && reason != "account_busy" && reason != "auto_recovery_disabled" && reason != "inspection_confirmation_deferred"), work.ID)
 	if err != nil {
 		return err
 	}
@@ -748,20 +759,22 @@ func (s *Store) RecoverPlanConfirmations(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT i.id,i.account_id,i.batch_id,i.source_version,COALESCE(i.attempt_id,0),COALESCE(a.status,''),COALESCE(a.plan_type,''),COALESCE(a.error_code,''),COALESCE(a.retryable,0),i.next_retry_at,CASE WHEN b.request_key LIKE 'inspection-%' THEN 'inspection' ELSE b.trigger END FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id LEFT JOIN login_attempts a ON a.id=i.attempt_id AND a.account_id=i.account_id AND a.plan_confirmation_item_id=i.id WHERE i.disposition='accepted' AND i.state='running'`)
+	rows, err := tx.QueryContext(ctx, `SELECT i.id,i.account_id,i.batch_id,i.source_version,COALESCE(i.attempt_id,0),COALESCE(a.status,''),COALESCE(a.plan_type,''),COALESCE(a.error_code,''),COALESCE(a.retryable,0),i.next_retry_at,COALESCE(i.reason_code,''),EXISTS(SELECT 1 FROM login_attempts h WHERE h.plan_confirmation_item_id=i.id),CASE WHEN b.request_key LIKE 'inspection-%' THEN 'inspection' ELSE b.trigger END FROM plan_confirmation_items i JOIN plan_confirmation_batches b ON b.id=i.batch_id LEFT JOIN login_attempts a ON a.id=i.attempt_id AND a.account_id=i.account_id AND a.plan_confirmation_item_id=i.id WHERE i.disposition='accepted' AND i.state='running'`)
 	if err != nil {
 		return err
 	}
 	type pending struct {
 		work               PlanConfirmationWork
 		status, plan, code string
+		itemReason         string
+		hasHistory         bool
 		retryable          bool
 		nextRetryAt        sql.NullInt64
 	}
 	var list []pending
 	for rows.Next() {
 		var p pending
-		if err = rows.Scan(&p.work.ID, &p.work.AccountID, &p.work.BatchID, &p.work.SourceVersion, &p.work.AttemptID, &p.status, &p.plan, &p.code, &p.retryable, &p.nextRetryAt, &p.work.Trigger); err != nil {
+		if err = rows.Scan(&p.work.ID, &p.work.AccountID, &p.work.BatchID, &p.work.SourceVersion, &p.work.AttemptID, &p.status, &p.plan, &p.code, &p.retryable, &p.nextRetryAt, &p.itemReason, &p.hasHistory, &p.work.Trigger); err != nil {
 			rows.Close()
 			return err
 		}
@@ -804,14 +817,24 @@ func (s *Store) RecoverPlanConfirmations(ctx context.Context) error {
 				if !p.retryable {
 					state = PlanRequiresAction
 				}
-			} else if p.work.AttemptID > 0 && p.status == "" {
+			} else if (p.work.AttemptID > 0 && p.status == "") || (p.work.Trigger == "inspection" && p.work.AttemptID == 0 && p.hasHistory) {
 				state, reason = PlanRequiresAction, "attempt_unconfirmed"
 			}
 			if p.nextRetryAt.Valid {
 				next = time.UnixMilli(p.nextRetryAt.Int64).UTC()
 			}
 		}
-		if err = finishPlanItemTx(ctx, tx, p.work, state, outcome, reason, &next); err != nil {
+		countRetry := true
+		if p.work.Trigger == "inspection" && state == PlanRetryWait {
+			if p.work.AttemptID == 0 && !p.hasHistory {
+				reason, countRetry = "inspection_confirmation_deferred", false
+			} else if p.nextRetryAt.Valid && ((p.status == "failed" && p.retryable) || p.status == "interrupted") {
+				// Claim retained this already-settled attempt; Begin would have
+				// replaced it and cleared the retry timer atomically.
+				reason, countRetry = p.itemReason, false
+			}
+		}
+		if err = finishPlanItemCountedTx(ctx, tx, p.work, state, outcome, reason, &next, countRetry); err != nil {
 			return err
 		}
 	}

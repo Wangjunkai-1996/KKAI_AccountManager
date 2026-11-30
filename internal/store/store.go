@@ -426,6 +426,7 @@ CREATE TABLE IF NOT EXISTS sub2_imports (
   UNIQUE(destination_key, account_id)
 );
 CREATE INDEX IF NOT EXISTS sub2_imports_state_updated ON sub2_imports(state, updated_at);
+CREATE INDEX IF NOT EXISTS sub2_imports_destination_remote ON sub2_imports(destination_key, sub2_account_id);
 `)
 	if err != nil {
 		return fmt.Errorf("migrate sqlite: %w", err)

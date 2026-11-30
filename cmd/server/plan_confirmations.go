@@ -68,7 +68,7 @@ func (s *planConfirmationService) loop() {
 			}
 			var work *store.PlanConfirmationWork
 			if err == nil {
-				work, err = s.store.ClaimPlanConfirmation(s.ctx, enabled)
+				work, err = s.store.ClaimPlanConfirmationWithInspectionGate(s.ctx, enabled, s.recovery != nil && s.recovery.inspectionDispatchAllowed())
 			}
 			if err != nil && s.ctx.Err() == nil {
 				s.pause()
@@ -194,6 +194,22 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 		credentials.Proxy, err = s.recovery.sub2.imageLoginProxy(ctx, account, credentials.Proxy, s.recovery.checkLoginProxy)
 	}
 	if err != nil {
+		if work.Trigger == "inspection" {
+			// A proxy timeout can exhaust the login context. Read the persisted
+			// gate with its own bounded service context before classifying it.
+			gateCtx, gateCancel := context.WithTimeout(s.ctx, 2*time.Second)
+			s.recovery.inspectionHealthMu.Lock()
+			gateErr := store.ErrInspectionConfirmationDeferred
+			if s.recovery.inspectionDispatchAllowed() {
+				gateErr = s.store.CheckInspectionConfirmation(gateCtx, work)
+			}
+			s.recovery.inspectionHealthMu.Unlock()
+			gateCancel()
+			if gateErr != nil {
+				s.settleStartError(work, gateErr)
+				return
+			}
+		}
 		state, reason, next := confirmationFailure(err, work.RetryCount)
 		s.settle(work, state, reason, next)
 		return
@@ -222,21 +238,20 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 			return
 		}
 	}
-	attempt, err := s.store.BeginPlanConfirmation(ctx, lease, work)
-	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrImagePaused):
-			next := time.Now()
-			s.settle(work, store.PlanRetryWait, "auto_recovery_disabled", &next)
-		case errors.Is(err, store.ErrAccountRecoveryVersionChanged):
-			s.settle(work, store.PlanSuperseded, "version_changed", nil)
-		case errors.Is(err, store.ErrPlanConfirmationStale):
-			s.settle(work, store.PlanCanceled, "stopped", nil)
-		case errors.Is(err, store.ErrPlanConfirmationInvalid):
-			s.settle(work, store.PlanRequiresAction, "eligibility_changed", nil)
-		default:
-			s.pause()
+	var attempt store.Attempt
+	if work.Trigger == "inspection" {
+		s.recovery.inspectionHealthMu.Lock()
+		if !s.recovery.inspectionDispatchAllowed() {
+			err = store.ErrInspectionConfirmationDeferred
+		} else {
+			attempt, err = s.store.BeginPlanConfirmation(ctx, lease, work)
 		}
+		s.recovery.inspectionHealthMu.Unlock()
+	} else {
+		attempt, err = s.store.BeginPlanConfirmation(ctx, lease, work)
+	}
+	if err != nil {
+		s.settleStartError(work, err)
 		return
 	}
 	work.AttemptID = attempt.ID
@@ -267,6 +282,11 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 		}
 		state, reason, next = confirmationFailure(loginErr, work.RetryCount)
 		failure = &store.Failure{Stage: info.Stage, Code: info.Code, HTTPStatus: info.HTTPStatus, Retryable: info.Retryable, Message: info.Message, AccountStatus: info.AccountStatus}
+		if work.Trigger == "inspection" && (reason == "auth_page_timeout" || reason == "auth_page_timeout_exhausted") {
+			// Preserve the classification of joined page/deadline errors for
+			// restart and explicit legacy-receipt resume budget checks.
+			failure.Code = "auth_page_timeout"
+		}
 	} else {
 		saved = &store.Result{AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ChatGPTAccountID: result.ChatGPTAccountID, OrganizationID: result.OrganizationID, PlanType: result.PlanType, ExpiresAt: result.ExpiresAt, ExpiresIn: result.ExpiresIn, AccessTokenExpiresAt: result.AccessTokenExpiresAt}
 	}
@@ -275,6 +295,25 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 		s.workError(work, err)
 	}
 }
+func (s *planConfirmationService) settleStartError(work store.PlanConfirmationWork, err error) {
+	switch {
+	case errors.Is(err, store.ErrInspectionConfirmationDeferred):
+		next := time.Now()
+		s.settle(work, store.PlanRetryWait, "inspection_confirmation_deferred", &next)
+	case errors.Is(err, store.ErrImagePaused):
+		next := time.Now()
+		s.settle(work, store.PlanRetryWait, "auto_recovery_disabled", &next)
+	case errors.Is(err, store.ErrAccountRecoveryVersionChanged):
+		s.settle(work, store.PlanSuperseded, "version_changed", nil)
+	case errors.Is(err, store.ErrPlanConfirmationStale):
+		s.settle(work, store.PlanCanceled, "stopped", nil)
+	case errors.Is(err, store.ErrPlanConfirmationInvalid):
+		s.settle(work, store.PlanRequiresAction, "eligibility_changed", nil)
+	default:
+		s.pause()
+	}
+}
+
 func confirmationFailure(err error, retries int) (string, string, *time.Time) {
 	info := describeLoginError(err)
 	if accountstate.IsWorkspaceIssueCode(info.Code) {
@@ -421,6 +460,17 @@ func confirmationBody(w http.ResponseWriter, r *http.Request, allowed ...string)
 	return values, true
 }
 func (s *planConfirmationService) decorate(ctx context.Context, batch *store.PlanConfirmationBatch) error {
+	if batch.Items != nil {
+		destination := ""
+		if s.recovery != nil && s.recovery.sub2 != nil {
+			destination = s.recovery.sub2.destinationKey
+		}
+		resume, err := s.store.InspectionConfirmationResume(ctx, batch.ID, destination, recoveryAuthPageTimeoutMaxFailures, inspectionResumeFailurePolicy)
+		if err != nil {
+			return err
+		}
+		batch.InspectionResume = resume
+	}
 	if batch.Trigger == "workspace" && batch.State == "active" {
 		enabled, err := s.autoEnabled(ctx)
 		if err != nil {
@@ -530,6 +580,10 @@ func (s *planConfirmationService) handleAction(w http.ResponseWriter, r *http.Re
 	if len(parts) == 1 && r.Method == http.MethodGet {
 		batch, err := s.store.GetPlanConfirmation(r.Context(), parts[0])
 		s.respondBatch(w, r, 200, batch, err)
+		return
+	}
+	if len(parts) == 2 && parts[1] == "resume-inspection" {
+		s.handleInspectionResume(w, r, parts[0])
 		return
 	}
 	if len(parts) == 2 && parts[1] == "stop" {

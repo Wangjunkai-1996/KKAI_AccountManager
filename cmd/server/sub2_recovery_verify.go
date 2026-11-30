@@ -442,7 +442,8 @@ func boundImportMarkerMatches(detail map[string]any, binding store.Sub2Import) b
 // Association and recovery both validate credential identity, never the
 // editable display name. A present foreign import marker remains a conflict.
 func verifySub2AccountIdentity(detail map[string]any, expectedSub2ID, accountID int64, account store.Account) error {
-	if expectedSub2ID <= 0 || accountID <= 0 || toFloat(detail["id"]) != float64(expectedSub2ID) {
+	id, validID := sub2AccountID(detail["id"])
+	if expectedSub2ID <= 0 || accountID <= 0 || !validID || id != expectedSub2ID {
 		return errors.New("Sub2 account id mismatch")
 	}
 	if platform, ok := detail["platform"].(string); !ok || platform != "openai" {

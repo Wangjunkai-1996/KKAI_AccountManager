@@ -155,89 +155,135 @@ func validateInspectionFinding(destination string, f InspectionFinding) error {
 	return nil
 }
 
-// RecordInspectionInventory publishes the observed subset atomically with its
-// findings. Only a complete inventory can resolve previously observed errors.
+// InspectionInventorySequence reads the page fence without loading findings or ID sets.
+func (s *Store) InspectionInventorySequence(ctx context.Context, destination string) (int64, error) {
+	var seq int64
+	err := s.db.QueryRowContext(ctx, "SELECT attempt_seq FROM sub2_inspection_inventory WHERE destination=?", destination).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return seq, err
+}
+
+// RecordInspectionInventory retains the full-input contract for callers supplying
+// all observations. Remote page readers must instead use RecordInspectionPage.
 func (s *Store) RecordInspectionInventory(ctx context.Context, snap InspectionInventory) error {
+	_, err := s.recordInspectionPage(ctx, snap, snap.ErrorIDs, nil)
+	return err
+}
+
+// RecordInspectionPage publishes cumulative IDs but only refreshes this page's
+// findings. The expected sequence fences observations made before a new recheck.
+func (s *Store) RecordInspectionPage(ctx context.Context, snap InspectionInventory, pageErrorIDs []int64, expectedSeq int64) (int64, error) {
+	if expectedSeq < 0 {
+		return 0, errors.New("invalid inspection sequence")
+	}
+	return s.recordInspectionPage(ctx, snap, pageErrorIDs, &expectedSeq)
+}
+
+func (s *Store) recordInspectionPage(ctx context.Context, snap InspectionInventory, pageErrorIDs []int64, expectedSeq *int64) (int64, error) {
 	if strings.TrimSpace(snap.Destination) == "" || strings.TrimSpace(snap.Instance) == "" || snap.ObservedAt.IsZero() ||
 		snap.Complete && snap.FailureCode != "" || snap.FailureCode != "" && !inspectionCode.MatchString(snap.FailureCode) {
-		return errors.New("invalid inspection inventory")
+		return 0, errors.New("invalid inspection inventory")
 	}
 	ids, err := inspectionIDs(snap.RemoteIDs)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	problems, err := inspectionIDs(snap.ErrorIDs)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, id := range problems {
 		if _, ok := slices.BinarySearch(ids, id); !ok {
-			return errors.New("error ID missing from inventory")
+			return 0, errors.New("error ID missing from inventory")
+		}
+	}
+	pageProblems, err := inspectionIDs(pageErrorIDs)
+	if err != nil {
+		return 0, err
+	}
+	for _, id := range pageProblems {
+		if _, ok := slices.BinarySearch(problems, id); !ok {
+			return 0, errors.New("page error missing from inventory")
 		}
 	}
 	findings := make(map[int64]InspectionFinding, len(snap.Findings))
 	for _, f := range snap.Findings {
-		if _, ok := slices.BinarySearch(problems, f.RemoteID); !ok {
-			return errors.New("finding is outside observed errors")
+		if _, ok := slices.BinarySearch(pageProblems, f.RemoteID); !ok {
+			return 0, errors.New("finding is outside page errors")
 		}
 		if _, ok := findings[f.RemoteID]; ok {
-			return errors.New("duplicate finding")
+			return 0, errors.New("duplicate finding")
 		}
 		if err := validateInspectionFinding(snap.Destination, f); err != nil {
-			return err
+			return 0, err
 		}
 		findings[f.RemoteID] = f
 	}
 	remoteJSON, err := json.Marshal(ids)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	errorsJSON, err := json.Marshal(problems)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
 	stamp := snap.ObservedAt.UnixNano()
-	res, err := tx.ExecContext(ctx, `INSERT INTO sub2_inspection_inventory(destination,instance,attempted_at,complete,failure_code,remote_ids,error_ids,
+	args := []any{snap.Destination, snap.Instance, stamp, snap.Complete, snap.FailureCode, string(remoteJSON), string(errorsJSON)}
+	query := `INSERT INTO sub2_inspection_inventory(destination,instance,attempted_at,complete,failure_code,remote_ids,error_ids,
  complete_seq,last_complete_at,last_complete_ids,last_complete_error_ids,last_complete_instance) VALUES(?1,?2,?3,?4,?5,?6,?7,?4,
- CASE WHEN ?4 THEN ?3 END,CASE WHEN ?4 THEN ?6 END,CASE WHEN ?4 THEN ?7 END,CASE WHEN ?4 THEN ?2 END)
- ON CONFLICT(destination) DO UPDATE SET attempt_seq=attempt_seq+1,complete_seq=CASE WHEN excluded.complete THEN attempt_seq+1 ELSE complete_seq END,instance=excluded.instance,attempted_at=excluded.attempted_at,complete=excluded.complete,
+ CASE WHEN ?4 THEN ?3 END,CASE WHEN ?4 THEN ?6 END,CASE WHEN ?4 THEN ?7 END,CASE WHEN ?4 THEN ?2 END)`
+	if expectedSeq == nil {
+		query += ` ON CONFLICT(destination) DO UPDATE SET attempt_seq=attempt_seq+1,complete_seq=CASE WHEN excluded.complete THEN attempt_seq+1 ELSE complete_seq END,instance=excluded.instance,attempted_at=excluded.attempted_at,complete=excluded.complete,
  failure_code=excluded.failure_code,remote_ids=excluded.remote_ids,error_ids=excluded.error_ids,
  last_complete_at=COALESCE(excluded.last_complete_at,last_complete_at),last_complete_ids=COALESCE(excluded.last_complete_ids,last_complete_ids),
  last_complete_error_ids=COALESCE(excluded.last_complete_error_ids,last_complete_error_ids),
- last_complete_instance=COALESCE(excluded.last_complete_instance,last_complete_instance) WHERE attempted_at<excluded.attempted_at`,
-		snap.Destination, snap.Instance, stamp, snap.Complete, snap.FailureCode, string(remoteJSON), string(errorsJSON))
-	if err != nil {
-		return err
+ last_complete_instance=COALESCE(excluded.last_complete_instance,last_complete_instance) WHERE attempted_at<excluded.attempted_at`
+	} else if *expectedSeq == 0 {
+		query += ` ON CONFLICT(destination) DO NOTHING`
+	} else {
+		query = `UPDATE sub2_inspection_inventory SET attempt_seq=attempt_seq+1,
+ complete_seq=CASE WHEN ?4 THEN attempt_seq+1 ELSE complete_seq END,instance=?2,attempted_at=?3,complete=?4,
+ failure_code=?5,remote_ids=?6,error_ids=?7,
+ last_complete_at=CASE WHEN ?4 THEN ?3 ELSE last_complete_at END,
+ last_complete_ids=CASE WHEN ?4 THEN ?6 ELSE last_complete_ids END,
+ last_complete_error_ids=CASE WHEN ?4 THEN ?7 ELSE last_complete_error_ids END,
+ last_complete_instance=CASE WHEN ?4 THEN ?2 ELSE last_complete_instance END
+ WHERE destination=?1 AND attempt_seq=?8 AND attempted_at<?3`
+		args = append(args, *expectedSeq)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
+	var seq int64
+	if err = tx.QueryRowContext(ctx, query+" RETURNING attempt_seq", args...).Scan(&seq); errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrInspectionStale
+	} else if err != nil {
+		return 0, err
 	}
-	if n != 1 {
-		return ErrInspectionStale
-	}
-	for _, id := range problems {
+	for _, id := range pageProblems {
 		f, ok := findings[id]
 		if !ok {
 			f = InspectionFinding{RemoteID: id, State: "unverified", Reason: "detail_unavailable"}
 		}
 		if err := recordInspectionFinding(ctx, tx, snap.Destination, stamp, f); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if snap.Complete {
 		_, err = tx.ExecContext(ctx, `UPDATE sub2_inspection_findings SET current=0,task_state=CASE WHEN task_state='running' AND operation_state='' THEN 'superseded' ELSE task_state END WHERE destination=? AND current=1
  AND remote_id NOT IN (SELECT value FROM json_each(?))`, snap.Destination, string(errorsJSON))
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return seq, nil
 }
 
 const inspectionFindColumns = `id,remote_id,generation,account_id,source_version,binding_id,operation,binding_version,binding_state,acknowledged,linked_marker,

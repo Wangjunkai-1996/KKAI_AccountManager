@@ -56,7 +56,7 @@ func TestSub2SelectedEgressImportReadback(t *testing.T) {
 						fmt.Fprint(w, `{"code":0,"data":{"account_created":1,"account_failed":0}}`)
 					}
 				case "GET /api/v1/admin/accounts":
-					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{map[string]any{"id": 42, "extra": map[string]any{"kkai_auth_import": map[string]any{"operation_id": operationID, "source_account_id": accountID}}}}}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"total": 1, "items": []any{map[string]any{"id": 42, "extra": map[string]any{"kkai_auth_import": map[string]any{"operation_id": operationID, "source_account_id": accountID}}}}}})
 				case "GET /api/v1/admin/accounts/42":
 					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
 						"id": 42, "egress_mode": "pool", "egress_pool": map[string]any{"route_ids": tc.actualIDs, "primary_route_id": tc.actualFirst, "concurrency_per_egress": tc.actualLimit},

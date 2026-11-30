@@ -62,6 +62,18 @@ def require_idle_candidate_monitor(settings):
                    for key in ("last_scan", "last_scan_at", "last_effective_at"))):
         raise RuntimeError("candidate recovery monitor must expose the new contract and be idle")
 
+    # Inventory generations and rollout scope are durable and can belong to the
+    # previous production process. Staging isolates Sub2 and disables dispatch.
+    inspection = settings.get("inspection")
+    if not isinstance(inspection, dict):
+        raise RuntimeError("missing candidate inspection contract")
+    attempted, completed = inspection.get("attempt_seq"), inspection.get("complete_seq")
+    if (type(attempted) is not int or type(completed) is not int or not 0 <= completed <= attempted or inspection.get("complete") is not False or
+            inspection.get("counts", ...) is not None or
+            not isinstance(inspection.get("scope"), dict) or
+            inspection["scope"].get("mode") not in ("observe", "pilot", "category", "auto")):
+        raise RuntimeError("isolated candidate inspection must be idle and report unknown inventory")
+
 
 def stop_group(proc):
     if proc is None or proc.poll() is not None:

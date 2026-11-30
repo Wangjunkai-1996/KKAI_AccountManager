@@ -195,6 +195,9 @@ func TestRecoveryBindingLegacyFrozenDeliveryAndUpgrade(t *testing.T) {
 
 func TestRecoveryBindingNewImportParentAndChild(t *testing.T) {
 	f, service, d := newBoundDeliveryFixture(t)
+	// A first import has the just-delivered identity, unlike the existing-bound
+	// fixture which deliberately retains the old workspace until recovery.
+	f.detailWorkspace = "new-delivery-workspace"
 	ctx := context.Background()
 	if _, err := f.db.Exec("UPDATE account_deliveries SET allow_create=1,original_binding_id=0,original_remote_id=0,original_binding_version=0,bound_handoff_state='' WHERE id=?", d.ID); err != nil {
 		t.Fatal(err)
@@ -210,7 +213,7 @@ func TestRecoveryBindingNewImportParentAndChild(t *testing.T) {
 	}
 	parent, err := f.store.GetAccountRecoveryTaskByID(ctx, d.RecoveryTaskID)
 	if err != nil || parent.BindingSnapshot == nil {
-		t.Fatalf("new import did not freeze binding: err=%v", err)
+		t.Fatalf("new import did not freeze binding: delivery=%+v err=%v", d, err)
 	}
 	if _, err := f.store.UpdateAccountRecoveryTask(ctx, parent.ID, store.RecoveryCompleted, ""); err != nil {
 		t.Fatal(err)

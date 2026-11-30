@@ -39,7 +39,10 @@ func recordInspectionRecheckTx(ctx context.Context, tx *sql.Tx, parent AccountRe
 	}
 	// The new probe invalidates the old healthy manifest until a new inventory
 	// establishes its complete ID sets. Preserve the last complete snapshot.
-	_, err = tx.ExecContext(ctx, `UPDATE sub2_inspection_inventory SET complete=0,failure_code='recheck_observed_error',attempt_seq=attempt_seq+1,attempted_at=MAX(attempted_at+1,?) WHERE destination=?`, stamp, b.DestinationKey)
+	_, err = tx.ExecContext(ctx, `INSERT INTO sub2_inspection_inventory(destination,instance,attempted_at,complete,failure_code,remote_ids,error_ids,attempt_seq,complete_seq)
+ VALUES(?1,'',?2,0,'recheck_observed_error','[]','[]',1,0)
+ ON CONFLICT(destination) DO UPDATE SET complete=0,failure_code='recheck_observed_error',
+ attempt_seq=attempt_seq+1,attempted_at=MAX(attempted_at+1,excluded.attempted_at)`, b.DestinationKey, stamp)
 	return err
 }
 

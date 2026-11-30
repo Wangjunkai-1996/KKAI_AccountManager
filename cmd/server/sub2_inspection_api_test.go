@@ -157,6 +157,13 @@ func TestInspectionDispositionAPIDistinguishesCurrentFromHistory(t *testing.T) {
 		}
 	}
 	check(true, "pending", 1, 0)
+	if _, err = f.db.Exec("UPDATE sub2_inspection_retirements SET phase='review_required',reason='dispatch_budget_exhausted' WHERE finding_id=?", findings[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	check(true, "review_required", 0, 0)
+	if counts := f.service.inspectionSummary().Counts; counts == nil || counts.Blocked != 1 || counts.Classified != 1 || counts.Interaction != 0 {
+		t.Fatalf("cleanup review was not counted once: %+v", counts)
+	}
 	if _, err = f.db.Exec("UPDATE sub2_inspection_retirements SET phase='completed',reason='remote_not_found' WHERE finding_id=?", findings[0].ID); err != nil {
 		t.Fatal(err)
 	}

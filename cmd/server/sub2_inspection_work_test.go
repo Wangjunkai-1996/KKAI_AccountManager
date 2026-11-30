@@ -28,6 +28,7 @@ func seedPendingInspection(t *testing.T, f *recoveryFixture) {
 	if err := f.service.saveRecoverySetting(ctx, true); err != nil {
 		t.Fatal(err)
 	}
+	f.service.setInspectionStorageHealthy(true)
 }
 
 func pilotInspection(t *testing.T, f *recoveryFixture) {

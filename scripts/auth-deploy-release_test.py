@@ -32,7 +32,6 @@ for counters in ({'login': None}, {'login': 1}):
         pass
     else:
         raise AssertionError(f'unsafe task counts accepted: {counters}')
-
 deploy.assert_idle({'image_tasks_running': 0, 'image_writes_unresolved': 0,
                     'durable_image_work': {'unsent_queue': 4, 'readonly_reconciliation': 1}})
 
@@ -179,12 +178,15 @@ for arguments in ({'statuses': (403, 200, 401)}, {'statuses': (303, 200, 200)}, 
 print('PASS: public session gate requires login redirect, native form and protected API without Basic challenge')
 
 stamp = "2026-11-30T02:03:04.123456789Z"
-baseline = dict(auto_recovery_enabled=True, running=True, blocked_reason="", monitor_instance="fixture",
+inspection = dict(destination="fixture", attempt_seq=0, complete_seq=0, complete=False, counts=None)
+complete_inspection = dict(inspection, attempt_seq=1, complete_seq=1, complete=True,
+                           counts=dict(total=2, errors=1, classified=0, unverified=1))
+baseline = dict(inspection=inspection, auto_recovery_enabled=True, running=True, blocked_reason="", monitor_instance="fixture",
                 scan_seq=0, last_scan=None, last_scan_at=None, last_effective_seq=0, last_effective_at=None)
 empty = dict(outcome="empty", targets=0, fresh=0, unknown=0, unattempted=0, changed=0,
              checks_submitted=0, checks_deferred_busy=0)
-first = dict(baseline, scan_seq=1, last_scan=empty, last_scan_at=stamp, last_effective_seq=1, last_effective_at=stamp)
-partial = dict(first, scan_seq=2, last_effective_seq=2, last_scan=dict(empty, outcome="partial", targets=5, fresh=1,
+first = dict(baseline, inspection=complete_inspection, scan_seq=1, last_scan=empty, last_scan_at=stamp, last_effective_seq=1, last_effective_at=stamp)
+partial = dict(first, inspection=dict(complete_inspection, attempt_seq=2, complete_seq=2), scan_seq=2, last_effective_seq=2, last_scan=dict(empty, outcome="partial", targets=5, fresh=1,
                                                                      unknown=1, unattempted=1, changed=2))
 failed = dict(first, scan_seq=2, last_scan=dict(empty, outcome="failed", targets=2, fresh=2))
 unknown = dict(first, scan_seq=2, last_scan=dict(empty, outcome="partial", targets=1, unknown=1))
@@ -231,6 +233,74 @@ def poll_fixture(snapshots, expect_success):
 poll_fixture([baseline, first], True)
 poll_fixture([baseline], False)
 print("PASS: fresh progress, valid empty and partial rounds, latest failures, restart, missing fields and polling deadline")
+
+
+stale = dict(complete_inspection, attempt_seq=2, complete=False, counts=None)
+assert not deploy.monitor_advanced(dict(first, inspection=stale), baseline)
+for broken in [dict(stale, counts={"errors": 0}), dict(complete_inspection, destination="replacement"),
+               dict(complete_inspection, counts={"errors": 0}), dict(complete_inspection, complete_seq=2)]:
+    try:
+        deploy.monitor_advanced(dict(first, inspection=broken), baseline)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("unknown/contradictory inventory passed")
+print("PASS: stale, unknown, destination changes and inconsistent counts block inspection acceptance")
+
+
+manifest = dict(destination="fixture", attempt_seq=1, complete_seq=1, complete=True,
+                remote_ids=[1, 2], error_ids=[1], finding_ids=[1])
+next_manifest = dict(manifest, attempt_seq=2, complete_seq=2)
+with patch.object(deploy, "service_pid", return_value=123), patch.object(deploy, "proc_env", return_value={}), \
+        patch.object(deploy, "remote_reader", return_value=("fixture", None)), \
+        patch.object(deploy, "read_remote_ids", return_value=({1, 2}, {1})), \
+        patch.object(deploy, "json_get", side_effect=[(200, manifest), (200, next_manifest)]), \
+        patch.object(deploy, "read_monitor_settings", side_effect=[partial, partial]) as settings_read, \
+        patch.object(deploy.time, "sleep"):
+    settings, proof = deploy.verify_inventory("fixture-release", baseline)
+    assert settings == partial and proof["complete_seq"] == 2 and settings_read.call_count == 2
+
+quick_evidence = {"recovery_settings": dict(first, inspection=stale), "phase": "delayed"}
+for journal_errors, nrestarts in (({"oauth_5xx": 0}, "0\n"), ({"oauth_5xx": 1}, "0\n"), ({"oauth_5xx": 0}, "1\n")):
+    delayed = quick_evidence.copy()
+    with patch.object(deploy, "verify_inventory", return_value=(settings, proof)) as verify, \
+            patch.object(deploy, "journal", return_value=journal_errors) as journal_read, \
+            patch.object(deploy.subprocess, "check_output", return_value=nrestarts) as service_read:
+        if nrestarts.strip() == "0" and not any(journal_errors.values()):
+            deploy.finish_delayed_inspection(delayed, "fixture-release", baseline, stamp)
+            assert delayed == dict(quick_evidence, recovery_settings=settings, independent_inspection=proof,
+                                   journal_errors=journal_errors, nrestarts="0")
+        else:
+            try:
+                deploy.finish_delayed_inspection(delayed, "fixture-release", baseline, stamp)
+            except RuntimeError:
+                assert delayed == quick_evidence
+            else:
+                raise AssertionError("delayed evidence accepted a restart or journal error")
+        verify.assert_called_once_with("fixture-release", baseline)
+        journal_read.assert_called_once_with(stamp)
+        service_read.assert_called_once_with(["systemctl", "show", "-p", "NRestarts", "--value", deploy.SERVICE], text=True)
+print("PASS: delayed evidence uses the independently matched complete generation and rechecks service errors")
+
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "inspection.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE sub2_inspection_findings(current INTEGER, task_state TEXT)")
+        assert deploy.counts(path)["inspection_active"] is None
+        conn.execute("ALTER TABLE sub2_inspection_findings ADD COLUMN operation_state TEXT")
+        conn.executemany("INSERT INTO sub2_inspection_findings VALUES(?,?,?)", [
+            (0, "pending", "unknown"), (1, "running", ""), (1, "unverified", ""), (0, "pending", "dispatched")])
+        conn.commit()
+    assert deploy.counts(path)["inspection_active"] == 3
+    assert deploy.counts(path)["inspection_retirement_inflight"] == 0
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE sub2_inspection_retirements(phase TEXT, next_at INTEGER)")
+        conn.executemany("INSERT INTO sub2_inspection_retirements VALUES(?,unixepoch('now')*1000+?)", [
+            ("pending", 60000), ("pause_dispatched", 60000), ("delete_dispatched", 60000),
+            ("delete_dispatched", -60000), ("review_required", 60000), ("completed", 0)])
+    assert deploy.counts(path)["inspection_retirement_inflight"] == 2
+print("PASS: retirement dispatch blocks switching; durable idle intentions survive restart")
 
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "image.db"

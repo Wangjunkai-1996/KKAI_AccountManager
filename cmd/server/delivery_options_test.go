@@ -151,7 +151,11 @@ func TestSub2ImportUnconfirmedDeadlineAndImmutableRetry(t *testing.T) {
 			posts++
 			t.Error("uncertain import posted again")
 		}
-		json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{}}})
+		data := map[string]any{"items": []any{}}
+		if r.URL.Path == "/admin/accounts" {
+			data["total"] = 0
+		}
+		json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
 	}))
 	defer api.Close()
 	s := &sub2ImportService{store: history, baseURL: api.URL, adminAPIKey: "fixture", destinationKey: "fixture", client: api.Client()}

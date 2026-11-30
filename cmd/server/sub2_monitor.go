@@ -164,9 +164,7 @@ func (s *sub2RecoveryService) monitor() {
 		}
 		if !s.paused.Load() {
 			if s.configured() {
-				ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-				_ = s.observeInspection(ctx) // Failure is persisted as unknown, independently of the recovery switch.
-				cancel()
+				_ = s.observeInspection(s.ctx) // Remote and local persistence budgets are independent of the recovery switch.
 				s.notify()
 			}
 			s.retryDueRecoveries()

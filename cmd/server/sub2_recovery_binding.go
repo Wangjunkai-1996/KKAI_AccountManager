@@ -72,6 +72,12 @@ func (s *sub2RecoveryService) checkedTaskDetail(ctx context.Context, task store.
 	return detail, nil
 }
 
+// Distinguish an attempted local receipt write from unavailable read evidence.
+type inspectionReceiptPersistenceError struct{ err error }
+
+func (e *inspectionReceiptPersistenceError) Error() string { return e.err.Error() }
+func (e *inspectionReceiptPersistenceError) Unwrap() error { return e.err }
+
 // Only a fresh detail can acknowledge a dispatch. Its remote marker selects the
 // original task even when a replacement binding now occupies the same remote ID.
 func (s *sub2RecoveryService) confirmInspectionReceipt(ctx context.Context, remoteID int64, detail map[string]any) error {
@@ -102,5 +108,8 @@ func (s *sub2RecoveryService) confirmInspectionReceipt(ctx context.Context, remo
 	if !ok || operation != *snap.RemoteOperation {
 		return nil
 	}
-	return s.store.ConfirmInspectionRecoveryApply(ctx, task, snap.ExpectedWorkspace, operation)
+	if err := s.store.ConfirmInspectionRecoveryApply(ctx, task, snap.ExpectedWorkspace, operation); err != nil {
+		return &inspectionReceiptPersistenceError{err: err}
+	}
+	return nil
 }

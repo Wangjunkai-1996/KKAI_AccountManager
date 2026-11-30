@@ -46,6 +46,21 @@ func TestInspectionAutoConfirmsPurposeBeforePaidRecovery(t *testing.T) {
 			}
 			confirmation := newPlanConfirmationService(f.store, f.service)
 			defer confirmation.Stop()
+			if err = f.store.SetInspectionScope(ctx, "fixture", store.InspectionScope{Mode: "observe"}); err != nil {
+				t.Fatal(err)
+			}
+			confirmation.execute(*work)
+			if f.loginCalls != 0 {
+				t.Fatal("paused confirmation logged in")
+			}
+			if err = f.store.SetInspectionScope(ctx, "fixture", store.InspectionScope{Mode: "auto"}); err != nil {
+				t.Fatal(err)
+			}
+			resumed, err := f.store.ClaimPlanConfirmation(ctx, true)
+			if err != nil || resumed == nil || resumed.ID != work.ID {
+				t.Fatalf("resume: %+v %v", resumed, err)
+			}
+			work = resumed
 			confirmation.execute(*work)
 			if f.loginCalls != 1 || f.applyCalls != 0 || confirmation.paused.Load() {
 				t.Fatalf("calls login=%d apply=%d paused=%v", f.loginCalls, f.applyCalls, confirmation.paused.Load())

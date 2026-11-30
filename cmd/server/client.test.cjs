@@ -167,9 +167,10 @@ const context = vm.createContext({ document, window, location, console, Event, C
             return response({success:true, queued:true}, 202);
         }
         if (url.startsWith('/api/account-recovery/inspection?page=')) {
-            return response({ destination: 'fixture', complete_seq: 1, total: 2,
+            return response({ destination: 'fixture', complete_seq: 1, total: 3,
                 rows: [{ remote_id: 7, generation: 2, state: 'unverified', reason: '<unknown>', cleanup_state: 'cleanup_pending', image_state: 'ready', image_reason: '<image>' },
-                       { remote_id: 7, generation: 1, state: 'write_unknown', reason: 'write_receipt_pending' }] });
+                       { remote_id: 7, generation: 1, state: 'write_unknown', reason: 'write_receipt_pending' },
+                       { remote_id: 8, generation: 1, state: 'review_required', reason: 'personal_free', cleanup_state: 'review_required', cleanup_reason: 'dispatch_budget_exhausted', image_state: 'review_required' }] });
         }
         if (url === '/api/account-recovery/settings' && !options.method) return response(recoverySettings);
         if (url === '/api/account-recovery/settings' && options.method === 'PUT') {
@@ -631,6 +632,10 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.match(el('inspectionPageStatus').textContent, /本轮盘点未完成，以下为已有处置记录/);
     assert.match(el('inspectionRows').innerHTML, /远端 #7.*处置代次 2.*正在核实状态.*&lt;unknown&gt;.*Sub2 清理：正在清理 Sub2.*生图：可生图.*&lt;image&gt;/);
     assert.match(el('inspectionRows').innerHTML, /远端 #7.*处置代次 1.*写入结果待核对/);
+    const cleanupReviewRow = el('inspectionRows').innerHTML.split('<li>').find(row => row.startsWith('远端 #8'));
+    assert.match(cleanupReviewRow, /等待核对删除结果.*清理原因：派发次数已用完.*生图：正在核实个人账号/);
+    assert.equal((cleanupReviewRow.match(/等待核对删除结果/g) || []).length, 1);
+    assert.equal(run("inspectionLabel('inspection_confirmation_deferred')"), '等待巡检条件恢复');
     assert.match(el('inspectionSummary').textContent, /本轮远端账号数及异常数未知.*写回未确认 1/);
     recoverySettings.inspection = { ...recoverySettings.inspection, complete: true,
         counts: { total: 60, errors: 27, classified: 23, unverified: 4, interaction: 1, blocked: 0, verified: 0, cleaning: 24, cleaned: 3, image_supplied: 15, image_attention: 1 }, scope: { mode: 'auto' } };

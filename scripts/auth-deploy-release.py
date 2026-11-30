@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from auth_ops import admin_config, NoRedirect, open_local, verify_admin_boundary
+from auth_inspection_gate import InventoryDrift, compare_manifest, read_remote_ids, remote_reader, reread_changes
 
 ROOT = Path("/opt/openai-login")
 DB = Path("/var/lib/openai-login/data/accounts.db")
@@ -90,6 +91,22 @@ def counts(path: Path):
     out = {}
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
         db.execute("BEGIN")
+        inspection_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sub2_inspection_findings'").fetchone()
+        if inspection_exists:
+            # An earlier generation may still own an unresolved write.
+            queries["inspection_active"] = """SELECT COUNT(*) FROM sub2_inspection_findings
+                WHERE task_state='running' OR operation_state IN ('dispatched','unknown')"""
+        else:
+            out["inspection_active"] = 0
+        retirement_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sub2_inspection_retirements'").fetchone()
+        if retirement_exists:
+            # Pending intentions survive restart. Do not stop while a sent
+            # mutation is still inside its bounded reconciliation interval.
+            queries["inspection_retirement_inflight"] = """SELECT COUNT(*) FROM sub2_inspection_retirements
+                WHERE phase IN ('pause_dispatched','delete_dispatched')
+                AND next_at>unixepoch('now')*1000"""
+        else:
+            out["inspection_retirement_inflight"] = 0
         plan_tables = db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
             AND name IN ('plan_confirmation_batches','plan_confirmation_items')""").fetchone()[0]
         if plan_tables == 2:
@@ -329,10 +346,73 @@ def read_monitor_settings(timeout=8):
     return settings
 
 
+def inspection_contract(settings):
+    info = settings.get("inspection")
+    if not isinstance(info, dict) or not isinstance(info.get("destination"), str) or not info["destination"]:
+        raise RuntimeError("missing configured inspection destination")
+    attempt, complete = info.get("attempt_seq"), info.get("complete_seq")
+    if (type(attempt) is not int or type(complete) is not int or not 0 <= complete <= attempt or
+            type(info.get("complete")) is not bool):
+        raise RuntimeError("invalid inspection generation")
+    if info["complete"]:
+        counts = info.get("counts")
+        if (not 0 < attempt == complete or not isinstance(counts, dict) or
+                any(type(counts.get(k)) is not int or counts[k] < 0 for k in ("total", "errors", "classified", "unverified")) or
+                counts["errors"] > counts["total"] or counts["errors"] != counts["classified"] + counts["unverified"]):
+            raise RuntimeError("inspection counts do not describe a complete generation")
+    elif info.get("counts", ...) is not None:
+        raise RuntimeError("incomplete inspection must report unknown counts")
+    return info
+
+
+def verify_inventory(release, baseline):
+    destination, get = remote_reader(proc_env(service_pid(release)))
+    original = baseline["inspection"]
+    if destination != original["destination"]:
+        raise RuntimeError("independent inspection uses another destination")
+    deadline = time.monotonic() + 135
+    while time.monotonic() < deadline:
+        try:
+            all_ids, error_ids = read_remote_ids(get, deadline)
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
+            status, manifest = json_get("http://127.0.0.1:18082/api/account-recovery/inspection?view=manifest", timeout=min(8, timeout))
+            if status != 200:
+                raise RuntimeError("inspection manifest unavailable")
+            proof = compare_manifest(manifest, destination, original["complete_seq"], all_ids, error_ids)
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
+            current = read_monitor_settings(timeout=min(8, timeout))
+            if not monitor_advanced(current, baseline) or current["inspection"]["complete_seq"] != proof["complete_seq"]:
+                raise InventoryDrift("inspection moved during reconciliation")
+            counts = current["inspection"]["counts"]
+            if counts["total"] != proof["total"] or counts["errors"] != proof["errors"]:
+                raise RuntimeError("inspection summary and independent inventory differ")
+            return current, proof
+        except InventoryDrift as drift:
+            reread_changes(get, drift.changed_ids, deadline)
+            time.sleep(max(0, min(5, deadline - time.monotonic())))
+    raise RuntimeError("independent inspection could not confirm matching fresh IDs before the deadline")
+
+
+def finish_delayed_inspection(delayed, release, baseline, started):
+    settings, proof = verify_inventory(release, baseline)
+    errors = journal(started)
+    nrestarts = subprocess.check_output(
+        ["systemctl", "show", "-p", "NRestarts", "--value", SERVICE], text=True).strip()
+    if nrestarts != "0" or any(errors.values()):
+        raise RuntimeError(f"delayed acceptance failed: {errors}, NRestarts={nrestarts}")
+    delayed.update(recovery_settings=settings, independent_inspection=proof,
+                   journal_errors=errors, nrestarts=nrestarts)
+
+
 def check_monitor_snapshot(settings):
     if (not isinstance(settings, dict) or settings.get("auto_recovery_enabled") is not True
             or settings.get("running") is not True or settings.get("blocked_reason") != ""):
         raise RuntimeError("automatic recovery is not running")
+    inspection_contract(settings)
     instance = settings.get("monitor_instance")
     seq, effective = settings.get("scan_seq"), settings.get("last_effective_seq")
     if (not isinstance(instance, str) or not instance.strip() or type(seq) is not int
@@ -380,7 +460,11 @@ def monitor_advanced(settings, baseline):
     check_monitor_snapshot(settings)
     if settings["monitor_instance"] != baseline["monitor_instance"] or settings["scan_seq"] < baseline["scan_seq"]:
         raise RuntimeError("recovery monitor instance or sequence changed unexpectedly")
-    return settings["last_effective_seq"] == settings["scan_seq"] > baseline["scan_seq"]
+    current, old = settings["inspection"], baseline["inspection"]
+    if current["destination"] != old["destination"] or current["attempt_seq"] < old["attempt_seq"]:
+        raise RuntimeError("inspection destination or sequence changed unexpectedly")
+    return (settings["last_effective_seq"] == settings["scan_seq"] > baseline["scan_seq"] and
+            current["complete"] and current["complete_seq"] > old["attempt_seq"])
 
 
 def wait_monitor_progress(baseline):
@@ -495,9 +579,10 @@ def main():
         if migration is not None:
             delayed["workspace_migration"] = migration
         delayed["delay_seconds"] = args.delay_seconds
-        if not monitor_advanced(delayed["recovery_settings"], baseline):
-            raise RuntimeError("final evidence has no new effective recovery scan")
+        # Capture and check one matching complete generation even if the
+        # earlier evidence read landed while the next round was in progress.
         if delayed["nrestarts"] != "0" or any(delayed_errors.values()): raise RuntimeError(f"delayed acceptance failed: {delayed_errors}")
+        finish_delayed_inspection(delayed, release, baseline, started)
         (release / "DELAYED_ACCEPTANCE.json").write_text(json.dumps(delayed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         for path in (release / "ACCEPTANCE.json", release / "DELAYED_ACCEPTANCE.json"):
             os.chown(path, 0, 0); os.chmod(path, 0o644)

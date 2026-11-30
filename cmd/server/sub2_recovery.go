@@ -61,6 +61,8 @@ type sub2RecoveryService struct {
 	workspaceMaintenanceID  int64
 	inspectionMu            sync.Mutex
 	inspectionCursor        *inspectionCursor
+	inspectionHealthMu      sync.Mutex
+	inspectionStoreReady    atomic.Bool
 	inspectionStorageFailed atomic.Bool
 }
 
@@ -728,14 +730,7 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 			fail(store.RecoveryDisablingSchedule, err)
 			return
 		}
-		oldStamp, _ := detail["updated_at"].(string)
-		newStamp, _ := pause["updated_at"].(string)
-		oldTime, oldErr := time.Parse(time.RFC3339Nano, oldStamp)
-		newTime, newErr := time.Parse(time.RFC3339Nano, newStamp)
-		if value, known := boolField(pause, "schedulable"); known && !value && toFloat(pause["id"]) == float64(task.Sub2AccountID) &&
-			oldErr == nil && newErr == nil && newTime.After(oldTime) {
-			pauseStamp = newStamp
-		}
+		pauseStamp = sub2PauseReceiptStamp(detail, pause, task.Sub2AccountID)
 	}
 	var oauth recoveryOAuthCredentials
 	if currentTask.ResultCredentialAttemptID > 0 {
@@ -1800,8 +1795,13 @@ func (s *sub2RecoveryService) sub2JSONBody(ctx context.Context, method, path str
 		return &sub2APIError{Status: resp.StatusCode, Code: envelope.Code, Message: "Sub2 请求未成功"}
 	}
 	if out != nil && len(envelope.Data) != 0 && string(envelope.Data) != "null" {
-		if err := json.Unmarshal(envelope.Data, out); err != nil {
-			return errors.New("Sub2 响应数据无效")
+		if account, ok := out.(*map[string]any); ok && isSub2AccountDetailPath(strings.TrimSuffix(path, "/schedulable")) {
+			err = unmarshalSub2Account(envelope.Data, account)
+		} else {
+			err = json.Unmarshal(envelope.Data, out)
+		}
+		if err != nil {
+			return &recoveryOperationError{Code: "protocol_error", HTTPStatus: resp.StatusCode}
 		}
 	}
 	return nil

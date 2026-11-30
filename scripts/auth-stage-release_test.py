@@ -162,12 +162,14 @@ with tempfile.TemporaryDirectory() as directory:
                                       "HTTP_PROXY"}
 print("PASS: candidate and rollback compatibility launches isolate parent configuration")
 
-idle_monitor = dict(auto_recovery_enabled=False, running=False, scanning=False, monitor_instance="fixture",
+idle_monitor = dict(inspection=dict(complete=False, counts=None, attempt_seq=0, complete_seq=0, scope={"mode":"observe"}),
+                    auto_recovery_enabled=False, running=False, scanning=False, monitor_instance="fixture",
                     scan_seq=0, last_effective_seq=0, last_effective_at=None, last_scan_at=None, last_scan=None)
 stage.require_idle_candidate_monitor(idle_monitor)
 for broken in (
     {k: v for k, v in idle_monitor.items() if k != "last_scan"},
     dict(idle_monitor, monitor_instance=""), dict(idle_monitor, scan_seq=False),
+    dict(idle_monitor, inspection=dict(idle_monitor["inspection"], counts={"total":0})),
     dict(idle_monitor, scan_seq=1), dict(idle_monitor, scanning=True),
     dict(idle_monitor, auto_recovery_enabled=True),
 ):
@@ -178,3 +180,18 @@ for broken in (
     else:
         raise AssertionError("candidate accepted a missing contract or active monitor")
 print("PASS: candidate exposes idle monitor contract and has not performed any scans")
+
+
+# On later releases the private DB may retain previously approved production
+# scopes and complete generations. They cannot attest an isolated candidate.
+for mode in ("pilot", "category", "auto"):
+    previous = dict(attempt_seq=42, complete_seq=41, complete=False, counts=None,
+                    scope=dict(mode=mode, category="plus", remote_id=9 if mode == "pilot" else 0))
+    stage.require_idle_candidate_monitor(dict(idle_monitor, inspection=previous))
+    for invalid in (dict(previous, complete=True), dict(previous, counts={}), dict(previous, complete_seq=43)):
+        try:
+            stage.require_idle_candidate_monitor(dict(idle_monitor, inspection=invalid))
+        except RuntimeError:
+            continue
+        raise AssertionError("isolated candidate treated previous inventory as current")
+print("PASS: a second upgrade can retain production scope and generations in the isolated database")

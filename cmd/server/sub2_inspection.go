@@ -32,7 +32,7 @@ func (s *sub2RecoveryService) processNextInspection() bool {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel()
-	if s.inspectionStorageFailed.Load() {
+	if !s.inspectionDispatchAllowed() {
 		return false
 	}
 	if work, err := s.store.ClaimInspectionPaidRecovery(ctx, s.sub2.destinationKey, time.Now()); err != nil {
@@ -300,21 +300,22 @@ type inspectionReport struct {
 }
 
 type inspectionRow struct {
-	RemoteID           int64      `json:"remote_id"`
-	AccountID          int64      `json:"account_id"`
-	Generation         int64      `json:"generation"`
-	Category           string     `json:"category"`
-	State              string     `json:"state"`
-	Reason             string     `json:"reason"`
-	LastSeenAt         time.Time  `json:"last_seen_at"`
-	OwnerTaskID        int64      `json:"owner_task_id"`
-	NextRetryAt        *time.Time `json:"next_retry_at"`
-	Current            bool       `json:"current"`
-	CleanupState       string     `json:"cleanup_state,omitempty"`
-	CleanupReason      string     `json:"cleanup_reason,omitempty"`
-	ImageState         string     `json:"image_state,omitempty"`
-	ImageReason        string     `json:"image_reason,omitempty"`
-	ConfirmationItemID int64      `json:"confirmation_item_id,omitempty"`
+	RemoteID            int64      `json:"remote_id"`
+	AccountID           int64      `json:"account_id"`
+	Generation          int64      `json:"generation"`
+	Category            string     `json:"category"`
+	State               string     `json:"state"`
+	Reason              string     `json:"reason"`
+	LastSeenAt          time.Time  `json:"last_seen_at"`
+	OwnerTaskID         int64      `json:"owner_task_id"`
+	NextRetryAt         *time.Time `json:"next_retry_at"`
+	Current             bool       `json:"current"`
+	CleanupState        string     `json:"cleanup_state,omitempty"`
+	CleanupReason       string     `json:"cleanup_reason,omitempty"`
+	ImageState          string     `json:"image_state,omitempty"`
+	ImageReason         string     `json:"image_reason,omitempty"`
+	ConfirmationBatchID string     `json:"confirmation_batch_id,omitempty"`
+	ConfirmationItemID  int64      `json:"confirmation_item_id,omitempty"`
 }
 
 func (s *sub2RecoveryService) inspectionSnapshot(ctx context.Context) (store.InspectionInventory, bool, error) {
@@ -355,9 +356,17 @@ func (s *sub2RecoveryService) inspectionRows(ctx context.Context, findings []sto
 				}
 			}
 		}
+		if f.Category == "plus" && f.State == "unverified" {
+			r.Reason = f.ObservationReason
+		}
 		if f.Category == "plus" && f.OwnerTaskID == 0 {
 			item, err := s.store.InspectionPlanConfirmationItem(ctx, f)
-			if err != nil {
+			if item != nil {
+				r.ConfirmationItemID, r.ConfirmationBatchID = item.ID, item.InspectionBatchID
+			}
+			if f.State == "unverified" {
+				// A confirmation receipt never replaces newer unknown evidence.
+			} else if err != nil {
 				r.State, r.Reason = "unverified", "purpose_confirmation_read_failed"
 			} else if item != nil {
 				r.ConfirmationItemID, r.State, r.Reason, r.NextRetryAt = item.ID, item.State, "purpose_confirmation_pending", item.NextRetryAt
@@ -446,7 +455,7 @@ func (s *sub2RecoveryService) inspectionSummary() inspectionReport {
 	inspectionDispositionCounts(counts, v)
 	rows := s.inspectionRows(ctx, v.Findings)
 	for i, row := range rows {
-		if row.State == "unverified" {
+		if v.Findings[i].State == "unverified" || row.State == "unverified" {
 			counts.Unverified++
 		} else {
 			counts.Classified++
@@ -460,7 +469,7 @@ func (s *sub2RecoveryService) inspectionSummary() inspectionReport {
 			counts.RetryWait++
 		case "requires_action":
 			counts.Interaction++
-		case "capability_unavailable", "write_unknown":
+		case "capability_unavailable", "write_unknown", "review_required":
 			counts.Blocked++
 		case "terminal":
 			counts.Terminal++

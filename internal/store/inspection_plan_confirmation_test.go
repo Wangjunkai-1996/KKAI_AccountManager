@@ -180,7 +180,7 @@ func TestInspectionPlanConfirmationPauseBeforeBegin(t *testing.T) {
 	if err = s.SetInspectionScope(ctx, "test", InspectionScope{Mode: "observe"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.BeginPlanConfirmation(ctx, lease, *work); !errors.Is(err, ErrPlanConfirmationStale) {
+	if _, err = s.BeginPlanConfirmation(ctx, lease, *work); !errors.Is(err, ErrInspectionConfirmationDeferred) {
 		t.Fatalf("scope pause after claim allowed OAuth: %v", err)
 	}
 	var attempts int
@@ -203,7 +203,7 @@ func TestInspectionPlanConfirmationRecoversInterruptedPaidAccount(t *testing.T) 
 		t.Fatal(err)
 	}
 	item, err := s.InspectionPlanConfirmationItem(ctx, f)
-	if err != nil || item == nil || item.State != PlanRetryWait || item.ReasonCode == nil || *item.ReasonCode != "interrupted" || item.NextRetryAt == nil {
+	if err != nil || item == nil || item.State != PlanRetryWait || item.ReasonCode == nil || *item.ReasonCode != "inspection_confirmation_deferred" || item.NextRetryAt == nil {
 		t.Fatalf("restart lost authorized paid-account confirmation: %+v %v", item, err)
 	}
 }

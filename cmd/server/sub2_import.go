@@ -544,11 +544,8 @@ func (s *sub2ImportService) postImport(ctx context.Context, task store.Sub2Impor
 }
 
 type sub2ListResponse struct {
-	Items    []map[string]any `json:"items"`
-	Total    int              `json:"total"`
-	Pages    int              `json:"pages"`
-	Page     int              `json:"page"`
-	PageSize int              `json:"page_size"`
+	sub2PageMeta
+	Items []map[string]any `json:"items"`
 }
 
 // sub2AccountStatus is the latest read-only view of an AUTH account in Sub2.
@@ -789,31 +786,40 @@ send:
 func (s *sub2ImportService) listOAuthAccounts(ctx context.Context) ([]map[string]any, error) {
 	query := url.Values{"platform": {"openai"}, "type": {"oauth"}, "lite": {"1"}, "page_size": {"100"}, "sort_by": {"id"}, "sort_order": {"asc"}}
 	items := make([]map[string]any, 0)
-	seen := make(map[int64]bool)
+	var progress sub2PageProgress
 	for page := 1; ; page++ {
 		query.Set("page", strconv.Itoa(page))
 		var current sub2ListResponse
 		if err := s.apiJSON(ctx, http.MethodGet, "/admin/accounts", query, &current); err != nil {
 			return nil, err
 		}
-		if current.Page != 0 && current.Page != page {
-			return nil, errors.New("Sub2 账号列表分页不一致")
+		var ids []int64
+		if current.Items != nil {
+			ids = make([]int64, len(current.Items))
 		}
-		for _, item := range current.Items {
-			id := int64(toFloat(item["id"]))
-			if id <= 0 || seen[id] {
-				return nil, errors.New("Sub2 账号列表不完整，请重新同步")
+		for i, item := range current.Items {
+			id, ok := sub2AccountID(item["id"])
+			if !ok {
+				return nil, &recoveryOperationError{Code: "protocol_error"}
 			}
-			seen[id] = true
-			items = append(items, item)
-		}
-		if current.Pages > page || current.Total > len(items) {
-			if len(current.Items) == 0 {
-				return nil, errors.New("Sub2 账号列表分页不完整")
+			ids[i], item["id"] = id, id
+			if parent := item["parent_account_id"]; parent != nil {
+				parentID, ok := sub2AccountID(parent)
+				if !ok {
+					return nil, &recoveryOperationError{Code: "protocol_error"}
+				}
+				item["parent_account_id"] = parentID
 			}
-			continue
 		}
-		return items, nil
+		next, complete, err := validateSub2Page(current.sub2PageMeta, ids, page, progress, true)
+		if err != nil {
+			return nil, &recoveryOperationError{Code: "protocol_error"}
+		}
+		progress = next
+		items = append(items, current.Items...)
+		if complete {
+			return items, nil
+		}
 	}
 }
 
@@ -832,7 +838,8 @@ func (s *sub2ImportService) linkExistingAccount(ctx context.Context, account sto
 		if strings.TrimSpace(email) == "" || !strings.EqualFold(strings.TrimSpace(email), strings.TrimSpace(account.Email)) {
 			continue
 		}
-		if err := verifySub2AccountIdentity(candidate, int64(toFloat(candidate["id"])), account.ID, account); err != nil {
+		id, validID := sub2AccountID(candidate["id"])
+		if err := verifySub2AccountIdentity(candidate, id, account.ID, account); !validID || err != nil {
 			conflictingIdentity = true
 			continue
 		}
@@ -847,7 +854,7 @@ func (s *sub2ImportService) linkExistingAccount(ctx context.Context, account sto
 		}
 		return store.Sub2Import{}, nil
 	}
-	id := int64(toFloat(match["id"]))
+	id, _ := sub2AccountID(match["id"])
 	var detail map[string]any
 	if err := s.apiJSON(ctx, http.MethodGet, "/admin/accounts/"+strconv.FormatInt(id, 10), nil, &detail); err != nil {
 		return store.Sub2Import{}, err
@@ -1016,7 +1023,7 @@ func (s *sub2ImportService) readSub2AccountStatus(ctx context.Context, id int64,
 		status.Error = err.Error()
 		return status
 	}
-	if remoteID := int64(toFloat(detail["id"])); remoteID <= 0 || remoteID != id {
+	if remoteID, valid := sub2AccountID(detail["id"]); !valid || remoteID != id {
 		status.Unknown = true
 		status.Stale = true
 		status.Error = "Sub2 账号身份核对不一致"
@@ -1555,7 +1562,7 @@ func (s *sub2ImportService) apiJSONStatus(ctx context.Context, method, path stri
 		Data    json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return response.StatusCode, errors.New("Sub2 查询返回格式无效")
+		return response.StatusCode, &recoveryOperationError{Code: "protocol_error", HTTPStatus: response.StatusCode}
 	}
 	if envelope.Code != 0 {
 		message := envelope.Message
@@ -1567,8 +1574,13 @@ func (s *sub2ImportService) apiJSONStatus(ctx context.Context, method, path stri
 	if out == nil {
 		return response.StatusCode, nil
 	}
-	if err := json.Unmarshal(envelope.Data, out); err != nil {
-		return response.StatusCode, err
+	if detail, ok := out.(*map[string]any); ok && isSub2AccountDetailPath(path) {
+		err = unmarshalSub2Account(envelope.Data, detail)
+	} else {
+		err = json.Unmarshal(envelope.Data, out)
+	}
+	if err != nil {
+		return response.StatusCode, &recoveryOperationError{Code: "protocol_error", HTTPStatus: response.StatusCode}
 	}
 	return response.StatusCode, nil
 }
@@ -1777,10 +1789,10 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 		}
 		found := false
 		for _, item := range accounts {
-			if int64(toFloat(item["parent_account_id"])) == task.Sub2AccountID {
+			if parentID, ok := sub2AccountID(item["parent_account_id"]); ok && parentID == task.Sub2AccountID {
 				return store.ErrAccountRecoveryStale
 			}
-			if int64(toFloat(item["id"])) == task.Sub2AccountID {
+			if id, ok := sub2AccountID(item["id"]); ok && id == task.Sub2AccountID {
 				found = true
 			}
 		}
@@ -1892,8 +1904,8 @@ func (s *sub2ImportService) reconcile(ctx context.Context, id int64) error {
 		return unconfirmedImportError(task)
 	}
 	candidate := candidates[0]
-	sub2ID := int64(toFloat(candidate["id"]))
-	if sub2ID <= 0 {
+	sub2ID, validID := sub2AccountID(candidate["id"])
+	if !validID {
 		return errors.New("Sub2 账号 ID 无效")
 	}
 	var detail map[string]any
@@ -1901,7 +1913,7 @@ func (s *sub2ImportService) reconcile(ctx context.Context, id int64) error {
 		_ = s.store.UpdateSub2ImportForOperation(ctx, task, "unknown", task.CreateAcknowledged, 0, err.Error())
 		return err
 	}
-	if int64(toFloat(detail["id"])) != sub2ID || !matchesImportMarker(detail, task) {
+	if detailID, valid := sub2AccountID(detail["id"]); !valid || detailID != sub2ID || !matchesImportMarker(detail, task) {
 		message := "Sub2 账号身份核对不一致，已暂停自动确认"
 		_ = s.store.UpdateSub2ImportForOperation(ctx, task, "unknown", task.CreateAcknowledged, 0, message)
 		return errSub2IdentityConflict

@@ -936,7 +936,7 @@ const inspectionLabels = {
     check_deferred: '凭据检测延期', check_queued: '凭据检测已入队',
     check_read_failed: '检测结果暂不可读', recovery_deferred: '恢复延期', normal_recovery_queued: '普通恢复已入队',
     purpose_confirmation_pending: '正在核实账号当前用途', purpose_confirmed: '账号用途已核实，正在分流',
-    purpose_confirmation_deferred: '用途核实暂缓', purpose_confirmation_read_failed: '用途核实结果暂不可读',
+    inspection_confirmation_deferred: '等待巡检条件恢复', purpose_confirmation_deferred: '用途核实暂缓', purpose_confirmation_read_failed: '用途核实结果暂不可读',
     purpose_confirmation_stopped: '用途核实已停止', current_retirement_queued: '当前清理任务已入队',
     retirement_deferred: '清理暂缓', account_confirmation_required: '正在确认个人账号',
     credentials_missing: '需要补充登录资料', account_terminal: '已确认不可用，转入清理',
@@ -1021,10 +1021,11 @@ async function loadInspectionRows(page) {
         if (page > pages) return loadInspectionRows(pages);
         inspectionPage = page;
         inspectionRows.innerHTML = data.rows.map(row => {
+            const cleanupReview = row.state === 'review_required' && row.cleanup_state === 'review_required';
             const parts = ['远端 #' + row.remote_id, row.generation > 0 && '处置代次 ' + row.generation, row.account_id && 'AUTH #' + row.account_id,
-                inspectionLabel(row.state), inspectionLabel(row.reason),
+                cleanupReview ? inspectionCleanupLabel(row.cleanup_state) : inspectionLabel(row.state), inspectionLabel(row.reason),
                 row.current === false && '历史处置',
-                row.cleanup_state && 'Sub2 清理：' + inspectionCleanupLabel(row.cleanup_state),
+                row.cleanup_state && !cleanupReview && 'Sub2 清理：' + inspectionCleanupLabel(row.cleanup_state),
                 row.cleanup_reason && '清理原因：' + inspectionLabel(row.cleanup_reason),
                 row.image_state && '生图：' + inspectionLabel(row.image_state),
                 row.image_reason && '生图原因：' + inspectionLabel(row.image_reason),

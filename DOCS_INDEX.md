@@ -4,6 +4,10 @@
 
 已实现既有生图任务的历史结果、脱敏诊断、只读核对和发布隔离。实施记录列出真实交付范围、定向验证及未完成项；批量登录入口未实现。[实施记录](docs/image-task-history-implementation-20261130.md)
 
+## 自动巡检修复开发文档（2026-11-30）
+
+围绕清退前分页完整性、盘点与延迟复检的并发、远端详情超时、绑定反查索引，以及用途确认和阻塞展示，列出七项修复的代码位置、责任分工与定向验收。七项代码已实施并通过定向回归及竞态检查，尚未部署。[开发入口与验收矩阵](docs/auto-inspection-hardening-20261130/README.md) · [实现与实际验证](docs/auto-inspection-hardening-implementation-20261130.md)
+
 ## Free 账号供应生图项目开发文档（2026-11-29）
 
 开发入口包含 AUTH 后端、生图服务、Free 管理页、跨仓接口、定向验收与发布回退。先通过单号网页 OAuth 和真实出图验证，再按文档接入。[开发文档总览](docs/free-image-supply-development-20261129/README.md) · [已确认方案](docs/free-image-supply-plan-20261129.md)

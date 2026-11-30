@@ -444,7 +444,7 @@ func TestSub2ImportPostsAndReconcilesUnGroupedAccount(t *testing.T) {
 			operationID = body.Data.Accounts[0].Extra["kkai_auth_import"].(map[string]any)["operation_id"].(string)
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"account_created":1,"account_failed":0}}`))
 		case http.MethodGet + " /api/v1/admin/accounts":
-			response := map[string]any{"code": 0, "message": "success", "data": map[string]any{"items": []any{map[string]any{
+			response := map[string]any{"code": 0, "message": "success", "data": map[string]any{"total": 1, "items": []any{map[string]any{
 				"id": 42, "name": importedName, "group_ids": []any{}, "extra": map[string]any{"kkai_auth_import": map[string]any{"operation_id": operationID, "source_account_id": accountID}},
 			}}}}
 			_ = json.NewEncoder(w).Encode(response)
@@ -1077,7 +1077,7 @@ func TestSyncSub2AccountAssociation(t *testing.T) {
 					if page <= len(tc.workspaces) {
 						items = append(items, remote(page-1))
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": items, "pages": len(tc.workspaces), "page": page, "total": len(tc.workspaces)}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": items, "pages": len(tc.workspaces), "page": page, "total": len(tc.workspaces), "page_size": 1}})
 					return
 				}
 				id, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/accounts/"))
@@ -1226,7 +1226,7 @@ func TestSyncSub2IncompletePaginationCannotConfirmAssociation(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		_, _ = w.Write([]byte(`{"code":0,"data":{"items":[{"id":42,"platform":"openai","type":"oauth","credentials":{"email":"sub2@example.com","chatgpt_account_id":"chatgpt-1"}}],"pages":2,"total":2}}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"items":[{"id":42,"platform":"openai","type":"oauth","credentials":{"email":"sub2@example.com","chatgpt_account_id":"chatgpt-1"}}],"page":1,"pages":2,"total":2,"page_size":1}}`))
 	}))
 	defer server.Close()
 	svc := &sub2ImportService{store: history, baseURL: server.URL, adminAPIKey: "secret", destinationKey: "test", client: server.Client()}
