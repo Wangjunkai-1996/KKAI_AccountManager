@@ -277,12 +277,12 @@ func TestAttemptHistoryBusySuccessAndFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.FinishAttempt(ctx, attempt.ID, false, nil, &Failure{Stage: "password", Code: "invalid_credentials", Message: "bad password", HTTPStatus: 401}); err != nil {
+	if err := s.FinishAttempt(ctx, attempt.ID, false, nil, &Failure{Stage: "network", Code: "upstream_timeout", Message: "connection timeout", Retryable: true}); err != nil {
 		t.Fatal(err)
 	}
 	attempt.Release()
 	account, err = s.GetAccount(ctx, "a@example.com")
-	if err != nil || account.Status != "failed" || account.LastErrorCode != "invalid_credentials" || account.LastSuccessAt.IsZero() {
+	if err != nil || account.Status != "failed" || account.LastErrorCode != "upstream_timeout" || account.LastSuccessAt.IsZero() {
 		t.Fatalf("failed account = %+v, err=%v", account, err)
 	}
 	history, err := s.ListAttempts(ctx, "a@example.com", 10)

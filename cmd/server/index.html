@@ -1884,6 +1884,18 @@
                 flex: 1 0 100%;
             }
         }
+        .login-target { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 10px 20px; }
+        .login-target legend { padding-inline: 5px; color: var(--text-secondary); font-size: 13px; }
+        .login-target label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+        .login-target input { width: auto; }
+        #panel-login [hidden], #panel-login .image-target-hidden { display: none !important; }
+        .image-batch-row { display: block; overflow-wrap: anywhere; }
+        .image-batch-row .status-actions { display: flex; flex-wrap: wrap; margin-top: 9px; gap: 6px; }
+        .image-batch-row .status-message { white-space: pre-line; line-height: 1.7; }
+        .login-workspace .stats:has(#imageLinkedStat:not([hidden])) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+        @media (max-width: 640px) {
+            .login-workspace .stats:has(#imageLinkedStat:not([hidden])) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        }
         #historyMain[hidden], #freePanel[hidden], #freePanel [hidden] { display: none !important; }
         #panel-history:has(#freePanel:not([hidden])) { background: #111419; }
         #panel-history #freePanel {
@@ -2051,6 +2063,12 @@
                 </div>
 
                 <div class="login-form-body" tabindex="0" role="region" aria-label="批量登录设置">
+                <fieldset id="loginTarget" class="login-target"><legend>登录目标</legend>
+                    <label><input type="radio" name="login_target" id="loginTargetCodex" value="codex" checked> Codex / Sub2</label>
+                    <label><input type="radio" name="login_target" id="loginTargetImage" value="image"> 生图项目</label>
+                </fieldset>
+                <p class="hint" id="imageBatchHint" hidden>后台逐个登录，完成后自动接入生图。TOTP 留空时沿用已保存资料。</p>
+                <p class="form-status" id="imageBatchNotice" role="status" aria-live="polite" hidden></p>
                 <div class="input-group">
                     <div class="input-label-row">
                         <label for="accountsInput">账号列表</label>
@@ -2059,13 +2077,14 @@
                     <textarea
                         id="accountsInput"
                         aria-describedby="accountPreflight"
+                        autocomplete="off" spellcheck="false"
                         placeholder="邮箱---密码---TOTP 密钥
 
 可一次粘贴多个账号"></textarea>
                     <div class="preflight-panel" id="accountPreflight" role="status" aria-live="polite" hidden></div>
                 </div>
 
-                <div class="login-quick-options">
+                <div class="login-quick-options" id="codexLoginOptions">
                     <div>
                         <label for="concurrency">登录并发</label>
                         <input type="number" id="concurrency" value="1" min="1" max="10" aria-describedby="concurrencyHint">
@@ -2073,7 +2092,7 @@
                     </div>
                 </div>
 
-                <div class="login-delivery">
+                <div class="login-delivery" id="codexDeliveryOptions">
                     <div class="login-delivery-heading">
                         <label class="history-setting-toggle" for="autoDeliverToggle">
                             <input type="checkbox" id="autoDeliverToggle" disabled>
@@ -2085,7 +2104,7 @@
                     <p class="hint" id="autoDeliverHint">正在确认 Sub2 配置…</p>
                 </div>
 
-                <details class="login-advanced">
+                <details class="login-advanced" id="codexLoginAdvanced">
                     <summary>网络与处理方式 <span id="loginConnectionSummary">服务器默认网络 · 并发模式</span></summary>
                     <div class="input-group">
                         <label for="modeSelect">处理模式</label>
@@ -2129,7 +2148,7 @@
                     </div>
                     <div class="stat-item">
                         <div class="stat-value" id="successCount" style="color: var(--success)">0</div>
-                        <div class="stat-label">登录成功</div>
+                        <div class="stat-label" id="successCountLabel">登录成功</div>
                     </div>
                     <div class="stat-item">
                         <div class="stat-value" id="failedCount" style="color: var(--error)">0</div>
@@ -2141,13 +2160,18 @@
                     </div>
                     <div class="stat-item">
                         <div class="stat-value" id="stoppedCount" style="color: var(--warning)">0</div>
-                        <div class="stat-label">已停止</div>
+                        <div class="stat-label" id="stoppedCountLabel">已停止</div>
                     </div>
                     <div class="stat-item">
                         <div class="stat-value" id="checkingCount" style="color: var(--warning)">0</div>
                         <div class="stat-label">待核对</div>
                     </div>
+                    <div class="stat-item" id="imageLinkedStat" hidden>
+                        <div class="stat-value" id="imageLinkedCount">0</div>
+                        <div class="stat-label">关联接入</div>
+                    </div>
                 </div>
+                <p class="hint" id="imageAvailability" hidden></p>
                 <p class="history-batch-status" id="batchImportStatus" role="status" aria-live="polite" hidden></p>
 
                 <div class="status-grid" id="statusGrid" tabindex="0" role="region" aria-label="账号处理结果">
@@ -2466,6 +2490,7 @@
             <p class="hint">只填写需要更新的内容，留空保留原资料；已保存的密码和 TOTP 不会显示在这里。</p>
             <div class="input-group"><label for="credentialsPassword">新密码</label><input id="credentialsPassword" type="password" autocomplete="new-password" placeholder="留空保留原密码"></div>
             <div class="input-group"><label for="credentialsTotp">TOTP 密钥</label><input id="credentialsTotp" type="password" autocomplete="new-password" placeholder="留空保留原密钥"><label class="history-setting-toggle"><input id="credentialsClearTotp" type="checkbox"><span>明确移除已保存的 TOTP</span></label></div>
+            <p class="hint" id="credentialsContinuation"></p>
             <p class="form-status" id="credentialsStatus" role="status" aria-live="polite"></p>
             <div class="action-confirm-buttons"><button class="btn-secondary" id="credentialsCancel" type="button">取消</button><button class="btn-secondary" id="credentialsSave" type="submit">保存资料</button></div>
         </form>
@@ -2475,5 +2500,6 @@
     <script src="/api/account-checks.js"></script>
     <script src="/api/image-supply-quota.js"></script>
     <script src="/api/free-image-supply.js"></script>
+    <script src="/api/image-batch-login.js"></script>
 </body>
 </html>

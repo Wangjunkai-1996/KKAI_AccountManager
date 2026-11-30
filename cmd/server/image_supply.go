@@ -19,19 +19,21 @@ import (
 type imageSupplyService struct {
 	store         *store.Store
 	client        *imageSupplyClient
-	sub2          *sub2ImportService
 	checkProxy    func(context.Context, string) (login.ProxyCheckResult, error)
 	login         func(context.Context, string, string, string, string, string) (*login.WebImageCredentials, error)
 	ctx           context.Context
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	storageFailed atomic.Bool
+	loginWake     chan struct{}
+	controlWake   chan struct{}
 }
 
-func newImageSupplyService(history *store.Store, service *login.Service, sub2 *sub2ImportService) (*imageSupplyService, error) {
+func newImageSupplyService(history *store.Store, service *login.Service) (*imageSupplyService, error) {
 	client, configErr := loadImageSupplyClient()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &imageSupplyService{store: history, client: client, sub2: sub2, checkProxy: service.CheckProxy, ctx: ctx, cancel: cancel, login: service.LoginWebImageWithProxiesContext}
+	s := &imageSupplyService{store: history, client: client, checkProxy: service.CheckProxy, ctx: ctx, cancel: cancel, login: service.LoginWebImageWithProxiesContext,
+		loginWake: make(chan struct{}, 1), controlWake: make(chan struct{}, 1)}
 	source, target := "", ""
 	if client != nil {
 		source, target = client.source, client.target
@@ -64,15 +66,27 @@ func (s *imageSupplyService) Stop() {
 		s.client.http.CloseIdleConnections()
 	}
 }
+func (s *imageSupplyService) notifyLogin() {
+	select {
+	case s.loginWake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *imageSupplyService) loop(lane string) {
 	defer s.wg.Done()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	var nextReconcile time.Time
+	wake := s.loginWake
+	if lane == "control" {
+		wake = s.controlWake
+	}
 	for s.ctx.Err() == nil {
 		if !s.storageFailed.Load() {
 			reconciledOld := false
 			if lane == "control" {
+				s.storageError(s.store.ReconcileImageCredentialRepairs(s.ctx))
 				if time.Now().After(nextReconcile) {
 					s.reconcile()
 					nextReconcile = time.Now().Add(time.Minute)
@@ -104,6 +118,7 @@ func (s *imageSupplyService) loop(lane string) {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
+		case <-wake:
 		}
 	}
 }
@@ -215,16 +230,11 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 		s.settle(task, "review_required", "credentials_missing", 0)
 		return
 	}
-	account, err := s.store.GetAccountByID(ctx, task.AccountID)
-	if err != nil {
-		s.taskError(task, err)
-		return
-	}
 	if err = s.store.MarkImageLoginStarted(ctx, task); err != nil {
 		s.taskError(task, err)
 		return
 	}
-	proxy, err := s.sub2.imageLoginProxy(ctx, account, credentials.Proxy, s.checkProxy)
+	proxy, err := savedLoginProxy(ctx, task.AccountID, credentials.Proxy, s.checkProxy, true)
 	if err != nil {
 		s.loginFailure(task, err, classifyRecoveryLoginError(err).Code, "")
 		return
@@ -237,6 +247,10 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	// Hold the account lease through persistence, release the shared browser slot now.
 	release()
 	release = func() {}
+	if s.ctx.Err() != nil {
+		s.settle(task, "retry_wait", "interrupted", time.Minute)
+		return
+	}
 	if loginErr != nil {
 		s.loginFailure(task, loginErr, login.DescribeError(loginErr).Code, credentials.Email)
 		return
@@ -250,6 +264,11 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	err = s.store.SaveImageLoginResult(finishCtx, task, store.ImageCredentials{AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ExpectedEmail: credentials.Email})
 	if err != nil {
 		s.taskError(task, err)
+		return
+	}
+	select {
+	case s.controlWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -330,7 +349,11 @@ func (s *imageSupplyService) executeControl(task store.ImageTask) {
 	// Recheck both intent and the switch before every write. Sent work can
 	// still be read back while disabled.
 	if err = s.store.MarkImageTaskSent(ctx, task); err != nil {
-		s.taskError(task, err)
+		if errors.Is(err, store.ErrImageReadOnly) {
+			s.settle(task, "retry_wait", "credentials_changed", time.Minute)
+		} else {
+			s.taskError(task, err)
+		}
 		return
 	}
 	task.Sent = true

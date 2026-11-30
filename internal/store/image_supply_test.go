@@ -504,9 +504,7 @@ func TestImageSupplyLoginBreakerIsIndependentFromManagementPause(t *testing.T) {
 	if err != nil || settings.PausedReason != "invalid_client" {
 		t.Fatalf("breaker settings=%+v err=%v", settings, err)
 	}
-	if err = s.SetImageSupplyStatus(ctx, "integration_auth", nil); err != nil {
-		t.Fatal(err)
-	}
+
 	// Move the stored opening earlier so the fixture can validate time order
 	// without depending on the system clock resolution.
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -549,6 +547,9 @@ func TestImageSupplyLoginBreakerIsIndependentFromManagementPause(t *testing.T) {
 	if err = s.MarkImageTaskSent(ctx, *task); err != nil {
 		t.Fatal(err)
 	}
+	if err = s.SetImageSupplyStatus(ctx, "integration_auth", nil); err != nil {
+		t.Fatal(err)
+	}
 	if err = s.ReconcileImageAccount(ctx, "image", ImageRemoteAccount{SourceInstance: "auth", OperationID: task.OperationID, DesiredState: "active", State: "ready",
 		AccountID: account.ID, AcceptedRevision: task.ManagedRevision, ActiveRevision: task.ManagedRevision, CredentialRevision: 1, WebUserID: strptr("web-user")}); err != nil {
 		t.Fatal(err)
@@ -561,8 +562,8 @@ func TestImageSupplyLoginBreakerIsIndependentFromManagementPause(t *testing.T) {
 		t.Fatal(err)
 	}
 	settings, err = s.ImageSupplySettings(ctx)
-	if err != nil || settings.PausedReason != "" {
-		t.Fatalf("breaker did not reset: %+v err=%v", settings, err)
+	if err != nil || settings.PausedReason != "invalid_client" {
+		t.Fatalf("late success under management pause cleared breaker: %+v err=%v", settings, err)
 	}
 }
 
@@ -682,7 +683,7 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 	// An unrelated instance cannot affect either the coverage or the quota scale.
 	exec(`INSERT INTO image_bindings (source_instance,target_instance,auth_account_id,state,remote_json,updated_at)
  VALUES('other','image',?,'ready','{"quota_remaining":1000,"successful_images_total":100}',1)`, ready)
-	want := ImageSupplyOverview{FreeAvailable: 7, FreeReady: 2, FreeBoundOther: 1, FreeUnbound: 4, Backfill: 1,
+	want := ImageSupplyOverview{FreeAvailable: 7, FreeReady: 2, FreeReadyAuthFree: 2, FreeCovered: 2, FreeCoveredAuthFree: 2, BindingsAuthFree: 5, FreeBoundOther: 1, FreeUnbound: 4, Backfill: 1,
 		FirstFree: 1, Unknown: 1, NeedsCredentials: 1, Bindings: 5, Ready: 3, QuotaRemaining: 45, QuotaUnknown: 1, QuotaMax: 30,
 		QuotaTotal: 35, QuotaTotalUnknown: 2, GeneratedImages: 73}
 	for _, tc := range []struct {

@@ -13,7 +13,7 @@
     const storageKey = 'auth-free-image-supply-pending';
     const states = {
         queued: '排队中', logging_in: '正在授权', delivering: '待交付', validating: '等待生效',
-        ready: '可生图', quota_wait: '等待额度', reauth_required: '授权失效', recovering: '恢复中',
+        ready: '可生图', quota_wait: '等待额度', pending_validation: '待核验', draining: '等待在途任务结束', reauth_required: '授权失效', recovering: '恢复中',
         retry_wait: '等待重试', review_required: '需处理', paused: '已暂停', removing: '移除中', removed: '已移除'
     };
     const actionLabels = {enroll: '接入生图', retry: '重试', pause: '暂停供应', resume: '恢复供应', remove: '移出生图池', backfill: '手动接入'};
@@ -40,7 +40,9 @@
         upstream_401: '生图授权已失效', token_revoked: '生图授权已撤销', invalid_grant: '生图授权已失效',
         upstream_429: '上游请求限流', upstream_timeout: '上游请求超时', upstream_5xx: '上游服务暂不可用',
         invalid_client: '生图授权配置待检查', target_instance_mismatch: '生图服务实例待核对',
-        integration_error: '生图连接配置待检查', pending_validation: '等待生图服务确认'
+        integration_error: '生图连接配置待检查', pending_validation: '等待生图服务确认',
+        password_rejected: '请更新登录资料', totp_rejected: '请更新 TOTP 资料', credentials_rejected: '登录资料被拒绝',
+        verification_code_rejected: '需要核对验证码', unknown_error: '原因待核实'
     };
     const observationStages = {identity: '身份校验', plan: '套餐校验', quota: '额度检查', refresh: '授权刷新',
         generate: '提交生图', poll: '等待出图', download: '下载图片'};
@@ -54,6 +56,7 @@
         not_configured: '生图服务尚未配置。',
         supply_paused: '生图供应当前暂停，请查看设置。'
     };
+    window.imageSupplyLabels = {states, diagnostic: code => own(reasons, code) ? reasonText(code) : '原因待核实'};
     const actionMessages = {
         enroll: '后台将使用已保存的登录资料授权这个账号。',
         retry: '将重新登记此账号的生图供应操作。',
@@ -84,6 +87,16 @@
         const supply = row.image_supply;
         return (!supply || own(states, supply.state)) && Array.isArray(row.image_actions) && row.image_actions.includes(action) &&
             (!supply?.stale || ['pause', 'remove'].includes(action)) && !!snapshot(row, action);
+    }
+
+    function credentialRepairSource(row) {
+        const supply = row.image_supply;
+        const task = supply?.current_task;
+        if (!window.imageBatchHost || !own(states, supply?.state) || supply.stale ||
+            task?.required_action !== 'edit_credentials' || task.state !== 'review_required' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(task.operation_id || '') ||
+            !validNumber(row.account_id) || row.account_id === 0 || !validNumber(supply.revision)) return null;
+        return {account_id: row.account_id, email: row.email, operation_id: task.operation_id, control_revision: supply.revision};
     }
 
     function storedRequest(value) {
@@ -236,6 +249,9 @@
     function statusLabel(row) {
         if (!row.image_supply) return '未接入';
         const state = row.image_supply.state;
+        const supply = row.image_supply;
+        if (state === 'ready' && !(supply.quota_remaining > 0)) return '待核验';
+        if (state === 'quota_wait' && ['upstream_429', 'upstream_timeout', 'upstream_5xx', 'network_error', 'timeout'].includes(supply.reason)) return '暂缓使用';
         return own(states, state) ? states[state] : '状态待核对';
     }
 
@@ -257,8 +273,13 @@
 
     function drawOverview(data) {
         overview = data || null;
-        ui.OverviewCount.textContent = !data ? '正在读取供应账号' : data.ready === data.bindings
-            ? '已接入 ' + data.bindings + ' 个账号' : '供应记录 ' + data.bindings + ' 个 · 可生图 ' + data.ready + ' 个';
+        ui.OverviewCount.textContent = !data ? '正在读取供应账号' : '生图池全部账号 ' + data.bindings + ' 个 · 可生图 ' + data.ready + ' 个';
+        if (validNumber(data?.bindings_auth_free) && validNumber(data?.bindings_direct_image)) {
+            ui.OverviewCount.textContent += ` · 普通 Free 供应 ${data.bindings_auth_free} · 生图直登 ${data.bindings_direct_image}`;
+        }
+        if (validNumber(data?.free_available) && validNumber(data?.free_covered) && validNumber(data?.free_covered_auth_free) && validNumber(data?.free_covered_direct_image)) {
+            ui.OverviewCount.textContent += ` · 普通 Free 候选覆盖 ${data.free_covered} / ${data.free_available}（普通供应 ${data.free_covered_auth_free} · 生图直登 ${data.free_covered_direct_image}）`;
+        }
         ui.BoundCount.textContent = data?.bindings ?? '—';
         ui.BoundLabel.textContent = data && data.ready !== data.bindings ? '供应记录' : '已接入';
         ui.UnboundCount.textContent = data?.free_unbound ?? '—';
@@ -373,6 +394,9 @@
         const children = [detail('生图供应 · ' + statusLabel(row))];
         const supply = row.image_supply;
         if (supply) {
+            if (supply.enrollment_source === 'direct_image') {
+                children.push(detail('生图直登' + ((row.source_version ?? row.credential_version) === 0 ? ' · 尚未进行 Codex 登录' : '')));
+            } else if (supply.enrollment_source === 'auth_free') children.push(detail('普通 Free 供应'));
             const quota = validNumber(supply.quota_remaining) ? String(supply.quota_remaining) : '未知';
             children.push(detail('剩余额度 ' + quota + (supply.quota_reset_at ? ' · 预计重置 ' + format(supply.quota_reset_at) : '')));
             children.push(detail('最近生图检查 ' + format(supply.checked_at) +
@@ -380,7 +404,8 @@
             children.push(...taskDetails(supply));
         }
         const actions = Object.keys(actionMessages).filter(action => Array.isArray(row.image_actions) && row.image_actions.includes(action));
-        if (!actions.length) return children;
+        const repair = credentialRepairSource(row);
+        if (!actions.length && !repair) return children;
         const toolbar = document.createElement('div');
         toolbar.className = 'history-toolbar image-supply-actions';
         for (const action of actions) {
@@ -397,6 +422,17 @@
                 if (!button.imageActionAvailable()) return;
                 return prepare([snapshot(row, action)], {title: actionLabels[action], confirmLabel: actionLabels[action],
                     message: `账号 ${row.account_id}。` + message, danger: action === 'remove'}, button);
+            });
+            toolbar.append(button);
+        }
+        if (repair) {
+            const button = element('button', 'btn-secondary', '更新登录资料');
+            button.type = 'button';
+            button.dataset.imageSupplyAction = 'credentials';
+            button.imageActionAvailable = () => isOpen() && readable() && !opening && !sending && !pending;
+            button.disabled = !button.imageActionAvailable();
+            button.addEventListener('click', () => {
+                if (button.imageActionAvailable()) window.imageBatchHost.edit(repair, button, 'image');
             });
             toolbar.append(button);
         }
@@ -601,7 +637,17 @@
     window.addEventListener('popstate', navigate);
     document.addEventListener('auth-tab-changed', navigate);
     document.addEventListener('visibilitychange', refresh);
-    document.addEventListener('auth-free-credentials-saved', loadList);
+    document.addEventListener('auth-free-credentials-saved', event => {
+        if (event.detail?.target === 'image' && isOpen()) ui.Notice.textContent = event.detail.state === 'image_waiting_receipt'
+            ? '资料已保存，等待生图验收回执。' : '资料已保存，后台会继续生图。';
+        return loadList();
+    });
+    document.addEventListener('auth-open-image-supply', event => {
+        ui.Search.value = String(event.detail.query || '');
+        showDirectory(false);
+        if (location.hash === '#free-accounts') resetList();
+        else { page = 1; location.hash = '#free-accounts'; }
+    });
     document.addEventListener('auth-free-record-unavailable', loadList);
     if (pending) {
         progress(pending);

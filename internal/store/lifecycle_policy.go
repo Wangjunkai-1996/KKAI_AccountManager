@@ -398,7 +398,9 @@ func finalizeTerminalUnavailableTx(ctx context.Context, tx *sql.Tx, accountID in
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE accounts SET status=CASE WHEN ?='discarded' THEN 'discarded' WHEN status IN ('deleted','deactivated','deleted_or_deactivated') THEN status ELSE 'deleted_or_deactivated' END,sub2_policy=?,password_cipher=X'',totp_cipher=NULL,proxy_cipher=NULL,access_token_cipher=NULL,refresh_token_cipher=NULL,expires_at=0,updated_at=? WHERE id=?`, policy, policy, now, accountID)
+	_, err = tx.ExecContext(ctx, `UPDATE accounts SET status=CASE WHEN ?='discarded' THEN 'discarded' WHEN status IN ('deleted','deactivated','deleted_or_deactivated') THEN status ELSE 'deleted_or_deactivated' END,sub2_policy=?,
+ login_credentials_revision=login_credentials_revision+CASE WHEN length(password_cipher)>0 OR length(totp_cipher)>0 OR length(proxy_cipher)>0 THEN 1 ELSE 0 END,
+ password_cipher=X'',totp_cipher=NULL,proxy_cipher=NULL,access_token_cipher=NULL,refresh_token_cipher=NULL,expires_at=0,updated_at=? WHERE id=?`, policy, policy, now, accountID)
 	if err != nil {
 		return err
 	}

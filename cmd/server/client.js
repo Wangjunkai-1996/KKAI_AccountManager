@@ -9,6 +9,7 @@ async function adminFetch(url, options) {
         if (payload.code === 'admin_auth_required') {
             adminSessionExpired = true;
             loginBatchController?.abort();
+            document.dispatchEvent(new CustomEvent('auth-admin-session-expired'));
             clearHistoryCredentials();
             document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
             const banner = document.getElementById('adminSessionExpired');
@@ -272,6 +273,7 @@ let deliveryOptionsSaving = false;
 let selectedEgressRouteIDs = [];
 let credentialsAccountID = '';
 let credentialsLocalOnly = false;
+let credentialsContinuation = null;
 let credentialsTrigger = null;
 let credentialsSaving = false;
 let autoDeliveryConfigured = null;
@@ -684,9 +686,13 @@ window.addEventListener('hashchange', changeAccountSubview);
 window.addEventListener('popstate', changeAccountSubview);
 document.addEventListener('auth-tab-changed', changeAccountSubview);
 
+function imageLoginSelected() { return Boolean(document.getElementById('loginTargetImage')?.checked && window.ImageBatchLogin); }
+
 startBtn.addEventListener('click', async () => {
+    if (imageLoginSelected()) return window.ImageBatchLogin.start();
     if (processing || historyBatchRunning || startBatchInFlight) return;
     startBatchInFlight = true;
+    window.ImageBatchLogin?.render();
     startBtn.disabled = true;
     try {
         const report = renderAccountPreflight();
@@ -729,11 +735,13 @@ startBtn.addEventListener('click', async () => {
         await runAccounts(accounts);
     } finally {
         startBatchInFlight = false;
+        window.ImageBatchLogin?.render();
         if (!processing && !historyBatchRunning) startBtn.disabled = false;
     }
 });
 
 stopBtn.addEventListener('click', () => {
+    if (imageLoginSelected()) return window.ImageBatchLogin.stop();
     if (!loginBatchController || loginBatchController.signal.aborted) return;
     loginBatchController.abort();
     stopBtn.disabled = true;
@@ -752,6 +760,7 @@ window.recheckStoppedAccount = async function(id) {
 };
 
 retryFailedBtn.addEventListener('click', () => {
+    if (imageLoginSelected()) return window.ImageBatchLogin.retryFailed();
     return runAccounts(accounts.filter(canRetryLogin));
 });
 
@@ -848,7 +857,7 @@ async function loadHistorySnapshot() {
         });
         const detailAccount = historyAccounts.find(account => account.id === historyDetailID);
         if (historyDetailID && (!detailAccount || terminalHistoryAccount(detailAccount) && historyDetailBody.querySelector('[data-history-credential-action]'))) closeHistoryDetails();
-        if (credentialsAccountID && !canReloginHistory(historyAccounts.find(account => account.id === credentialsAccountID))) {
+        if (credentialsAccountID && !credentialsContinuation && !canReloginHistory(historyAccounts.find(account => account.id === credentialsAccountID))) {
             credentialsPassword.value = credentialsTotp.value = '';
             closeCredentialsEditor();
         }
@@ -875,7 +884,7 @@ function historyRefreshDelay() {
     const checking = [...historyChecks.values()].some(item => ['queued', 'running'].includes(item.latest_task?.state));
     const recovering = [...historyRecoveries.values()].some(item => historyRecoveryActive(item));
     const delivering = [...historyDeliveries.values()].some(item => ['queued', 'checking', 'importing', 'verifying', 'working'].includes(item.state));
-    const repairing = [...historyRepairs.values()].some(item => ['queued', 'checking', 'recovery_queued'].includes(item.state));
+    const repairing = [...historyRepairs.values()].some(item => ['queued', 'checking', 'recovery_queued', 'image_queued', 'image_waiting_receipt'].includes(item.state));
     const rechecking = [...historyRechecks.values()].some(item => ['pending', 'checking'].includes(item.state));
     const waiting = [...historyRecoveries.values(), ...historyDeliveries.values(), ...historyRepairs.values()].filter(item => item.next_retry_at && !item.requires_action && !['completed', 'success', 'canceled'].includes(item.state));
     if (checking || recovering || delivering || repairing || rechecking || historyRecoveryRequests.size || recoverySettings.scanning) return 5000;
@@ -1403,18 +1412,22 @@ deliveryOptionsForm.addEventListener('submit', async event => {
     }
 });
 
-function openCredentialsEditor(id, trigger = document.activeElement, localAccount = null) {
+function openCredentialsEditor(id, trigger = document.activeElement, localAccount = null, continuation = null) {
     const account = localAccount || historyAccounts.find(item => item.id === String(id));
-    if (!account || terminalHistoryAccount(account) || credentialsSaving || historyActionsLocked()) return;
+    if (!account || terminalHistoryAccount(account) || credentialsSaving || (continuation ? processing || historyBatchRunning : historyActionsLocked())) return;
     credentialsAccountID = account.id;
     credentialsLocalOnly = Boolean(localAccount);
+    credentialsContinuation = continuation;
+    const target = continuation?.target || (localAccount ? 'none' : 'sub2');
+    document.getElementById('credentialsContinuation').textContent = {sub2: '保存后继续处理 Sub2', image: '保存后继续生图；后台会登记续跑任务', none: '仅保存资料，之后从原入口重新提交'}[target];
+    credentialsSave.textContent = target === 'image' ? '保存并继续生图' : '保存资料';
     credentialsTrigger = trigger;
     credentialsPassword.value = credentialsTotp.value = '';
     credentialsClearTotp.checked = false;
     credentialsTotp.disabled = false;
     credentialsStatus.textContent = '';
     credentialsStatus.classList.remove('error');
-    document.getElementById('credentialsAccount').textContent = historyAccountName(account);
+    document.getElementById('credentialsAccount').textContent = account.email ? historyAccountName(account) : `账号 #${id}`;
     credentialsDialog.showModal();
     credentialsPassword.focus({ preventScroll: true });
 }
@@ -1423,6 +1436,9 @@ function closeCredentialsEditor() {
     if (credentialsSaving) return;
     credentialsAccountID = '';
     credentialsLocalOnly = false;
+    credentialsContinuation = null;
+    document.getElementById('credentialsContinuation').textContent = '';
+    credentialsSave.textContent = '保存资料';
     credentialsPassword.value = credentialsTotp.value = '';
     if (credentialsDialog.open) credentialsDialog.close();
     if (credentialsTrigger?.isConnected !== false && !credentialsTrigger?.disabled && !credentialsTrigger?.closest?.('[hidden]')) credentialsTrigger?.focus({ preventScroll: true });
@@ -1447,7 +1463,14 @@ credentialsForm.addEventListener('submit', async event => {
     }
     credentialsSaving = true;
     const localOnly = credentialsLocalOnly;
-    if (localOnly) changes.auto_continue = false;
+    const continuation = credentialsContinuation;
+    if (continuation) {
+        changes.continuation_target = continuation.target;
+        if (continuation.target === 'image') {
+            changes.expected_image_operation_id = continuation.operation_id;
+            changes.expected_image_revision = continuation.control_revision;
+        }
+    } else if (localOnly) changes.auto_continue = false;
     credentialsSave.disabled = true;
     document.getElementById('credentialsCancel').disabled = true;
     credentialsStatus.textContent = '正在保存资料…';
@@ -1468,8 +1491,13 @@ credentialsForm.addEventListener('submit', async event => {
         historyBatchSummary = '资料已保存，请查看账号状态与处理进度。';
         credentialsSaving = false;
         closeCredentialsEditor();
+        if (continuation) document.dispatchEvent(new CustomEvent('auth-image-credentials-saved', {
+            detail: { row: continuation.row, target: continuation.target, state: payload?.repair?.state || '' }
+        }));
         if (localOnly) {
-            document.dispatchEvent(new CustomEvent('auth-free-credentials-saved'));
+            document.dispatchEvent(new CustomEvent('auth-free-credentials-saved', {
+                detail: { target: continuation?.target, state: payload?.repair?.state || '' }
+            }));
             return;
         }
         await loadHistory();
@@ -2362,7 +2390,7 @@ function supersededByRepair(task, repair) {
 function repairStatusText(task) {
     if (deterministicStopReason(task)) return `自动处理已暂停 · ${deterministicStopReason(task)}`;
     if (task.requires_action) return `更新资料后需要处理：${task.manual_action || task.last_error || '请查看账号详情'}`;
-    const labels = { queued: '资料已保存，等待后台继续', checking: '正在使用更新后的资料重新登录', recovery_queued: '资料已保存，等待继续恢复', retry_wait: '资料已保存，等待自动重试', completed: '资料更新任务已完成' };
+    const labels = { image_queued: '资料已保存，等待继续生图', image_waiting_receipt: '资料已保存，等待生图验收回执', queued: '资料已保存，等待后台继续', checking: '正在使用更新后的资料重新登录', recovery_queued: '资料已保存，等待继续恢复', retry_wait: '资料已保存，等待自动重试', completed: '资料更新任务已完成' };
     return `${labels[task.state] || '资料更新任务状态待核对'}${task.next_retry_at ? ` · 下次继续：${formatHistoryTime(task.next_retry_at)}` : ''}`;
 }
 
@@ -2613,7 +2641,7 @@ function historyAccountMatches(account, filter) {
     if (filter === 'working') return ['running', 'pending'].includes(account.status) ||
         ['queued', 'running'].includes(check?.state) || historyRecoveryActive(recovery) || historyRecoveryRetrying(recovery) ||
         ['pending', 'checking', 'recovery_queued'].includes(recheck?.state) ||
-        ['queued', 'checking', 'recovery_queued', 'retry_wait'].includes(repair?.state) ||
+        ['queued', 'checking', 'recovery_queued', 'image_queued', 'image_waiting_receipt', 'retry_wait'].includes(repair?.state) ||
         ['queued', 'checking', 'importing', 'verifying', 'working', 'retry_wait'].includes(delivery?.state);
     if (filter === 'attention') return Boolean(sub2AutomationBlock(account)) || [delivery, recovery, recheck, repair]
         .some(task => task?.requires_action && !['completed', 'success', 'canceled'].includes(task.state)) ||
@@ -2819,6 +2847,7 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
     refreshHistoryBtn.disabled = historyLoading || historyBatchRunning || processing;
     startBtn.disabled = processing || historyBatchRunning;
     retryFailedBtn.disabled = processing || historyBatchRunning || !accounts.some(canRetryLogin);
+    window.ImageBatchLogin?.render();
     if (historyBatchRunning && historyBatchStats) {
         const stats = historyBatchStats;
         historyBatchStatus.textContent = `${stats.action}：${stats.done} / ${stats.total}，成功 ${stats.success}，失败 ${stats.failed}${stats.skipped ? `，跳过 ${stats.skipped}` : ''}`;
@@ -2928,7 +2957,7 @@ function renderHistory() {
             ? [stopped.label, recentLoginFailure].filter(Boolean).join('；') : errorSummary || importError || account.sub2Status.errorMessage;
         const checkState = historyChecks.get(account.id)?.latest_task?.state;
         const workflow = displayDelivery ? deliveryStatusText(delivery, account) : official ? (importState === 'cleanup_pending' ? '后台清理 Sub2 中' : '已终止') : stopped?.code === 'free_local' ? '生图自动供应' : stopped ? '自动处理已暂停' : requiredAction ? requiredAction : [delivery, recovery, repair, recheck].some(task => task?.requires_action && !['completed', 'success', 'canceled'].includes(task.state)) ? '需处理'
-            : ['queued', 'checking', 'recovery_queued', 'retry_wait'].includes(repair?.state) ? '资料更新处理中'
+            : ['queued', 'checking', 'recovery_queued', 'image_queued', 'image_waiting_receipt', 'retry_wait'].includes(repair?.state) ? '资料更新处理中'
             : ['queued', 'running'].includes(checkState) ? (checkState === 'queued' ? '检测排队中' : '检测中')
             : ['running', 'pending'].includes(account.status) ? historyStatusName(account.status)
             : delivery?.state === 'retry_wait' ? '等待交付重试'
@@ -4081,6 +4110,7 @@ function formatLoginError(data, account) {
 }
 
 function renderStatus() {
+    if (imageLoginSelected()) return window.ImageBatchLogin.render();
     if (accounts.length === 0) {
         if (statusGrid.dataset.signature !== 'empty') {
             statusGrid.innerHTML = '<div class="empty-state"><div class="empty-icon">📝</div><p>粘贴账号，点击「开始处理」</p></div>';
@@ -4267,6 +4297,7 @@ function escapeHTML(value) {
 }
 
 function updateStats() {
+    if (imageLoginSelected()) return window.ImageBatchLogin.render();
     totalCount.textContent = accounts.length;
     successCount.textContent = accounts.filter(a => a.status === 'success').length;
     failedCount.textContent = accounts.filter(a => a.status === 'error').length;
@@ -4326,6 +4357,7 @@ function copyHistoryRefreshToken(id) {
 }
 
 exportBtn.addEventListener('click', () => {
+    if (imageLoginSelected()) return window.ImageBatchLogin.exportResults();
     if (results.length === 0) {
         alert('没有成功的结果可以导出');
         return;
@@ -4367,3 +4399,27 @@ exportBtn.addEventListener('click', () => {
     a.click();
     URL.revokeObjectURL(url);
 });
+
+// The image batch keeps its own receipts; switching targets restores the normal login view.
+window.imageBatchHost = {
+    analyze: () => renderAccountPreflight(),
+    busy: () => processing || historyBatchRunning || startBatchInFlight,
+    restore: () => {
+        statusGrid.dataset.signature = '';
+        statusRows.clear();
+        startBtn.textContent = '▶️ 开始处理';
+        startBtn.disabled = processing || historyBatchRunning || startBatchInFlight;
+        stopBtn.hidden = true;
+        stopBtn.title = '停止本批登录并取消正在处理的请求';
+        exportBtn.textContent = '导出结果';
+        exportBtn.disabled = results.length === 0;
+        document.getElementById('successCountLabel').textContent = '登录成功';
+        document.getElementById('stoppedCountLabel').textContent = '已停止';
+        renderStatus();
+        updateStats();
+    },
+    resetStatusCache: () => { statusGrid.dataset.signature = ''; statusRows.clear(); },
+    edit: (receipt, trigger, target = 'image', row = null) => openCredentialsEditor(String(receipt.account_id), trigger,
+        {id: String(receipt.account_id), email: receipt.email || '', status: 'active'},
+        {target, row, operation_id: receipt.operation_id, control_revision: receipt.control_revision})
+};

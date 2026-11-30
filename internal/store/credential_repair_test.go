@@ -152,7 +152,7 @@ func TestCredentialRepairRecoveryHandoffIsAtomicAndNotReplayed(t *testing.T) {
 	if allowed, err := s.CredentialRepairAuthorizesRecovery(ctx, id, task.ID); err != nil || allowed {
 		t.Fatalf("new login did not atomically consume handoff: %v", err)
 	}
-	if err := s.FinishAttempt(ctx, attempt.ID, false, nil, &Failure{Code: "password_rejected", Stage: "password", Message: "密码错误"}); err != nil {
+	if err := s.FinishAttempt(ctx, attempt.ID, false, nil, &Failure{Code: "rate_limited", Stage: "password", HTTPStatus: 429, Retryable: true}); err != nil {
 		t.Fatal(err)
 	}
 	attempt.Release()
@@ -241,5 +241,116 @@ func TestCredentialRepairHandoffSettlesOnTerminalRecoveryFailure(t *testing.T) {
 				t.Fatal("terminal handoff still authorized")
 			}
 		})
+	}
+}
+
+func TestImageDirectCredentialRepairTargetsAndLateReceipt(t *testing.T) {
+	s, dir := testStore(t)
+	ctx := context.Background()
+	if err := s.ConfigureImageSupply(ctx, "auth", "image"); err != nil {
+		t.Fatal(err)
+	}
+	request := ImageLoginRequest{RequestKey: "image-login-abe91701-eb72-4fe6-a8d5-bd8361e4dc76", Email: "repair@example.test", Password: "first-password"}
+	receipt, _, err := s.SubmitImageLoginRequest(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	password := "corrected-password"
+	patch := CredentialPatch{Password: &password, ContinuationTarget: "image", ExpectedImageOperationID: receipt.OperationID, ExpectedImageRevision: &receipt.ControlRevision}
+	repair, err := s.PatchAccountCredentials(ctx, receipt.AccountID, patch, false)
+	if err != nil || repair.State != "image_queued" || repair.ImageTaskID == 0 || repair.ContinuationTarget != "image" {
+		t.Fatalf("repair did not enqueue image task: %+v %v", repair, err)
+	}
+	if _, err = s.PatchAccountCredentials(ctx, receipt.AccountID, patch, false); !errors.Is(err, ErrImageStale) {
+		t.Fatalf("stale repair accepted: %v", err)
+	}
+	if claimed, err := s.ClaimCredentialRepair(ctx, time.Now()); err != nil || claimed != nil {
+		t.Fatalf("Sub2 worker claimed image repair: %+v %v", claimed, err)
+	}
+	login, err := s.ClaimImageTask(ctx, "login")
+	if err != nil || login == nil || login.ID != repair.ImageTaskID || login.SourceVersion != 0 || login.InputCredentialRevision != 2 {
+		t.Fatalf("wrong image task: %+v %v", login, err)
+	}
+	if err = s.MarkImageLoginStarted(ctx, *login); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SaveImageLoginResult(ctx, *login, ImageCredentials{AccessToken: "image-at", RefreshToken: "image-rt", ExpectedEmail: request.Email}); err != nil {
+		t.Fatal(err)
+	}
+	control, err := s.ClaimImageTask(ctx, "control")
+	if err != nil || control == nil {
+		t.Fatalf("control: %+v %v", control, err)
+	}
+	if err = s.MarkImageTaskSent(ctx, *control); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(filepath.Join(dir, "accounts.db"), filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.ReconcileImageCredentialRepairs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if waiting, err := s.GetCredentialRepair(ctx, receipt.AccountID); err != nil || waiting.State != "image_waiting_receipt" || waiting.ImageTaskID != login.ID {
+		t.Fatalf("restart lost pending repair: %+v %v", waiting, err)
+	}
+	previous := imageSupplyBindingRow(t, s, ctx, receipt.AccountID).ImageSupply.Revision
+	newPassword := "second-corrected-password"
+	patch.Password, patch.ExpectedImageOperationID, patch.ExpectedImageRevision = &newPassword, login.OperationID, &previous
+	repair, err = s.PatchAccountCredentials(ctx, receipt.AccountID, patch, false)
+	if err != nil || repair.ImageTaskID == login.ID {
+		t.Fatalf("new revision did not get a new operation: %+v %v", repair, err)
+	}
+	user, workspace, plan, quota, checked := "test-web-user", "test-personal-space", "free", 0, time.Now().UTC()
+	target := ImageRemoteAccount{SourceInstance: "auth", AccountID: receipt.AccountID, OperationID: control.OperationID, DesiredState: "active", State: "quota_wait", AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision, CredentialRevision: 1, WebUserID: &user, WorkspaceID: &workspace, PlanType: &plan, QuotaRemaining: &quota, CheckedAt: &checked}
+	if err = s.ReconcileImageAccount(ctx, "image", target); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReconcileImageCredentialRepairs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if latest, _ := s.GetCredentialRepair(ctx, receipt.AccountID); latest.State != "image_queued" || latest.Revision != repair.Revision || latest.ImageTaskID != repair.ImageTaskID {
+		t.Fatalf("late acceptance completed a different repair: %+v", latest)
+	}
+	latest, err := s.ClaimImageTask(ctx, "login")
+	if err != nil || latest == nil || latest.ID != repair.ImageTaskID {
+		t.Fatalf("replacement login: %+v %v", latest, err)
+	}
+	if err = s.MarkImageLoginStarted(ctx, *latest); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SaveImageLoginResult(ctx, *latest, ImageCredentials{AccessToken: "new-image-at", RefreshToken: "new-image-rt", ExpectedEmail: request.Email}); err != nil {
+		t.Fatal(err)
+	}
+	control, err = s.ClaimImageTask(ctx, "control")
+	if err != nil || control == nil || control.ID != repair.ImageTaskID {
+		t.Fatalf("replacement control: %+v %v", control, err)
+	}
+	if err = s.MarkImageTaskSent(ctx, *control); err != nil {
+		t.Fatal(err)
+	}
+	target.OperationID, target.AcceptedRevision, target.ActiveRevision, target.CredentialRevision = control.OperationID, control.ManagedRevision, control.ManagedRevision, 2
+	if err = s.ReconcileImageAccount(ctx, "image", target); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReconcileImageCredentialRepairs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if completed, err := s.GetCredentialRepair(ctx, receipt.AccountID); err != nil || completed.State != "completed" || completed.ImageTaskID != repair.ImageTaskID {
+		t.Fatalf("exact image receipt did not complete repair: %+v %v", completed, err)
+	}
+	imageSupplyOAuth(t, s, request.Email, "team", "auth-at", "auth-rt")
+	if saved, err := s.PatchAccountCredentials(ctx, receipt.AccountID, CredentialPatch{Password: &newPassword, ContinuationTarget: "sub2"}, true); err != nil || saved.State != "queued" || saved.ImageTaskID != 0 {
+		t.Fatalf("explicit Sub2 on a dual-purpose account: %+v %v", saved, err)
+	}
+	if sub2, err := s.ClaimCredentialRepair(ctx, time.Now()); err != nil || sub2 == nil || sub2.ContinuationTarget != "sub2" {
+		t.Fatalf("Sub2 did not claim its own edit: %+v %v", sub2, err)
+	}
+	if next, err := s.ClaimImageTask(ctx, "login"); err != nil || next != nil {
+		t.Fatalf("Sub2 edit created image login: %+v %v", next, err)
 	}
 }

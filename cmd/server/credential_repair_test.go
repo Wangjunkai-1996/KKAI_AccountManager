@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -137,6 +139,63 @@ func TestHistoryCredentialPatchValidationAndSecrets(t *testing.T) {
 	check, _ := f.store.ClaimCredentialRepair(context.Background(), time.Now())
 	if check == nil {
 		t.Fatal("request returned without durable continuation")
+	}
+}
+
+func TestImageDirectCredentialPatchUsesOnlySelectedService(t *testing.T) {
+	ctx := context.Background()
+	history, err := store.Open(filepath.Join(t.TempDir(), "accounts.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { history.Close() })
+	if err = history.ConfigureImageSupply(ctx, "auth", "image"); err != nil {
+		t.Fatal(err)
+	}
+	const originalPassword = "original-test-password"
+	const newPassword = "corrected-test-password"
+	receipt, _, err := history.SubmitImageLoginRequest(ctx, store.ImageLoginRequest{RequestKey: "image-login-0f0b9862-e5d6-4eca-ae8c-af5f9d700ab5", Email: "repair@example.test", Password: originalPassword})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHistory, oldRecovery, oldImage := loginHistory, accountRecoveryService, accountImageSupplyService
+	loginHistory, accountRecoveryService, accountImageSupplyService = history, nil, nil
+	t.Cleanup(func() {
+		loginHistory, accountRecoveryService, accountImageSupplyService = oldHistory, oldRecovery, oldImage
+	})
+	url := "/api/history/" + strconv.FormatInt(receipt.AccountID, 10) + "/credentials"
+	patch := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPatch, url, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handleHistoryDelete()(w, r)
+		if strings.Contains(w.Body.String(), newPassword) {
+			t.Fatal("response contains submitted password")
+		}
+		return w
+	}
+	loginFields := `"expected_image_operation_id":"` + receipt.OperationID + `","expected_image_revision":` + strconv.FormatInt(receipt.ControlRevision, 10)
+	imagePatch := `{"password":"` + newPassword + `","continuation_target":"image",` + loginFields + `}`
+	if w := patch(imagePatch); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing image service: %d %s", w.Code, w.Body)
+	}
+	if w := patch(`{"password":"` + originalPassword + `","continuation_target":"none"}`); w.Code != http.StatusOK {
+		t.Fatalf("save only required a worker: %d %s", w.Code, w.Body)
+	}
+	accountImageSupplyService = &imageSupplyService{store: history, client: &imageSupplyClient{}, ctx: ctx,
+		login: func(context.Context, string, string, string, string, string) (*login.WebImageCredentials, error) {
+			t.Fatal("request should only enqueue a login")
+			return nil, nil
+		}}
+	if w := patch(`{"password":"` + newPassword + `","continuation_target":"image","auto_continue":true,` + loginFields + `}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("conflicting target accepted: %d %s", w.Code, w.Body)
+	}
+	if w := patch(imagePatch); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"image_queued"`) {
+		t.Fatalf("missing Sub2 blocked image repair: %d %s", w.Code, w.Body)
+	}
+	if w := patch(imagePatch); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"version_changed"`) {
+		t.Fatalf("stale image repair was not fenced: %d %s", w.Code, w.Body)
 	}
 }
 

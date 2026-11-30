@@ -108,8 +108,8 @@ func imageTaskReason(reason string) *string {
 	switch reason {
 	case "":
 		return nil
-	case "account_busy", "account_missing", "account_unavailable", "account_deleted", "account_deactivated", "auth_page_timeout", "auth_page_timeout_exhausted",
-		"binding_conflict", "browser_runtime_permission", "challenge", "cloudflare", "cloudflare_challenge", "credentials_missing", "credentials_incomplete", "credentials_rejected",
+	case "account_busy", "account_missing", "account_unavailable", "account_deleted", "account_deactivated", "deleted_or_deactivated", "auth_page_timeout", "auth_page_timeout_exhausted",
+		"binding_conflict", "browser_runtime_permission", "challenge", "cloudflare", "cloudflare_challenge", "credentials_missing", "credentials_changed", "credentials_incomplete", "credentials_rejected",
 		"egress_unavailable", "email_verification_required", "identity_mismatch", "incorrect_password", "integration_auth",
 		"interrupted", "invalid_client", "invalid_grant", "invalid_mfa", "invalid_otp", "invalid_password", "invalid_payload", "invalid_totp",
 		"login_failed", "login_required", "network_error", "official_terminal_unconfirmed", "operation_conflict", "unknown_error", "paid_plan",
@@ -208,7 +208,7 @@ func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask
 				outcome := "superseded_unconfirmed"
 				// An accepted replacement can coexist with the previously
 				// installed credentials while its own validation is pending.
-				if task.DesiredState == "active" && row.ActiveRevision == task.ManagedRevision &&
+				if b.EnrollmentSource != ImageSourceDirect && task.DesiredState == "active" && row.ActiveRevision == task.ManagedRevision &&
 					row.DesiredState == "active" && (row.State == "draining" || row.State == "pending_validation" || row.State == "review_required") &&
 					row.WorkspaceID != nil && row.PlanType != nil && imageInstalledIdentity(b, *row) {
 					outcome = "installed"
@@ -284,6 +284,11 @@ func imageInstalledIdentity(binding imageBinding, row ImageRemoteAccount) bool {
 	if row.PlanType != nil && strings.ToLower(strings.TrimSpace(*row.PlanType)) != "free" {
 		return false
 	}
+	if binding.EnrollmentSource == ImageSourceDirect && (row.PlanType == nil || row.WorkspaceID == nil ||
+		row.QuotaRemaining == nil || *row.QuotaRemaining < 0 || row.State == "ready" && *row.QuotaRemaining == 0) {
+		return false
+	}
+
 	return row.QuotaRemaining == nil || *row.QuotaRemaining >= 0 && (row.State != "ready" || *row.QuotaRemaining > 0)
 }
 

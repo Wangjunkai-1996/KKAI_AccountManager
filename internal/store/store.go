@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -153,8 +155,9 @@ type Sub2Import struct {
 }
 
 type Store struct {
-	db   *sql.DB
-	aead cipher.AEAD
+	db                  *sql.DB
+	aead                cipher.AEAD
+	imageRequestHMACKey []byte
 
 	activeMu sync.Mutex
 	active   map[string]struct{}
@@ -201,7 +204,9 @@ func Open(dbPath, keyPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("configure sqlite: %w", err)
 	}
-	s := &Store{db: db, aead: aead, active: make(map[string]struct{})}
+	digest := hmac.New(sha256.New, key)
+	digest.Write([]byte("kkai-auth:image-login-request:v1"))
+	s := &Store{db: db, aead: aead, active: make(map[string]struct{}), imageRequestHMACKey: digest.Sum(nil)}
 	if err = s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -611,33 +616,21 @@ func (s *Store) UpsertCredentials(ctx context.Context, credentials Credentials) 
 	if credentials.Email == "" || credentials.Password == "" {
 		return Account{}, errors.New("email and password are required")
 	}
-	password, err := s.seal(credentials.Password)
+	release, err := s.acquireCredentialEmail(credentials.Email)
 	if err != nil {
 		return Account{}, err
 	}
-	totp, err := s.seal(credentials.TOTPSecret)
+	defer release()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Account{}, err
 	}
-	proxy, err := s.seal(credentials.Proxy)
-	if err != nil {
+	defer tx.Rollback()
+	if err = s.saveLoginCredentialsTx(ctx, tx, credentials); err != nil {
 		return Account{}, err
 	}
-	now := time.Now().Unix()
-	result, err := s.db.ExecContext(ctx, `INSERT INTO accounts(email,password_cipher,totp_cipher,proxy_cipher,created_at,updated_at) VALUES(?,?,?,?,?,?)
-ON CONFLICT(email) DO UPDATE SET password_cipher=excluded.password_cipher, totp_cipher=excluded.totp_cipher, proxy_cipher=excluded.proxy_cipher, updated_at=excluded.updated_at
-WHERE accounts.status NOT IN ('deleted','deactivated','deleted_or_deactivated','discarded') AND accounts.sub2_policy NOT IN ('official_unavailable','discarded')`, credentials.Email, password, totp, proxy, now, now)
-	if err != nil {
-		return Account{}, fmt.Errorf("save account: %w", err)
-	}
-	if count, err := result.RowsAffected(); err != nil {
+	if err = tx.Commit(); err != nil {
 		return Account{}, err
-	} else if count == 0 {
-		account, err := s.GetAccount(ctx, credentials.Email)
-		if err != nil {
-			return Account{}, err
-		}
-		return Account{}, account.terminalError()
 	}
 	return s.GetAccount(ctx, credentials.Email)
 }
@@ -708,21 +701,6 @@ func (s *Store) BeginAttempt(ctx context.Context, credentials Credentials) (Acco
 // beginAttemptLocked is shared with recovery, whose lease already owns the
 // per-email lock for the entire remote recovery operation.
 func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials, release func()) (Account, Attempt, error) {
-	password, err := s.seal(credentials.Password)
-	if err != nil {
-		release()
-		return Account{}, Attempt{}, err
-	}
-	totp, err := s.seal(credentials.TOTPSecret)
-	if err != nil {
-		release()
-		return Account{}, Attempt{}, err
-	}
-	proxy, err := s.seal(credentials.Proxy)
-	if err != nil {
-		release()
-		return Account{}, Attempt{}, err
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		release()
@@ -749,7 +727,7 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 		return Account{}, Attempt{}, ErrAccountNotFound
 	}
 	now := time.Now().Unix()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO accounts(email,password_cipher,totp_cipher,proxy_cipher,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET password_cipher=excluded.password_cipher,totp_cipher=excluded.totp_cipher,proxy_cipher=excluded.proxy_cipher,updated_at=excluded.updated_at`, credentials.Email, password, totp, proxy, now, now); err != nil {
+	if err = s.saveLoginCredentialsTx(ctx, tx, credentials); err != nil {
 		release()
 		return Account{}, Attempt{}, err
 	}

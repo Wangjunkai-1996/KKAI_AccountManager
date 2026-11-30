@@ -1,0 +1,549 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func directImageStore(t *testing.T) (*Store, context.Context, string) {
+	t.Helper()
+	s, dir := testStore(t)
+	ctx := context.Background()
+	if err := s.ConfigureImageSupply(ctx, "auth", "image"); err != nil {
+		t.Fatal(err)
+	}
+	return s, ctx, dir
+}
+
+func directImageRequest(n int) ImageLoginRequest {
+	return ImageLoginRequest{RequestKey: fmt.Sprintf("image-login-4366314c-635f-4c4c-a2b3-%012x", n),
+		Email: "personal@example.test", Password: "fixture-password"}
+}
+
+func admitDirectImage(t *testing.T, s *Store, ctx context.Context, req ImageLoginRequest) ImageLoginReceipt {
+	t.Helper()
+	receipt, replayed, err := s.SubmitImageLoginRequest(ctx, req)
+	if err != nil || replayed || receipt.Disposition != "accepted" || receipt.EnrollmentSource != ImageSourceDirect {
+		t.Fatalf("direct admission = %+v replayed=%v err=%v", receipt, replayed, err)
+	}
+	return receipt
+}
+
+func directImageQuery(t *testing.T, s *Store, ctx context.Context, keys ...string) []ImageLoginQueryItem {
+	t.Helper()
+	query, err := s.QueryImageLoginRequests(ctx, keys)
+	if err != nil || !query.Success || len(query.Items) != len(keys) {
+		t.Fatalf("query = %+v err=%v", query, err)
+	}
+	return query.Items
+}
+
+func directImageClaim(t *testing.T, s *Store, ctx context.Context, lane string) ImageTask {
+	t.Helper()
+	task, err := s.ClaimImageTask(ctx, lane)
+	if err != nil || task == nil {
+		t.Fatalf("%s task = %+v err=%v", lane, task, err)
+	}
+	return *task
+}
+
+func directImageInstall(t *testing.T, s *Store, ctx context.Context, r ImageLoginReceipt) ImageRemoteAccount {
+	t.Helper()
+	login := directImageClaim(t, s, ctx, "login")
+	if err := s.SaveImageLoginResult(ctx, login, ImageCredentials{AccessToken: "fixture-web-at", RefreshToken: "fixture-web-rt", ExpectedEmail: *r.Email}); err != nil {
+		t.Fatal(err)
+	}
+	control := directImageClaim(t, s, ctx, "control")
+	if err := s.MarkImageTaskSent(ctx, control); err != nil {
+		t.Fatal(err)
+	}
+	quota := 4
+	row := ImageRemoteAccount{SourceInstance: "auth", AccountID: r.AccountID, OperationID: control.OperationID, DesiredState: "active",
+		State: "ready", AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision, CredentialRevision: 1,
+		WebUserID: strptr("web-user"), WorkspaceID: strptr("personal-workspace"), PlanType: strptr("free"), QuotaRemaining: &quota}
+	if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+func TestImageBatchLoginConcurrentReceipts(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	type result struct {
+		r        ImageLoginReceipt
+		replayed bool
+		err      error
+	}
+	start, done := make(chan struct{}), make(chan result, 3)
+	for _, n := range []int{1, 1, 2} {
+		go func(n int) {
+			<-start
+			r, replayed, err := s.SubmitImageLoginRequest(ctx, directImageRequest(n))
+			if errors.Is(err, ErrAccountBusy) {
+				// A losing new write can re-check the same key immediately after the winner, below.
+				done <- result{r: ImageLoginReceipt{RequestKey: directImageRequest(n).RequestKey}, err: err}
+				return
+			}
+			done <- result{r, replayed, err}
+		}(n)
+	}
+	close(start)
+	got := []result{<-done, <-done, <-done}
+	var operation string
+	accepted := 0
+	for _, g := range got {
+		if errors.Is(g.err, ErrAccountBusy) {
+			req := directImageRequest(1)
+			if g.r.RequestKey == directImageRequest(2).RequestKey {
+				req = directImageRequest(2)
+			}
+			g.r, g.replayed, g.err = s.SubmitImageLoginRequest(ctx, req)
+		}
+		if g.err != nil || g.r.OperationID == "" {
+			t.Fatalf("submission %+v", g)
+		}
+		if operation != "" && g.r.OperationID != operation {
+			t.Fatalf("duplicate intent %+v", g.r)
+		}
+		operation = g.r.OperationID
+		if !g.replayed && g.r.Disposition == "accepted" {
+			accepted++
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("accepted %d operations", accepted)
+	}
+	keys := []string{directImageRequest(2).RequestKey, directImageRequest(3).RequestKey, directImageRequest(1).RequestKey}
+	items := directImageQuery(t, s, ctx, keys...)
+	for i, item := range items {
+		if item.RequestKey != keys[i] || item.Found != (i != 1) || item.Found && item.Receipt.OperationID != operation {
+			t.Fatalf("query item %d = %+v", i, item)
+		}
+	}
+}
+
+func TestImageBatchLoginExistingBindingControls(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	first := admitDirectImage(t, s, ctx, directImageRequest(1))
+	lease, err := s.AcquireAccountRecovery(ctx, first.AccountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, replayed, err := s.SubmitImageLoginRequest(ctx, directImageRequest(2))
+	lease.Release()
+	if err != nil || replayed || q.Disposition != "already_running" || q.OperationID != first.OperationID {
+		t.Fatalf("association tried to get worker lease: %+v replay=%v err=%v", q, replayed, err)
+	}
+	directImageInstall(t, s, ctx, first)
+	q, replayed, err = s.SubmitImageLoginRequest(ctx, directImageRequest(3))
+	if err != nil || replayed || q.Disposition != "already_bound" || q.OperationOutcome != "installed" {
+		t.Fatalf("healthy association: %+v replay=%v err=%v", q, replayed, err)
+	}
+	_, _, err = s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "pause-image", AccountID: first.AccountID, Action: "pause", ExpectedRevision: q.ControlRevision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.SubmitImageLoginRequest(ctx, directImageRequest(4)); !errors.Is(err, ErrImageConflict) {
+		t.Fatalf("paused binding submission: %v", err)
+	}
+	if err = s.DeleteAccountByID(ctx, first.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	history := directImageQuery(t, s, ctx, first.RequestKey)[0].Receipt
+	if history.Email != nil || history.OperationOutcome != "installed" || history.Relation != "superseded" {
+		t.Fatalf("deleted account history %+v", history)
+	}
+}
+
+func TestImageBatchLoginCredentialConflict(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	req := directImageRequest(1)
+	a, err := s.UpsertCredentials(ctx, Credentials{Email: req.Email, Password: req.Password, TOTPSecret: "JBSWY3DPEHPK3PXP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := req
+	wrong.Password += " wrong"
+	if _, _, err = s.SubmitImageLoginRequest(ctx, wrong); !errors.Is(err, ErrImageCredentialsReview) {
+		t.Fatalf("different password: %v", err)
+	}
+	wrong = req
+	wrong.TOTPSecret = "KRSXG5DSNFXGOIDB"
+	if _, _, err = s.SubmitImageLoginRequest(ctx, wrong); !errors.Is(err, ErrImageCredentialsReview) {
+		t.Fatalf("different totp: %v", err)
+	}
+	r := admitDirectImage(t, s, ctx, req)
+	if r.AccountID != a.ID {
+		t.Fatalf("changed identity %+v", r)
+	}
+	if _, _, err = s.SubmitImageLoginRequest(ctx, wrong); !errors.Is(err, ErrImageRequestConflict) {
+		t.Fatalf("same key, other input: %v", err)
+	}
+	creds, err := s.GetCredentialsByID(ctx, a.ID)
+	if err != nil || creds.TOTPSecret != "JBSWY3DPEHPK3PXP" || creds.Password != req.Password {
+		t.Fatal("first submission rewrote stored login data")
+	}
+	input := directImageClaim(t, s, ctx, "login")
+	if input.InputCredentialRevision != 1 {
+		t.Fatalf("same input advanced revision: %+v", input)
+	}
+}
+
+func TestImageDirectInputRevisionAndOrdinaryObservation(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	req := directImageRequest(1)
+	r := admitDirectImage(t, s, ctx, req)
+	directImageInstall(t, s, ctx, r)
+	account, attempt, err := s.BeginAttempt(ctx, Credentials{Email: req.Email, Password: req.Password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attempt.Release()
+	if err = s.FinishAttempt(ctx, attempt.ID, true, &Result{PlanType: "team", ChatGPTAccountID: "unrelated-workspace", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	attempt.Release()
+	history := directImageQuery(t, s, ctx, r.RequestKey)[0].Receipt
+	if history.Relation != "current" || history.BindingState == nil || *history.BindingState != "ready" {
+		t.Fatalf("ordinary observation changed direct binding: %+v", history)
+	}
+	_, _, err = s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "pause-before-replace", AccountID: r.AccountID, Action: "pause",
+		ExpectedRevision: history.ControlRevision, ExpectedSourceVersion: attempt.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := directImageClaim(t, s, ctx, "control")
+	if err = s.MarkImageTaskSent(ctx, control); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReconcileImageAccount(ctx, "image", ImageRemoteAccount{SourceInstance: "auth", AccountID: r.AccountID, OperationID: control.OperationID,
+		DesiredState: "paused", State: "paused", AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision, CredentialRevision: 1, WebUserID: strptr("web-user")}); err != nil {
+		t.Fatal(err)
+	}
+	row := imageSupplyBindingRow(t, s, ctx, account.ID)
+	_, _, err = s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "resume-before-replace", AccountID: r.AccountID, Action: "resume",
+		ExpectedRevision: row.ImageSupply.Revision, ExpectedSourceVersion: attempt.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := directImageClaim(t, s, ctx, "login")
+	if old.InputCredentialRevision != 1 {
+		t.Fatalf("same credential advanced version: %+v", old)
+	}
+	changed := "changed-password"
+	if _, err = s.PatchAccountCredentials(ctx, r.AccountID, CredentialPatch{Password: &changed, ContinuationTarget: "none"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SaveImageLoginResult(ctx, old, ImageCredentials{AccessToken: "stale-at", RefreshToken: "stale-rt", ExpectedEmail: req.Email}); !errors.Is(err, ErrImageStale) {
+		t.Fatalf("stale worker write: %v", err)
+	}
+	if next, err := s.ClaimImageTask(ctx, "login"); err != nil || next != nil {
+		t.Fatalf("old inputs became dispatchable: %+v %v", next, err)
+	}
+}
+
+func TestImageDirectConfirmedWorkspacePlanConflict(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	req := directImageRequest(1)
+	r := admitDirectImage(t, s, ctx, req)
+	directImageInstall(t, s, ctx, r)
+	for i := 0; i < 2; i++ {
+		_, attempt, err := s.BeginAttempt(ctx, Credentials{Email: req.Email, Password: req.Password})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = s.FinishAttempt(ctx, attempt.ID, true, &Result{PlanType: "plus", ChatGPTAccountID: "personal-workspace", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil)
+		attempt.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	pause := directImageClaim(t, s, ctx, "control")
+	if pause.ManagedRevision != r.ManagedRevision+1 || pause.DesiredState != "paused" || pause.Reason != "plan_unconfirmed" ||
+		pause.EnrollmentSource != ImageSourceDirect || pause.Credentials != nil {
+		t.Fatalf("wrong same-workspace plan pause: %+v", pause)
+	}
+	if task, err := s.ClaimImageTask(ctx, "login"); err != nil || task != nil {
+		t.Fatalf("plan conflict issued another login: %+v %v", task, err)
+	}
+}
+
+func TestImageDirectReauthorizationDeduplicates(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	r := admitDirectImage(t, s, ctx, directImageRequest(1))
+	row := directImageInstall(t, s, ctx, r)
+	code := 401
+	row.State = "reauth_required"
+	row.Observation = &ImageObservation{ID: "auth-observation", Kind: "auth_invalid", Stage: "plan", Code: "upstream_401", SourceEndpoint: strptr("web_accounts"), ObservedWebUserID: row.WebUserID,
+		HTTPStatus: &code, ManagedRevision: row.ActiveRevision, CredentialRevision: row.CredentialRevision, CheckedAt: time.Now()}
+	for i := 0; i < 2; i++ {
+		if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.SetImageSupplyEnabled(ctx, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	task := directImageClaim(t, s, ctx, "login")
+	if task.Reason != "reauthorize" || task.SourceVersion != 0 || !task.Automatic || task.ManagedRevision != r.ManagedRevision+1 {
+		t.Fatalf("wrong deduplicated recovery: %+v", task)
+	}
+	if task, err := s.ClaimImageTask(ctx, "login"); err != nil || task != nil {
+		t.Fatalf("duplicate recovery: %+v %v", task, err)
+	}
+}
+
+func TestImageBatchLoginPauseAndTrialBoundaries(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	req := directImageRequest(1)
+	account, attempt, err := s.BeginAttempt(ctx, Credentials{Email: req.Email, Password: req.Password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishAttempt(ctx, attempt.ID, true, &Result{PlanType: "free", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	attempt.Release()
+	row := imageSupplyBindingRow(t, s, ctx, account.ID)
+	if row.ImageSupply.CurrentTask == nil || !row.ImageSupply.CurrentTask.Automatic {
+		t.Fatalf("missing dormant auto work: %+v", row.ImageSupply)
+	}
+	first, _, err := s.SubmitImageLoginRequest(ctx, req)
+	if err != nil || first.Disposition != "already_running" || first.EnrollmentSource != imageSourceAuthFree {
+		t.Fatalf("manual continuation %+v %v", first, err)
+	}
+	task := directImageClaim(t, s, ctx, "login")
+	if task.Automatic || task.BreakerTrial || task.OperationID != first.OperationID {
+		t.Fatalf("manual continuation replaced its task or gained diagnostic permission: %+v", task)
+	}
+	opened := time.Now().Add(-time.Minute).UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	cfg.BreakerWindow, cfg.BreakerOpened, cfg.BreakerReason, cfg.BreakerAccounts = &opened, &opened, "invalid_client", []int64{1, 2, 3}
+	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.SubmitImageLoginRequest(ctx, directImageRequest(2)); !errors.Is(err, ErrImagePaused) {
+		t.Fatalf("batch bypassed breaker: %v", err)
+	}
+	if _, replayed, err := s.SubmitImageLoginRequest(ctx, req); err != nil || !replayed {
+		t.Fatalf("breaker blocks old read: %v", err)
+	}
+	if err = s.SettleImageTask(ctx, task, "review_required", "invalid_client", nil); err != nil {
+		t.Fatal(err)
+	}
+	row = imageSupplyBindingRow(t, s, ctx, account.ID)
+	if _, _, err = s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "explicit-single-diagnosis", AccountID: account.ID, Action: "retry", ExpectedRevision: row.ImageSupply.Revision, ExpectedSourceVersion: row.SourceVersion}); err != nil {
+		t.Fatal(err)
+	}
+	trial := directImageClaim(t, s, ctx, "login")
+	if !trial.BreakerTrial || trial.OperationID == first.OperationID {
+		t.Fatalf("invalid explicit diagnosis %+v", trial)
+	}
+	if err = s.SaveImageLoginResult(ctx, trial, ImageCredentials{AccessToken: "fixture-trial-at", RefreshToken: "fixture-trial-rt", ExpectedEmail: req.Email}); err != nil {
+		t.Fatal(err)
+	}
+	control := directImageClaim(t, s, ctx, "control")
+	if err = s.MarkImageTaskSent(ctx, control); err != nil {
+		t.Fatal(err)
+	}
+	result := ImageRemoteAccount{SourceInstance: "auth", AccountID: account.ID, OperationID: control.OperationID, DesiredState: "active", State: "ready",
+		AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision, CredentialRevision: 1, WebUserID: strptr("fixture-user")}
+	if err = s.ReconcileImageAccount(ctx, "image", result); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = s.imageSettings(ctx, s.db)
+	if err != nil || cfg.BreakerOpened != nil {
+		t.Fatalf("verified diagnosis failed to clear breaker: %+v %v", cfg, err)
+	}
+}
+
+func TestImageDirectMigrationAndLegacyTasks(t *testing.T) {
+	s, ctx, dir := directImageStore(t)
+	account, attempt, err := s.BeginAttempt(ctx, Credentials{Email: "legacy@example.test", Password: "legacy-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishAttempt(ctx, attempt.ID, true, &Result{PlanType: "free", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	attempt.Release()
+	// Strip the new schema from a separate fixture to simulate a real older install.
+	for _, sql := range []string{
+		"DROP TRIGGER legacy_login_credentials_revision",
+		"ALTER TABLE accounts DROP COLUMN login_credentials_revision",
+		"ALTER TABLE image_bindings DROP COLUMN enrollment_source",
+		"ALTER TABLE image_tasks DROP COLUMN enrollment_source",
+		"ALTER TABLE image_tasks DROP COLUMN input_credential_revision",
+		"ALTER TABLE image_tasks DROP COLUMN breaker_trial",
+		"ALTER TABLE account_credential_repairs DROP COLUMN continuation_target",
+		"ALTER TABLE account_credential_repairs DROP COLUMN image_task_id",
+	} {
+		if _, err = s.db.Exec(sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	for i := 0; i < 2; i++ {
+		s, err = Open(filepath.Join(dir, "accounts.db"), filepath.Join(dir, "secret.key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rev int64
+		var trial bool
+		if err = s.db.QueryRow("SELECT login_credentials_revision FROM accounts WHERE id=?", account.ID).Scan(&rev); err != nil || rev != 1 {
+			t.Fatalf("migration run %d version=%d err=%v", i, rev, err)
+		}
+		if err = s.db.QueryRow("SELECT breaker_trial FROM image_tasks WHERE operation_id IS NOT NULL").Scan(&trial); err != nil || trial {
+			t.Fatalf("migration run %d implicit trial=%v err=%v", i, trial, err)
+		}
+		if i == 0 {
+			s.Close()
+		}
+	}
+	defer s.Close()
+	if _, err = s.SetImageSupplyEnabled(ctx, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	task := directImageClaim(t, s, ctx, "login")
+	if task.EnrollmentSource != imageSourceAuthFree || task.InputCredentialRevision != 0 {
+		t.Fatalf("legacy task changed semantics %+v", task)
+	}
+	if err = s.MarkImageLoginStarted(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec("UPDATE image_tasks SET breaker_trial=2 WHERE id=?", task.ID); err == nil {
+		t.Fatal("migration accepted invalid diagnostic flag")
+	}
+}
+
+func TestImageDirectOverviewAndReceiptHistory(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	firstReq := directImageRequest(1)
+	first := admitDirectImage(t, s, ctx, firstReq)
+	remote := directImageInstall(t, s, ctx, first)
+	remote.State, remote.QuotaRemaining = "quota_wait", new(int)
+	if err := s.ReconcileImageAccount(ctx, "image", remote); err != nil {
+		t.Fatal(err)
+	}
+	secondReq := directImageRequest(2)
+	secondReq.Email = "other@example.test"
+	second := admitDirectImage(t, s, ctx, secondReq)
+	directImageInstall(t, s, ctx, second)
+	account, attempt, err := s.BeginAttempt(ctx, Credentials{Email: firstReq.Email, Password: firstReq.Password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(time.Hour).Unix()
+	if err = s.FinishAttempt(ctx, attempt.ID, true, &Result{PlanType: "free", AccessTokenExpiresAt: &expires, ChatGPTAccountID: "personal-workspace", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	attempt.Release()
+	list, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{})
+	if err != nil || list.Overview.BindingsDirectImage != 2 || list.Overview.FreeCoveredDirectImage != 1 || list.Overview.FreeCovered != 1 || list.Overview.FreeAvailable != 1 || list.Overview.FreeReady != 0 {
+		t.Fatalf("whole-pool vs Free intersection: %+v %v", list.Overview, err)
+	}
+	old := directImageQuery(t, s, ctx, first.RequestKey)[0].Receipt
+	paused, _, err := s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "direct-history-pause", AccountID: account.ID, Action: "pause", ExpectedRevision: old.ControlRevision, ExpectedSourceVersion: attempt.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := directImageQuery(t, s, ctx, first.RequestKey)[0].Receipt
+	if pending.OperationOutcome != "installed" || pending.Relation != "superseded" || *pending.SupersededByOperationID != paused.OperationID ||
+		*pending.BindingOperationID != first.OperationID || *pending.QuotaRemaining != 0 || pending.BindingManagedRevision <= pending.AcceptedRevision {
+		t.Fatalf("historical installation mixed with new pause: %+v", pending)
+	}
+}
+
+func TestImageBatchLoginRetryPreconditions(t *testing.T) {
+	s, ctx, dir := directImageStore(t)
+	firstReq := directImageRequest(1)
+	first := admitDirectImage(t, s, ctx, firstReq)
+	task := directImageClaim(t, s, ctx, "login")
+	if err := s.SettleImageTask(ctx, task, "review_required", "network_error", nil); err != nil {
+		t.Fatal(err)
+	}
+	failed := directImageQuery(t, s, ctx, first.RequestKey)[0].Receipt
+	if !failed.RetryAllowed || *failed.TaskReason != "network_error" || *failed.TaskPhase != "login" || failed.BindingOperationID != nil {
+		t.Fatalf("login diagnosis missing: %+v", failed)
+	}
+	req := directImageRequest(2)
+	req.ExpectedOperationID, req.ExpectedRevision = &failed.OperationID, &failed.ControlRevision
+	next := admitDirectImage(t, s, ctx, req)
+	if next.OperationID == first.OperationID || next.ManagedRevision != first.ManagedRevision+1 {
+		t.Fatalf("new retry %+v", next)
+	}
+	stale := req
+	stale.RequestKey = directImageRequest(3).RequestKey
+	if current, _, err := s.SubmitImageLoginRequest(ctx, stale); !errors.Is(err, ErrImageStale) || current.OperationID != next.OperationID {
+		t.Fatalf("stale retry %+v %v", current, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(dir, "accounts.db"), filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if again, replayed, err := s.SubmitImageLoginRequest(ctx, req); err != nil || !replayed || again.OperationID != next.OperationID {
+		t.Fatalf("persisted retry %+v %v %v", again, replayed, err)
+	}
+	old := directImageQuery(t, s, ctx, firstReq.RequestKey)[0].Receipt
+	if old.Relation != "superseded" || old.RetryAllowed || *old.TaskReason != "network_error" {
+		t.Fatalf("old retry diagnosis lost %+v", old)
+	}
+}
+
+func TestImageDirectRollbackCredentialRevision(t *testing.T) {
+	s, ctx, dir := directImageStore(t)
+	r := admitDirectImage(t, s, ctx, directImageRequest(1))
+	task := directImageClaim(t, s, ctx, "login")
+	if err := s.SaveImageLoginResult(ctx, task, ImageCredentials{AccessToken: "old-at", RefreshToken: "old-rt", ExpectedEmail: *r.Email}); err != nil {
+		t.Fatal(err)
+	}
+	control := directImageClaim(t, s, ctx, "control")
+	cipher, err := s.seal("rollback-edited")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The old writer does not mention login_credentials_revision.
+	if _, err = s.db.Exec("UPDATE accounts SET password_cipher=? WHERE id=?", cipher, r.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.MarkImageTaskSent(ctx, control); !errors.Is(err, ErrImageStale) {
+		t.Fatalf("rollback let old inputs dispatch: %v", err)
+	}
+	s.Close()
+	s, err = Open(filepath.Join(dir, "accounts.db"), filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var revision int64
+	if err = s.db.QueryRow("SELECT login_credentials_revision FROM accounts WHERE id=?", r.AccountID).Scan(&revision); err != nil || revision != 2 {
+		t.Fatalf("reopened rollback revision=%d err=%v", revision, err)
+	}
+	if next, err := s.ClaimImageTask(ctx, "control"); err != nil || next != nil {
+		t.Fatalf("rollback checkpoint republished: %+v %v", next, err)
+	}
+	failure := directImageQuery(t, s, ctx, r.RequestKey)[0].Receipt
+	if *failure.TaskReason != "credentials_changed" || !failure.RetryAllowed {
+		t.Fatalf("rollback diagnostics %+v", failure)
+	}
+}

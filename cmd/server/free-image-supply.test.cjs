@@ -83,10 +83,14 @@ window.imageSupplyQuota = {
 const timers = new Map(); let nextTimer = 0;
 const storage = new Map();
 const requests = [];
+const repairs = [];
+window.imageBatchHost = {edit: (...args) => repairs.push(args)};
 let settings = {enabled: false, revision: 1, configured: true, paused_reason: null, last_reconciled_at: null};
 let listRows = [];
 const overview = {free_available: 63, free_ready: 6, free_unbound: 57, free_bound_other: 0, backfill: 28, first_free: 6, unknown: 23,
-    needs_credentials: 0, unconfigured: 0, bindings: 6, ready: 6, generated_images: 432, quota_remaining: 133, quota_unknown: 0, quota_total: 150, quota_total_unknown: 0};
+    needs_credentials: 0, unconfigured: 0, bindings: 6, ready: 6, generated_images: 432, quota_remaining: 133, quota_unknown: 0, quota_total: 150, quota_total_unknown: 0,
+    free_ready_auth_free: 2, free_ready_direct_image: 2, bindings_auth_free: 2, bindings_direct_image: 4,
+    free_covered: 5, free_covered_auth_free: 2, free_covered_direct_image: 3};
 let failActions = true;
 let actionHistory = null;
 let rejectOrigin = false;
@@ -156,7 +160,24 @@ async function main() {
     const [host] = await showRows([row]);
     assert.match(host.textContent, /剩余额度 0/);
     assert.ok(!host.textContent.includes('<redacted>'));
-    const retry = host.querySelectorAll('[data-image-supply-action]')[0];
+    const [direct] = await showRows([{...row, source_version: 0, image_supply: {...row.image_supply, enrollment_source: 'direct_image'}}]);
+    assert.match(direct.textContent, /生图直登 · 尚未进行 Codex 登录/);
+    assert.match(supply('OverviewCount').textContent, /普通 Free 供应 2 · 生图直登 4.*普通 Free 候选覆盖 5 \/ 63（普通供应 2 · 生图直登 3）/);
+    assert.match(supply('PageInfo').textContent, /1 个账号/);
+    const operationID = '2cab2ca2-36f5-4046-8386-cd091759197a';
+    const editSource = {...row, source_version: 0, image_supply: {...row.image_supply, enrollment_source: 'direct_image', state: 'review_required',
+        current_task: {state: 'review_required', required_action: 'edit_credentials', operation_id: operationID}}, image_actions: []};
+    const [repairable] = await showRows([editSource]);
+    const edit = repairable.querySelectorAll('[data-image-supply-action]')[0];
+    await edit.emit('click');
+    assert.equal(edit.textContent, '更新登录资料');
+    assert.equal(repairs[0][0].operation_id, operationID);
+    assert.equal(repairs[0][0].control_revision, 4);
+    assert.equal(repairs[0][2], 'image');
+    const [unconfirmedRepair] = await showRows([{...editSource, image_supply: {...editSource.image_supply, stale: true}}]);
+    assert.equal(unconfirmedRepair.querySelectorAll('[data-image-supply-action]').length, 0);
+    await showRows([row]);
+    const retry = supply('Rows').children[0].querySelectorAll('[data-image-supply-action]')[0];
     assert.equal(retry.disabled, false);
     await retry.emit('click'); await tick();
     assert.equal(requests.filter(item => item.url === '/api/image-supply/actions').length, 1);
@@ -259,7 +280,7 @@ async function main() {
     overview.quota_total_unknown = 1;
     await document.getElementById('freeRefresh').emit('click'); await tick();
     assert.equal(supply('TotalLimit').textContent, '');
-    assert.match(supply('OverviewCount').textContent, /已接入 6 个账号/);
+    assert.match(supply('OverviewCount').textContent, /生图池全部账号 6 个/);
     assert.equal(supply('DirectoryTabs').hidden, false);
     await supply('UnboundTab').emit('click');
     assert.equal(supply('Pending').hidden, false);

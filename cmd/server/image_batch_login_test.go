@@ -1,0 +1,498 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/login"
+	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
+)
+
+const (
+	imageBatchURL = "/api/image-supply/login-requests"
+	imageTestKey  = "image-login-91928c61-021c-45c4-94f1-f8e350df12a6"
+	imageTestKey2 = "image-login-91928c61-021c-45c4-94f1-f8e350df12a7"
+	imageTestBody = `{"request_key":"` + imageTestKey + `","email":" New@example.test ","password":" fixture-password ","totp_secret":""}`
+)
+
+type batchLoginHTTP struct {
+	admin   *adminAuth
+	handler http.Handler
+	cookie  *http.Cookie
+}
+
+func newBatchLoginHTTP(t *testing.T, s *imageSupplyService) batchLoginHTTP {
+	t.Helper()
+	a := testAdmin(t)
+	ticket, err := a.ticket("session", time.Now().Add(time.Minute).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	registerImageLoginRequests(mux, s)
+	mux.HandleFunc("/api/image-supply/actions", corsMiddleware(s.handleActions))
+	return batchLoginHTTP{a, a.wrap(mux), &http.Cookie{Name: a.cookieName, Value: ticket}}
+}
+
+func (h batchLoginHTTP) call(method, path, body string, modify ...func(*http.Request)) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, h.admin.config.Origin+path, strings.NewReader(body))
+	r.Header.Set("Origin", h.admin.config.Origin)
+	r.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if h.cookie != nil {
+		r.AddCookie(h.cookie)
+	}
+	for _, f := range modify {
+		f(r)
+	}
+	w := httptest.NewRecorder()
+	h.handler.ServeHTTP(w, r)
+	return w
+}
+
+func imageTestQuery(keys ...string) string {
+	raw, _ := json.Marshal(map[string][]string{"request_keys": keys})
+	return string(raw)
+}
+
+func checkBatchResponse(t *testing.T, w *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	if w.Code != status || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("response %d, want %d, body=%s", w.Code, status, w.Body.String())
+	}
+	for _, secret := range []string{"fixture-password", "fixture-web-access", "fixture-web-refresh", "request_hash", "payload_cipher"} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatal("response exposed a private field")
+		}
+	}
+}
+
+func batchQueryReceipt(t *testing.T, h batchLoginHTTP, key string) store.ImageLoginReceipt {
+	t.Helper()
+	w := h.call(http.MethodPost, imageBatchURL+"/query", imageTestQuery(key))
+	checkBatchResponse(t, w, 200)
+	var body struct {
+		Success bool
+		AsOf    time.Time `json:"as_of"`
+		Items   []struct {
+			Found   bool
+			Receipt *store.ImageLoginReceipt
+		}
+	}
+	if json.Unmarshal(w.Body.Bytes(), &body) != nil || !body.Success || body.AsOf.IsZero() || len(body.Items) != 1 || !body.Items[0].Found || body.Items[0].Receipt == nil {
+		t.Fatalf("invalid query result: %s", w.Body.String())
+	}
+	return *body.Items[0].Receipt
+}
+
+func batchAdmit(t *testing.T, h batchLoginHTTP) store.ImageLoginReceipt {
+	t.Helper()
+	w := h.call(http.MethodPost, imageBatchURL, imageTestBody)
+	checkBatchResponse(t, w, 202)
+	var body struct {
+		Success, Replayed bool
+		Receipt           store.ImageLoginReceipt
+	}
+	if json.Unmarshal(w.Body.Bytes(), &body) != nil || !body.Success || body.Replayed || body.Receipt.Disposition != "accepted" || body.Receipt.AccountID <= 0 || body.Receipt.OperationID == "" {
+		t.Fatalf("invalid admission: %s", w.Body.String())
+	}
+	return body.Receipt
+}
+
+func newBatchLoginFixture(t *testing.T, remote http.Handler) (*imageSupplyService, batchLoginHTTP, *atomic.Int32) {
+	t.Helper()
+	history, err := store.Open(filepath.Join(t.TempDir(), "accounts.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = history.Close() })
+	ctx := context.Background()
+	if err = history.ConfigureImageSupply(ctx, "auth-test", "image-test"); err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewServer(remote)
+	t.Cleanup(target.Close)
+	logins := &atomic.Int32{}
+	s := &imageSupplyService{store: history, ctx: ctx, client: &imageSupplyClient{base: target.URL, source: "auth-test", target: "image-test", http: target.Client()},
+		checkProxy: func(context.Context, string) (login.ProxyCheckResult, error) {
+			return login.ProxyCheckResult{Reachable: true}, nil
+		},
+		login: func(_ context.Context, email, password, totp, _, _ string) (*login.WebImageCredentials, error) {
+			logins.Add(1)
+			if email != "new@example.test" || password != " fixture-password " || totp != "" {
+				t.Error("web login received different input")
+			}
+			return &login.WebImageCredentials{AccessToken: "fixture-web-access", RefreshToken: "fixture-web-refresh"}, nil
+		}}
+	return s, newBatchLoginHTTP(t, s), logins
+}
+
+func claimBatchWork(t *testing.T, s *imageSupplyService, lane string) store.ImageTask {
+	t.Helper()
+	task, err := s.store.ClaimImageTask(s.ctx, lane)
+	if err != nil || task == nil {
+		t.Fatalf("claim %s: %v", lane, err)
+	}
+	return *task
+}
+
+type batchTargetCommand struct {
+	OperationID string            `json:"operation_id"`
+	Revision    int64             `json:"managed_revision"`
+	Desired     string            `json:"desired_state"`
+	Reason      string            `json:"reason"`
+	Credentials map[string]string `json:"credentials"`
+}
+
+func decodeBatchTargetCommand(t *testing.T, r *http.Request) batchTargetCommand {
+	t.Helper()
+	var command batchTargetCommand
+	if r.Method != http.MethodPut || !strings.HasPrefix(r.URL.Path, "/internal/accounts/auth-test/") || json.NewDecoder(r.Body).Decode(&command) != nil {
+		t.Error("invalid target command")
+	}
+	return command
+}
+
+func TestImageBatchLoginFreshAccountEndToEnd(t *testing.T) {
+	var snapshot atomic.Pointer[store.ImageRemoteAccount]
+	var writes, reads atomic.Int32
+	var accepted store.ImageLoginReceipt
+	target := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			reads.Add(1)
+			if r.URL.Query().Has("account_id") {
+				_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: snapshot.Load()})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{snapshot.Load()}})
+			}
+			return
+		}
+		writes.Add(1)
+		command := decodeBatchTargetCommand(t, r)
+		if command.OperationID != accepted.OperationID || command.Revision != accepted.ManagedRevision || command.Desired != "active" || command.Reason != "enroll" || len(command.Credentials) != 3 ||
+			command.Credentials["access_token"] != "fixture-web-access" || command.Credentials["refresh_token"] != "fixture-web-refresh" || command.Credentials["expected_email"] != "new@example.test" {
+			t.Error("unexpected target command or credential fields")
+		}
+		pending := &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: accepted.AccountID, OperationID: command.OperationID,
+			AcceptedRevision: command.Revision, DesiredState: "active", State: "pending_validation"}
+		snapshot.Store(pending)
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: pending})
+	})
+	s, h, logins := newBatchLoginFixture(t, target)
+	accepted = batchAdmit(t, h)
+	if accepted.EnrollmentSource != "direct_image" || accepted.OperationOutcome != "unknown" || accepted.TaskState != "queued" {
+		t.Fatalf("admission confused with completion: %+v", accepted)
+	}
+	var queryMethods = []func(store.ImageTask){s.executeLogin, s.executeControl}
+	for i, lane := range []string{"login", "control"} {
+		queryMethods[i](claimBatchWork(t, s, lane))
+	}
+	before := reads.Load()
+	pending := batchQueryReceipt(t, h, imageTestKey)
+	if reads.Load() != before || pending.OperationOutcome != "unknown" || pending.AcceptedRevision != accepted.ManagedRevision || pending.ActiveRevision != 0 {
+		t.Fatalf("query made a network request or marked pending as complete: %+v", pending)
+	}
+	verified := *snapshot.Load()
+	user, workspace, plan, quota, now := "fixture-user", "fixture-personal-workspace", "free", 6, time.Now().UTC()
+	verified.State, verified.ActiveRevision, verified.CredentialRevision = "ready", verified.AcceptedRevision, 1
+	verified.WebUserID, verified.WorkspaceID, verified.PlanType, verified.QuotaRemaining, verified.CheckedAt = &user, &workspace, &plan, &quota, &now
+	snapshot.Store(&verified)
+	s.reconcile()
+	complete := batchQueryReceipt(t, h, imageTestKey)
+	if complete.OperationOutcome != "installed" || complete.TaskState != "done" || complete.ActiveRevision != accepted.ManagedRevision || complete.QuotaRemaining == nil || *complete.QuotaRemaining != quota || logins.Load() != 1 || writes.Load() != 1 {
+		t.Fatalf("unexpected closed loop: %+v (web logins=%d, target writes=%d)", complete, logins.Load(), writes.Load())
+	}
+	attempts, err := s.store.ListAttempts(s.ctx, "new@example.test", 10)
+	if err != nil || len(attempts) != 0 {
+		t.Fatalf("direct login entered the ordinary login workflow: count=%d, err=%v", len(attempts), err)
+	}
+	imports, err := s.store.ListSub2ImportStatuses(s.ctx)
+	if err != nil || len(imports) != 0 {
+		t.Fatalf("direct login entered the Sub2 delivery workflow: count=%d, err=%v", len(imports), err)
+	}
+	w := h.call(http.MethodPost, imageBatchURL, imageTestBody)
+	checkBatchResponse(t, w, 200)
+	if !strings.Contains(w.Body.String(), `"replayed":true`) || !strings.Contains(w.Body.String(), accepted.OperationID) {
+		t.Fatal("replay lost the original operation")
+	}
+}
+
+func TestImageBatchLoginHTTPBoundary(t *testing.T) {
+	s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("HTTP boundary test must only use local storage")
+	}))
+	withoutCookie := h
+	withoutCookie.cookie = nil
+	for _, path := range []string{imageBatchURL, imageBatchURL + "/query"} {
+		checkBatchResponse(t, withoutCookie.call(http.MethodPost, path, `{}`), 401)
+		checkBatchResponse(t, h.call(http.MethodPost, path, `{}`, func(r *http.Request) { r.Header.Set("Origin", "https://other.example.test") }), 403)
+		checkBatchResponse(t, h.call(http.MethodGet, path, ""), 405)
+	}
+	for _, body := range []string{`null`, `[]`, imageTestBody + `{}`, `{"before":"fixture-password"}`,
+		strings.Replace(imageTestBody, `"password":`, `"password":null,"password":`, 1),
+		strings.Replace(imageTestBody, `"totp_secret":""`, `"totp_secret":null`, 1),
+		strings.Replace(imageTestBody, `"totp_secret":""`, `"totp_secret":"", "expected_revision":1`, 1),
+		strings.TrimSuffix(imageTestBody, "}") + `,"expected_operation_id":"91928c61-021c-45c4-94f1-f8e350df12a6","expected_revision":1e0}`} {
+		checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, body), 400)
+	}
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, strings.Repeat(" ", 32<<10)+imageTestBody), 413)
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, imageTestBody, func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") }), 415)
+	for _, body := range []string{`{"request_keys":null}`, `{"request_keys":[]}`, `{"request_keys":[null]}`, imageTestQuery(imageTestKey, imageTestKey)} {
+		checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL+"/query", body), 400)
+	}
+	accepted := batchAdmit(t, h)
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL,
+		strings.Replace(imageTestBody, "fixture-password", "different-password", 1)), 409)
+	s.storageFailed.Store(true)
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, imageTestBody), 200)
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL,
+		strings.ReplaceAll(imageTestBody, imageTestKey, imageTestKey2)), 503)
+	if r := batchQueryReceipt(t, h, imageTestKey); r.OperationID != accepted.OperationID || r.RetryAllowed || r.RequiredAction != "repair_configuration" {
+		t.Fatal("local query lost known request during a system pause")
+	}
+	w := h.call(http.MethodPost, imageBatchURL+"/query", imageTestQuery(imageTestKey2, imageTestKey))
+	checkBatchResponse(t, w, 200)
+	var items struct {
+		Items []struct {
+			Key     string `json:"request_key"`
+			Found   bool
+			Receipt *store.ImageLoginReceipt
+		}
+	}
+	if json.Unmarshal(w.Body.Bytes(), &items) != nil || len(items.Items) != 2 || items.Items[0].Key != imageTestKey2 || items.Items[0].Found || items.Items[0].Receipt != nil ||
+		items.Items[1].Key != imageTestKey || !items.Items[1].Found || items.Items[1].Receipt == nil {
+		t.Fatalf("query did not preserve both absent entry and input ordering: %s", w.Body.String())
+	}
+	if err := s.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL+"/query", imageTestQuery(imageTestKey)), 503)
+}
+
+func TestImageDirectValidationOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		qty  *int
+	}{
+		{"positive", new(int)}, {"zero", new(int)}, {"unknown", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "positive" {
+				*tc.qty = 4
+			}
+			var receipt store.ImageLoginReceipt
+			target := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var snapshot *store.ImageRemoteAccount
+				if r.Method == http.MethodPut {
+					cmd := decodeBatchTargetCommand(t, r)
+					checked, user, workspace, plan := time.Now().UTC(), "fixture-user", "fixture-workspace", "free"
+					snapshot = &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: receipt.AccountID, OperationID: cmd.OperationID,
+						AcceptedRevision: cmd.Revision, ActiveRevision: cmd.Revision, CredentialRevision: 1, State: "ready", DesiredState: "active",
+						WebUserID: &user, WorkspaceID: &workspace, PlanType: &plan, QuotaRemaining: tc.qty, CheckedAt: &checked}
+					switch tc.name {
+					case "zero":
+						snapshot.State = "quota_wait"
+					case "unknown":
+						snapshot.State, snapshot.ActiveRevision, snapshot.CredentialRevision = "review_required", 0, 0
+						snapshot.Observation = &store.ImageObservation{ID: "fixture-unknown", Kind: "review", Stage: "validation", Code: "quota_unknown", ManagedRevision: receipt.ManagedRevision, CheckedAt: checked}
+					}
+				}
+				_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: snapshot})
+			})
+			s, h, _ := newBatchLoginFixture(t, target)
+			receipt = batchAdmit(t, h)
+			s.executeLogin(claimBatchWork(t, s, "login"))
+			s.executeControl(claimBatchWork(t, s, "control"))
+			got := batchQueryReceipt(t, h, imageTestKey)
+			if tc.qty == nil {
+				if got.QuotaRemaining != nil || got.OperationOutcome != "validation_failed" {
+					t.Fatalf("unknown quota was treated as installed: %+v", got)
+				}
+			} else if got.QuotaRemaining == nil || *got.QuotaRemaining != *tc.qty || got.OperationOutcome != "installed" {
+				t.Fatalf("verified quota was not preserved: %+v", got)
+			}
+		})
+	}
+}
+
+func TestImageDirectSupersededUnknownWrite(t *testing.T) {
+	var remote atomic.Pointer[store.ImageRemoteAccount]
+	started, resume := make(chan struct{}), make(chan struct{})
+	var resumeOnce sync.Once
+	resumeWrite := func() { resumeOnce.Do(func() { close(resume) }) }
+	var oldRejected atomic.Bool
+	var accountID int64
+	target := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: remote.Load()})
+			return
+		}
+		cmd := decodeBatchTargetCommand(t, r)
+		if cmd.Desired == "active" {
+			close(started)
+			select {
+			case <-resume:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if row := remote.Load(); row != nil && row.AcceptedRevision > cmd.Revision {
+			oldRejected.Store(true)
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":"stale_revision"}`))
+			return
+		}
+		row := &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: accountID,
+			OperationID: cmd.OperationID, AcceptedRevision: cmd.Revision, ActiveRevision: cmd.Revision,
+			DesiredState: cmd.Desired, State: cmd.Desired}
+		remote.Store(row)
+		_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: row})
+	})
+	s, h, _ := newBatchLoginFixture(t, target)
+	t.Cleanup(resumeWrite)
+	receipt := batchAdmit(t, h)
+	accountID = receipt.AccountID
+	s.executeLogin(claimBatchWork(t, s, "login"))
+	old := claimBatchWork(t, s, "control")
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		s.executeControl(old)
+	}()
+	select {
+	case <-started:
+	case <-time.After(4 * time.Second):
+		t.Fatal("old PUT did not reach its send checkpoint")
+	}
+	request := fmt.Sprintf(`{"request_key":"fixture-pause","account_id":%d,"action":"pause","expected_revision":%d,"expected_source_version":0}`, accountID, receipt.ControlRevision)
+	checkBatchResponse(t, h.call(http.MethodPost, "/api/image-supply/actions", request), 202)
+	if pending := batchQueryReceipt(t, h, imageTestKey); pending.TaskState != "superseded_pending" || pending.OperationOutcome != "unknown" {
+		t.Fatalf("lost the uncertain operation: %+v", pending)
+	}
+	s.executeControl(claimBatchWork(t, s, "control"))
+	resumeWrite()
+	select {
+	case <-returned:
+	case <-time.After(4 * time.Second):
+		t.Fatal("old PUT did not complete")
+	}
+	if !oldRejected.Load() || !s.reconcileSuperseded() {
+		t.Fatal("replacement did not fence off the old PUT")
+	}
+	if got := batchQueryReceipt(t, h, imageTestKey); got.OperationOutcome != "superseded_unconfirmed" || got.Relation != "superseded" || got.BindingState == nil || *got.BindingState != "paused" {
+		t.Fatalf("wrong historical/current split: %+v", got)
+	}
+}
+
+func TestImageDirectPauseDuringValidation(t *testing.T) {
+	var current atomic.Pointer[store.ImageRemoteAccount]
+	var accountID int64
+	target := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: current.Load()})
+			return
+		}
+		cmd := decodeBatchTargetCommand(t, r)
+		row := &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: accountID, OperationID: cmd.OperationID,
+			AcceptedRevision: cmd.Revision, DesiredState: cmd.Desired, State: "pending_validation"}
+		if cmd.Desired != "active" {
+			if len(cmd.Credentials) != 0 {
+				t.Error("binding controls must not carry credentials")
+			}
+			row.ActiveRevision, row.State = cmd.Revision, cmd.Desired
+		}
+		current.Store(row)
+		w.WriteHeader(202)
+		_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: row})
+	})
+	s, h, _ := newBatchLoginFixture(t, target)
+	admitted := batchAdmit(t, h)
+	accountID = admitted.AccountID
+	s.executeLogin(claimBatchWork(t, s, "login"))
+	s.executeControl(claimBatchWork(t, s, "control"))
+	pending := batchQueryReceipt(t, h, imageTestKey)
+	if pending.OperationOutcome != "unknown" || pending.BindingState == nil || *pending.BindingState != "pending_validation" {
+		t.Fatalf("missing pending validation checkpoint: %+v", pending)
+	}
+	for _, step := range []struct{ action, state string }{{"pause", "paused"}, {"remove", "removed"}} {
+		request := fmt.Sprintf(`{"request_key":"fixture-%s","account_id":%d,"action":"%s","expected_revision":%d,"expected_source_version":0}`,
+			step.action, accountID, step.action, pending.ControlRevision)
+		checkBatchResponse(t, h.call(http.MethodPost, "/api/image-supply/actions", request), 202)
+		task := claimBatchWork(t, s, "control")
+		s.executeControl(task)
+		op, err := s.store.GetImageOperationHistory(s.ctx, task.OperationID)
+		if err != nil || op == nil || op.OperationOutcome != step.state {
+			t.Fatalf("%s did not settle its own receipt: %+v %v", step.action, op, err)
+		}
+		pending = batchQueryReceipt(t, h, imageTestKey)
+		if pending.Relation != "superseded" || pending.BindingState == nil || *pending.BindingState != step.state || pending.OperationOutcome == "installed" {
+			t.Fatalf("%s changed the old installation result: %+v", step.action, pending)
+		}
+	}
+}
+
+func TestImageDirectReviewDoesNotCreateOrdinaryLogin(t *testing.T) {
+	for _, state := range []string{"target_observation", "account_unavailable"} {
+		t.Run(state, func(t *testing.T) {
+			var accepted store.ImageLoginReceipt
+			s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test"})
+					return
+				}
+				cmd := decodeBatchTargetCommand(t, r)
+				now := time.Now().UTC()
+				row := &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: accepted.AccountID, OperationID: cmd.OperationID,
+					AcceptedRevision: cmd.Revision, DesiredState: "active", State: "review_required",
+					Observation: &store.ImageObservation{ID: "fixture-plan-review", Kind: "plan_unconfirmed", Stage: "validation",
+						Code: "plan_missing", ManagedRevision: cmd.Revision, CheckedAt: now}}
+				_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: row})
+			}))
+			if _, err := s.store.SetImageSupplyEnabled(s.ctx, true, 0); err != nil {
+				t.Fatal(err)
+			}
+			accepted = batchAdmit(t, h)
+			task := claimBatchWork(t, s, "login")
+			if state == "account_unavailable" {
+				if err := s.store.MarkImageLoginStarted(s.ctx, task); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.store.SettleImageTask(s.ctx, task, "review_required", state, nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				s.executeLogin(task)
+				s.executeControl(claimBatchWork(t, s, "control"))
+			}
+			// A successful background scan runs the fallback account-review sweep.
+			now := time.Now().UTC()
+			if err := s.store.SetImageSupplyStatus(s.ctx, "", &now); err != nil {
+				t.Fatal(err)
+			}
+			if got := batchQueryReceipt(t, h, imageTestKey); got.TaskState != "review_required" || got.Relation != "current" {
+				t.Fatalf("direct result was silently remapped: %+v", got)
+			}
+			if work, err := s.store.ClaimImageTask(s.ctx, "control"); err != nil || work != nil {
+				t.Fatalf("direct issue produced follow-up control work: %+v %v", work, err)
+			}
+			task.Phase = "review"
+			if _, err := s.store.CreateImagePlanConfirmation(s.ctx, task); !errors.Is(err, store.ErrImageInvalid) {
+				t.Fatalf("direct source entered the ordinary review lane: %v", err)
+			}
+			batches, err := s.store.ListActivePlanConfirmations(s.ctx)
+			if err != nil || len(batches) != 0 {
+				t.Fatalf("ordinary review was created: %+v %v", batches, err)
+			}
+		})
+	}
+}

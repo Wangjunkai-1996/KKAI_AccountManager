@@ -1207,6 +1207,23 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal(el('credentialsDialog').open, false);
     assert.equal(el('credentialsPassword').value, '', 'secrets are cleared immediately after a successful save');
     assert.equal(requests.filter(item => item.url === '/api/login/stream').length, loginsBeforeSave, 'resume is persisted by the server without a second browser login');
+    const imagePostsBeforeSave = requests.filter(item => item.url === '/api/image-supply/login-requests').length;
+    const imageTrigger = el('startBtn');
+    imageTrigger.focus();
+    window.imageBatchHost.edit({account_id: 9002, email: 'second@example.test', operation_id: 'img-op', control_revision: 4}, imageTrigger, 'image');
+    assert.equal(el('credentialsSave').textContent, '保存并继续生图');
+    el('credentialsPassword').value = 'image replacement';
+    await el('credentialsForm').emit('submit');
+    assert.deepEqual(JSON.parse(requests.filter(item => item.url.endsWith('/credentials')).at(-1).options.body),
+        {password: 'image replacement', continuation_target: 'image', expected_image_operation_id: 'img-op', expected_image_revision: 4});
+    assert.equal(document.activeElement, imageTrigger);
+    assert.equal(requests.filter(item => item.url === '/api/image-supply/login-requests').length, imagePostsBeforeSave);
+    window.imageBatchHost.edit({account_id: 9002, email: 'second@example.test'}, imageTrigger, 'none');
+    assert.match(el('credentialsContinuation').textContent, /仅保存资料/);
+    el('credentialsClearTotp').checked = true;
+    await el('credentialsForm').emit('submit');
+    assert.deepEqual(JSON.parse(requests.filter(item => item.url.endsWith('/credentials')).at(-1).options.body),
+        {clear_totp: true, continuation_target: 'none'});
     const repairTime = new Date().toISOString();
     repairs = { 9002: { state: 'queued', updated_at: repairTime } };
     await run('loadHistory()');

@@ -40,6 +40,9 @@ var freeAccountsJS string
 //go:embed free-image-supply.js
 var freeImageSupplyJS string
 
+//go:embed image-batch-login.js
+var imageBatchLoginJS string
+
 //go:embed image-supply-quota.js
 var imageSupplyQuotaJS string
 
@@ -199,10 +202,11 @@ func runServer() error {
 	accountRecoveryService = recoveryService
 	recoveryService.Start()
 	defer recoveryService.Stop()
-	imageService, err := newImageSupplyService(loginHistory, service, sub2Importer)
+	imageService, err := newImageSupplyService(loginHistory, service)
 	if err != nil {
 		return err
 	}
+	accountImageSupplyService = imageService
 	imageService.Start()
 	defer imageService.Stop()
 	confirmationService := newPlanConfirmationService(loginHistory, recoveryService)
@@ -228,6 +232,11 @@ func runServer() error {
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = io.WriteString(w, freeImageSupplyJS)
 	})
+	mux.HandleFunc("/api/image-batch-login.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.WriteString(w, imageBatchLoginJS)
+	})
 	mux.HandleFunc("/api/image-supply-quota.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -242,6 +251,7 @@ func runServer() error {
 	mux.HandleFunc("/api/image-supply/settings", corsMiddleware(imageService.handleSettings))
 	mux.HandleFunc("/api/image-supply/accounts", corsMiddleware(imageService.handleAccounts))
 	mux.HandleFunc("/api/image-supply/actions", corsMiddleware(imageService.handleActions))
+	registerImageLoginRequests(mux, imageService)
 	mux.HandleFunc("/api/plan-confirmations", corsMiddleware(confirmationService.handleCollection))
 	mux.HandleFunc("/api/plan-confirmations/", corsMiddleware(confirmationService.handleAction))
 	mux.HandleFunc("/api/account-checks", corsMiddleware(accountChecker.handleCollection))

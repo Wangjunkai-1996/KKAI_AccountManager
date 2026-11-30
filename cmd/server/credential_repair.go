@@ -16,7 +16,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
 )
 
+var accountImageSupplyService *imageSupplyService
+
 func handleHistoryCredentials(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPatch {
 		respondJSONStatus(w, http.StatusMethodNotAllowed, LoginResponse{Message: "Method not allowed"})
 		return
@@ -36,12 +39,15 @@ func handleHistoryCredentials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Password     *string `json:"password"`
-		TOTPSecret   *string `json:"totp_secret"`
-		Proxy        *string `json:"proxy"`
-		ClearTOTP    bool    `json:"clear_totp"`
-		ClearProxy   bool    `json:"clear_proxy"`
-		AutoContinue *bool   `json:"auto_continue"`
+		Password                 *string         `json:"password"`
+		TOTPSecret               *string         `json:"totp_secret"`
+		Proxy                    *string         `json:"proxy"`
+		ClearTOTP                bool            `json:"clear_totp"`
+		ClearProxy               bool            `json:"clear_proxy"`
+		AutoContinue             *bool           `json:"auto_continue"`
+		ContinuationTarget       json.RawMessage `json:"continuation_target"`
+		ExpectedImageOperationID json.RawMessage `json:"expected_image_operation_id"`
+		ExpectedImageRevision    json.RawMessage `json:"expected_image_revision"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	decoder := json.NewDecoder(r.Body)
@@ -80,13 +86,56 @@ func handleHistoryCredentials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	autoContinue := req.AutoContinue == nil || *req.AutoContinue
-	if autoContinue && (accountRecoveryService == nil || accountRecoveryService.loginWithProxies == nil || accountRecoveryService.paused.Load() || accountRecoveryService.ctx.Err() != nil) {
+	patch := store.CredentialPatch{Password: req.Password, TOTPSecret: req.TOTPSecret, Proxy: req.Proxy}
+	target := "none"
+	if autoContinue {
+		target = "sub2"
+	}
+	if len(req.ContinuationTarget) > 0 {
+		if json.Unmarshal(req.ContinuationTarget, &patch.ContinuationTarget) != nil ||
+			patch.ContinuationTarget != "none" && patch.ContinuationTarget != "sub2" && patch.ContinuationTarget != "image" ||
+			req.AutoContinue != nil && patch.ContinuationTarget != target {
+			respondJSONStatus(w, 400, LoginResponse{Code: "invalid_request", Message: "资料续跑目标无效或互相冲突"})
+			return
+		}
+		target = patch.ContinuationTarget
+	}
+	if target == "image" {
+		var revision int64
+		if json.Unmarshal(req.ExpectedImageOperationID, &patch.ExpectedImageOperationID) != nil ||
+			!store.ValidImageLoginRequestKey("image-login-"+patch.ExpectedImageOperationID) ||
+			len(req.ExpectedImageRevision) == 0 || strings.Trim(string(req.ExpectedImageRevision), "0123456789") != "" ||
+			json.Unmarshal(req.ExpectedImageRevision, &revision) != nil || revision > imageMaxInteger {
+			respondJSONStatus(w, 400, LoginResponse{Code: "invalid_request", Message: "请选择需要继续的当前生图操作"})
+			return
+		}
+		patch.ExpectedImageRevision = &revision
+	} else if len(req.ExpectedImageOperationID) != 0 || len(req.ExpectedImageRevision) != 0 {
+		respondJSONStatus(w, 400, LoginResponse{Code: "invalid_request", Message: "生图操作版本只能用于生图续跑"})
+		return
+	}
+	if target == "sub2" && (accountRecoveryService == nil || accountRecoveryService.loginWithProxies == nil || accountRecoveryService.paused.Load() || accountRecoveryService.ctx == nil || accountRecoveryService.ctx.Err() != nil) {
 		respondJSONStatus(w, 503, LoginResponse{Message: "后台处理暂不可用，请稍后重试"})
 		return
 	}
-	repair, err := loginHistory.PatchAccountCredentials(r.Context(), id, store.CredentialPatch{Password: req.Password, TOTPSecret: req.TOTPSecret, Proxy: req.Proxy}, autoContinue)
+	imageService := accountImageSupplyService
+	if target == "image" {
+		if imageService == nil || imageService.client == nil || imageService.login == nil {
+			imageLoginError(w, store.ErrImageUnconfigured)
+			return
+		}
+		if imageService.storageFailed.Load() || imageService.ctx == nil || imageService.ctx.Err() != nil {
+			imageLoginError(w, nil)
+			return
+		}
+	}
+	repair, err := loginHistory.PatchAccountCredentials(r.Context(), id, patch, autoContinue)
 	if errors.Is(err, store.ErrAccountDiscarded) {
 		respondJSONStatus(w, http.StatusGone, LoginResponse{Code: "account_discarded", Message: "账号已在本地退役"})
+		return
+	}
+	if errors.Is(err, store.ErrAccountOfficialUnavailable) {
+		respondJSONStatus(w, http.StatusGone, LoginResponse{Code: "account_terminal", Message: "账号已被官方删除或停用"})
 		return
 	}
 	if errors.Is(err, store.ErrAccountBusy) {
@@ -98,11 +147,18 @@ func handleHistoryCredentials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if target == "image" {
+			imageLoginError(w, err)
+			return
+		}
 		respondJSONStatus(w, 500, LoginResponse{Message: "资料保存失败，请稍后重试"})
 		return
 	}
-	if autoContinue {
+	switch repair.ContinuationTarget {
+	case "sub2":
 		accountRecoveryService.notify()
+	case "image":
+		imageService.notifyLogin()
 	}
 	respondJSON(w, map[string]any{"success": true, "account_id": id, "repair": repair})
 }
@@ -177,7 +233,7 @@ func (s *sub2RecoveryService) processCredentialRepair(repair store.CredentialRep
 		s.pauseRecovery(0, err)
 		return
 	}
-	if latestRepair.Revision != repair.Revision || latestRepair.State != "checking" {
+	if latestRepair.Revision != repair.Revision || latestRepair.State != "checking" || latestRepair.ContinuationTarget != "sub2" {
 		return // A later edit or explicit save-only request superseded this claim.
 	}
 	version, err := s.store.GetAccountCredentialVersion(ctx, repair.AccountID)
