@@ -21,6 +21,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 from auth_ops import admin_config, open_local, verify_admin_boundary
 
@@ -378,9 +379,13 @@ def main():
         compat.mkdir(mode=0o700)
         compat_db, compat_key = compat / "accounts.db", compat / "accounts.key"
         backup_database(cdb, compat_db); shutil.copy2(ckey, compat_key)
-        with sqlite3.connect(compat_db) as db:
+        # Commit and close before handing the SQLite WAL files to the service user.
+        with closing(sqlite3.connect(compat_db)) as db, db:
             isolate_candidate_work(db, int(time.time() * 1000))
-        os.chown(compat, account.pw_uid, account.pw_gid); os.chown(compat_db, account.pw_uid, account.pw_gid); os.chown(compat_key, account.pw_uid, account.pw_gid)
+        os.chown(compat, account.pw_uid, account.pw_gid)
+        for path in (*compat.glob("accounts.db*"), compat_key):
+            os.chown(path, account.pw_uid, account.pw_gid)
+            os.chmod(path, 0o600)
         old_proc, old_handle = launch(current, compat_db, compat_key, 28083, compat / "compat.log")
         try:
             old_ready = wait_ready(old_proc, 28083)
