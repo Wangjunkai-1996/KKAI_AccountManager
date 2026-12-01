@@ -1,5 +1,13 @@
 # sys1 线上部署说明
 
+## 当前线上生图供应刷新修复（2026-12-01）
+
+sys1 已发布 `20261201T025006Z-image-supply-refresh`，应用提交 `8b3dcfe` 已推送 `origin/main`。北京时间 10:54:20 完成最终验收。生图池与普通 Free 候选统计分行显示，刷新按钮提供进行中、完成时间和失败反馈。
+
+候选、7 项资源、浏览器 smoke、即时与 60 秒延迟检查、有效路由、巡检盘点和回退准备全部通过。服务 active/running，NRestarts=0，12 类错误计数均为 0。前版 `20261130T143549Z-image-batch-login` 和 0600 DB/key 备份保留，临时材料已清理。完整套件跳过，本次未执行真实账号登录或生图验收。精确命令与脱敏证据见[发布记录](docs/evidence/20261201T025006Z-image-supply-refresh/release-result.md)。
+
+以下各节为历史发布快照。
+
 ## 当前线上：生图批量直登（2026-11-30 22:44）
 
 sys1 当前 release 为 `20261130T143549Z-image-batch-login`，来源 `d5ed1a9`，代码已推送 `origin/main`。候选、服务身份浏览器 smoke、7 项资源、实际旧程序受保护降级回滚、即时/60 秒延迟及最终检查通过；active/running、NRestarts=0，12 类错误均为 0，39 个远端 ID 独立盘点一致。DB/key 0600 备份与前版 `20261130T142244Z-inspection-hardening` 保留，临时材料已清理。

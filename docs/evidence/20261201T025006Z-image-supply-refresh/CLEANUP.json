@@ -1,0 +1,16 @@
+{
+  "release_id": "20261201T025006Z-image-supply-refresh",
+  "checked_at": "2026-12-01T02:54:42.225916+00:00",
+  "removed_uploads": [
+    "20261201T025006Z-image-supply-refresh"
+  ],
+  "candidate_removed": true,
+  "current_and_rollback_retained": true,
+  "database_and_key_backups_retained": true,
+  "service": {
+    "NRestarts": "0",
+    "ActiveState": "active",
+    "SubState": "running"
+  },
+  "final_verifier_sha256": "ffc8a7b0e445f30bcac0dbbd9444cf356b346eda1cbf5e202f88ec699325e5cd"
+}
