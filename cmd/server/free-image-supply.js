@@ -2,13 +2,14 @@
     'use strict';
 
     const names = ['Enabled', 'Settings', 'Notice', 'Retry', 'Progress', 'Search', 'ListNotice', 'Rows',
-        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'Generated', 'DirectoryTabs', 'EnabledState',
+        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'FreeCoverage', 'RefreshStatus', 'Generated', 'DirectoryTabs', 'EnabledState',
         'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'TotalLimit',
         'Pending', 'ListBody', 'Sort', 'GeneratedSort', 'RecentSort'];
     const ui = Object.fromEntries(names.map(name => [name, document.getElementById('imageSupply' + name)]));
     if (!ui.Rows) return;
     const quota = window.imageSupplyQuota;
     const entry = document.getElementById('openFreeAccounts');
+    const refreshButton = document.getElementById('freeRefresh');
     const base = '/api/image-supply/';
     const storageKey = 'auth-free-image-supply-pending';
     const states = {
@@ -75,6 +76,7 @@
     let opening = false, sending = false, page = 1, pages = 1, timer, countdownTimer, searchTimer, lastHash = location.hash;
     let pending = null;
     let overview = null, showUnbound = false, listSort = '';
+    let lastListRefresh = '';
 
     function snapshot(row, action) {
         const sourceVersion = row.source_version ?? row.credential_version;
@@ -146,7 +148,23 @@
         return label + reason + '。当前供应状态见账号列表。';
     }
 
+    function showRefreshStatus() {
+        const busy = Boolean(settingsRead || listRead || searchTimer || settingsSaving);
+        refreshButton.disabled = busy;
+        let message = '';
+        if (isOpen()) {
+            if (settingsSaving) message = '供应设置待确认…';
+            else if (busy) message = '刷新中…';
+            else if (!listFresh && !settingsFresh) message = '账号清单和供应设置刷新失败，请重试。';
+            else if (!listFresh) message = '账号清单刷新失败，请重试。';
+            else if (!settingsFresh) message = '供应设置刷新失败，请重试。';
+            else message = '已刷新 ' + lastListRefresh;
+        }
+        if (ui.RefreshStatus.textContent !== message) ui.RefreshStatus.textContent = message;
+    }
+
     function controls() {
+        showRefreshStatus();
         ui.Enabled.checked = settings?.enabled === true;
         ui.Enabled.disabled = settingsSaving || !settingsFresh || !settings || (!settings.configured && !settings.enabled);
         ui.EnabledState.textContent = settings ? (settings.enabled ? (settings.paused_reason ? '已暂停' : '已开启') : '已关闭') : '待核对';
@@ -164,7 +182,7 @@
         else {
             if (!settings.configured) labels.push('生图服务尚未配置');
             if (settings.paused_reason) labels.push((own(reasons, settings.paused_reason) && reasons[settings.paused_reason]) || '自动生图接入暂停，等待核对');
-            labels.push('最近同步 ' + formatDate(settings.last_reconciled_at));
+            labels.push('后台最近同步 ' + formatDate(settings.last_reconciled_at));
         }
         if (!settingsFresh && settings) labels.push('设置可能过期');
         ui.Settings.textContent = labels.join(' · ');
@@ -186,6 +204,7 @@
         settingsRead?.abort();
         const read = new AbortController();
         settingsRead = read;
+        showRefreshStatus();
         const deadline = setTimeout(() => read.abort(), 15000);
         try {
             const response = await fetchJSON('settings', {signal: read.signal});
@@ -203,6 +222,10 @@
             }
         } finally {
             clearTimeout(deadline);
+            if (settingsRead === read) {
+                settingsRead = null;
+                showRefreshStatus();
+            }
         }
     }
 
@@ -273,12 +296,14 @@
 
     function drawOverview(data) {
         overview = data || null;
-        ui.OverviewCount.textContent = !data ? '正在读取供应账号' : '生图池全部账号 ' + data.bindings + ' 个 · 可生图 ' + data.ready + ' 个';
+        let pool = data ? '生图池全部账号 ' + data.bindings + ' 个' : '正在读取供应账号';
         if (validNumber(data?.bindings_auth_free) && validNumber(data?.bindings_direct_image)) {
-            ui.OverviewCount.textContent += ` · 普通 Free 供应 ${data.bindings_auth_free} · 生图直登 ${data.bindings_direct_image}`;
+            pool += `（普通 Free 供应 ${data.bindings_auth_free} 个，生图直登 ${data.bindings_direct_image} 个）`;
         }
+        ui.OverviewCount.textContent = data ? pool + ' · 可生图 ' + data.ready + ' 个' : pool;
+        ui.FreeCoverage.textContent = '';
         if (validNumber(data?.free_available) && validNumber(data?.free_covered) && validNumber(data?.free_covered_auth_free) && validNumber(data?.free_covered_direct_image)) {
-            ui.OverviewCount.textContent += ` · 普通 Free 候选覆盖 ${data.free_covered} / ${data.free_available}（普通供应 ${data.free_covered_auth_free} · 生图直登 ${data.free_covered_direct_image}）`;
+            ui.FreeCoverage.textContent = `普通 Free 候选 ${data.free_available} 个，已接入生图 ${data.free_covered} 个（其中普通供应接入 ${data.free_covered_auth_free} 个，直登接入 ${data.free_covered_direct_image} 个）`;
         }
         ui.BoundCount.textContent = data?.bindings ?? '—';
         ui.BoundLabel.textContent = data && data.ready !== data.bindings ? '供应记录' : '已接入';
@@ -452,6 +477,8 @@
     }
 
     async function loadList() {
+        clearTimeout(searchTimer);
+        searchTimer = null;
         listRead?.abort();
         if (!isOpen()) return;
         const read = new AbortController();
@@ -466,7 +493,8 @@
             if (!response.ok) throw Error();
             const data = await response.json();
             if (listRead !== read || !isOpen()) return;
-            if (!validNumber(data?.total) || !Array.isArray(data.rows) ||
+            if (!validNumber(data?.total) || !validNumber(data.overview?.bindings) || !validNumber(data.overview?.ready) ||
+                !Array.isArray(data.rows) ||
                 !data.rows.every(row => validNumber(row?.account_id) && row.account_id > 0)) throw Error();
             pages = Math.max(1, Math.ceil(data.total / Number(ui.PageSize.value)));
             if (page > pages) {
@@ -474,6 +502,7 @@
                 return loadList();
             }
             drawOverview(data.overview);
+            lastListRefresh = diagnosticClock.format(new Date());
             listFresh = true;
             ui.PageInfo.textContent = `第 ${page} / ${pages} 页 · ${data.total} 个账号`;
             ui.ListNotice.textContent = (!showUnbound && !data.rows.length ? '没有符合条件的账号。' : '') + '清单更新时间 ' + formatDate(data.as_of);
@@ -486,6 +515,10 @@
             }
         } finally {
             clearTimeout(deadline);
+            if (listRead === read) {
+                listRead = null;
+                showRefreshStatus();
+            }
         }
     }
 
@@ -558,15 +591,17 @@
         listRead = null;
         listFresh = false;
         page = 1;
-        controls();
         clearTimeout(searchTimer);
         searchTimer = setTimeout(loadList, delay);
+        controls();
     }
 
     function refresh() {
         clearTimeout(timer);
         clearInterval(countdownTimer);
         if (!isOpen()) {
+            clearTimeout(searchTimer);
+            searchTimer = null;
             listRead?.abort();
             settingsRead?.abort();
             listRead = settingsRead = null;
@@ -632,7 +667,7 @@
     ui.Prev.addEventListener('click', () => { if (!ui.Prev.disabled) { page--; return loadList(); } });
     ui.Next.addEventListener('click', () => { if (!ui.Next.disabled) { page++; return loadList(); } });
     ui.Retry.addEventListener('click', sendPending);
-    document.getElementById('freeRefresh').addEventListener('click', refresh);
+    refreshButton.addEventListener('click', refresh);
     window.addEventListener('hashchange', navigate);
     window.addEventListener('popstate', navigate);
     document.addEventListener('auth-tab-changed', navigate);
@@ -656,6 +691,5 @@
     showDirectory(false);
     updateSortHeadings();
     drawOverview(null);
-    controls();
     refresh();
 })();

@@ -61,7 +61,7 @@ const window = new Element('window', document);
 const location = { hash: '#free-accounts' };
 const ids = ['openFreeAccounts', 'freeBack', 'freeRefresh', 'freeTitle',
     ...['Enabled', 'Settings', 'Notice', 'Retry', 'Progress', 'Search', 'ListNotice', 'Rows',
-        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'Generated', 'DirectoryTabs', 'EnabledState',
+        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'FreeCoverage', 'RefreshStatus', 'Generated', 'DirectoryTabs', 'EnabledState',
         'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'TotalLimit',
         'Pending', 'ListBody', 'Sort', 'GeneratedSort', 'RecentSort'].map(name => 'imageSupply' + name)];
 document.nodes = new Map(ids.map(id => [id, new Element('div', document)]));
@@ -89,12 +89,14 @@ let settings = {enabled: false, revision: 1, configured: true, paused_reason: nu
 let listRows = [];
 const overview = {free_available: 63, free_ready: 6, free_unbound: 57, free_bound_other: 0, backfill: 28, first_free: 6, unknown: 23,
     needs_credentials: 0, unconfigured: 0, bindings: 6, ready: 6, generated_images: 432, quota_remaining: 133, quota_unknown: 0, quota_total: 150, quota_total_unknown: 0,
-    free_ready_auth_free: 2, free_ready_direct_image: 2, bindings_auth_free: 2, bindings_direct_image: 4,
-    free_covered: 5, free_covered_auth_free: 2, free_covered_direct_image: 3};
+    free_ready_auth_free: 5, free_ready_direct_image: 0, bindings_auth_free: 5, bindings_direct_image: 1,
+    free_covered: 5, free_covered_auth_free: 5, free_covered_direct_image: 0};
 let failActions = true;
 let actionHistory = null;
 let rejectOrigin = false;
 let failSettings = false;
+let failList = false;
+let settingsGate, listGate;
 const response = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
 window.adminFetch = async (url, options = {}) => {
     requests.push({url, options});
@@ -103,10 +105,13 @@ window.adminFetch = async (url, options = {}) => {
         return response(200, settings);
     }
     if (url === '/api/image-supply/settings') {
+        await settingsGate;
         if (failSettings) throw Error('settings unavailable');
         return response(200, settings);
     }
     if (url.startsWith('/api/image-supply/accounts?')) {
+        await listGate;
+        if (failList) return response(503);
         const query = new URL(url, 'http://localhost').searchParams;
         const page = Number(query.get('page')); const pageSize = Number(query.get('page_size'));
         const search = query.get('q');
@@ -162,7 +167,8 @@ async function main() {
     assert.ok(!host.textContent.includes('<redacted>'));
     const [direct] = await showRows([{...row, source_version: 0, image_supply: {...row.image_supply, enrollment_source: 'direct_image'}}]);
     assert.match(direct.textContent, /生图直登 · 尚未进行 Codex 登录/);
-    assert.match(supply('OverviewCount').textContent, /普通 Free 供应 2 · 生图直登 4.*普通 Free 候选覆盖 5 \/ 63（普通供应 2 · 生图直登 3）/);
+    assert.match(supply('OverviewCount').textContent, /生图池全部账号 6 个（普通 Free 供应 5 个，生图直登 1 个） · 可生图 6 个/);
+    assert.equal(supply('FreeCoverage').textContent, '普通 Free 候选 63 个，已接入生图 5 个（其中普通供应接入 5 个，直登接入 0 个）');
     assert.match(supply('PageInfo').textContent, /1 个账号/);
     const operationID = '2cab2ca2-36f5-4046-8386-cd091759197a';
     const editSource = {...row, source_version: 0, image_supply: {...row.image_supply, enrollment_source: 'direct_image', state: 'review_required',
@@ -303,7 +309,30 @@ async function main() {
     failSettings = true;
     await document.getElementById('freeRefresh').emit('click'); await tick();
     assert.match(supply('Pending').textContent, /接入设置待确认/);
+    assert.equal(supply('RefreshStatus').textContent, '供应设置刷新失败，请重试。');
+    failList = true;
+    await document.getElementById('freeRefresh').emit('click'); await tick();
+    assert.equal(supply('RefreshStatus').textContent, '账号清单和供应设置刷新失败，请重试。');
     failSettings = false;
+    await document.getElementById('freeRefresh').emit('click'); await tick();
+    assert.equal(supply('RefreshStatus').textContent, '账号清单刷新失败，请重试。');
+    failList = false;
+
+    const refresh = document.getElementById('freeRefresh');
+    const status = supply('RefreshStatus');
+    let finishSettings, finishList;
+    settingsGate = new Promise(resolve => { finishSettings = resolve; });
+    listGate = new Promise(resolve => { finishList = resolve; });
+    await refresh.emit('click');
+    assert.equal(refresh.disabled, true);
+    assert.equal(status.textContent, '刷新中…');
+    finishList(); await tick();
+    assert.equal(refresh.disabled, true);
+    assert.equal(status.textContent, '刷新中…');
+    finishSettings(); await tick();
+    assert.equal(refresh.disabled, false);
+    assert.match(status.textContent, /^已刷新 .*\d{1,2}:\d{2}:\d{2}$/);
+    settingsGate = listGate = undefined;
 
     settings = {...settings, configured: false, paused_reason: null};
     await document.getElementById('freeRefresh').emit('click'); await tick();

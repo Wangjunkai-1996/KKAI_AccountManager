@@ -2298,12 +2298,17 @@
                             <span id="imageSupplySettings" role="status"></span>
                         </div>
                         <div class="qs-actions">
+                            <span id="imageSupplyRefreshStatus" class="qs-meta" role="status"></span>
                             <button class="btn-secondary" id="freeRefresh" type="button">刷新</button>
                             <button class="btn-secondary" id="freeBack" type="button">返回账号表</button>
                         </div>
                     </div>
                     <div id="imageSupplyOverview" class="qs-hero">
-                        <div><h2 id="freeTitle" tabindex="-1">生图供应</h2><span id="imageSupplyOverviewCount" class="qs-meta">正在读取账号…</span></div>
+                        <div>
+                            <h2 id="freeTitle" tabindex="-1">生图供应</h2>
+                            <div id="imageSupplyOverviewCount" class="qs-meta">正在读取账号…</div>
+                            <div id="imageSupplyFreeCoverage" class="qs-meta"></div>
+                        </div>
                         <div class="qs-metrics">
                             <div class="qs-total">
                                 <div class="qs-meta">已生成图片 · 有记录以来</div>
