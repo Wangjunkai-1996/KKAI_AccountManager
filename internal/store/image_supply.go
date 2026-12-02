@@ -898,8 +898,13 @@ const successfulImagesSQL = `COALESCE(json_extract(remote_json,'$.successful_ima
  (SELECT COUNT(*) FROM json_each(remote_json,'$.recent_usage')
   WHERE json_extract(value,'$.seq')>0 AND json_extract(value,'$.outcome')='success'))`
 
-// Binding counts and quota cover the full instance pair. Free coverage uses the
-// same availability rules and timestamp as the Free account list.
+// Match Account.IsOfficialUnavailable after the image removal has completed.
+const retiredImageSupplySQL = `(state='removed' AND EXISTS (
+ SELECT 1 FROM accounts WHERE id=auth_account_id
+ AND (status IN ('deleted','deactivated','deleted_or_deactivated') OR sub2_policy='official_unavailable')))`
+
+// Pool counts exclude removed official terminal accounts. Lifetime generation totals
+// retain their history. Free coverage uses the Free account list's availability.
 func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf time.Time) (*ImageSupplyOverview, error) {
 	result := &ImageSupplyOverview{}
 	type bindingSummary struct {
@@ -908,7 +913,7 @@ func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf 
 	}
 	states := make(map[int64]bindingSummary)
 	rows, err := tx.QueryContext(ctx, `SELECT auth_account_id,state,enrollment_source, (state='ready' OR (state='quota_wait' AND accepted_revision=active_revision AND active_revision=managed_revision AND active_revision>0 AND credential_revision>0 AND terminal_blocked=0)),json_extract(remote_json,'$.quota_remaining'),json_extract(remote_json,'$.quota_total'),
- `+successfulImagesSQL+`
+ `+successfulImagesSQL+`,`+retiredImageSupplySQL+`
  FROM image_bindings WHERE source_instance=? AND target_instance=?`, cfg.Source, cfg.Target)
 	if err != nil {
 		return nil, err
@@ -918,17 +923,21 @@ func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf 
 		var id, generated int64
 		var binding bindingSummary
 		var quota, total sql.NullInt64
-		if err := rows.Scan(&id, &binding.state, &binding.source, &binding.covered, &quota, &total, &generated); err != nil {
+		var retired bool
+		if err := rows.Scan(&id, &binding.state, &binding.source, &binding.covered, &quota, &total, &generated, &retired); err != nil {
 			return nil, err
 		}
 		states[id] = binding
+		result.GeneratedImages += generated
+		if retired {
+			continue
+		}
 		result.Bindings++
 		if binding.source == ImageSourceDirect {
 			result.BindingsDirectImage++
 		} else {
 			result.BindingsAuthFree++
 		}
-		result.GeneratedImages += generated
 		result.QuotaMax = max(result.QuotaMax, quota.Int64)
 		if binding.state == "ready" {
 			result.Ready++
@@ -1057,7 +1066,8 @@ func (s *Store) ListImageSupplyAccounts(ctx context.Context, filter ImageSupplyF
 	if filter.View == "bindings" {
 		rows, err = tx.QueryContext(ctx, `SELECT b.auth_account_id FROM
  (SELECT auth_account_id,source_instance,target_instance,json_extract(remote_json,'$.quota_remaining') AS quota,
-         json_extract(remote_json,'$.last_used_at') AS last_used_at, `+successfulImagesSQL+` AS generated FROM image_bindings) b
+         json_extract(remote_json,'$.last_used_at') AS last_used_at, `+successfulImagesSQL+` AS generated
+  FROM image_bindings WHERE NOT `+retiredImageSupplySQL+`) b
  LEFT JOIN accounts a ON a.id=b.auth_account_id
  WHERE b.source_instance=?2 AND b.target_instance=?3 AND (?1='' OR instr(lower(coalesce(a.email,'')),?1)>0 OR cast(b.auth_account_id AS TEXT)=?1)
  ORDER BY `+order, search, cfg.Source, cfg.Target)
