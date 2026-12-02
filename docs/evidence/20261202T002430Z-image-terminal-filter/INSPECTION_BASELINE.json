@@ -1,0 +1,8 @@
+{
+  "release_id": "20261202T002430Z-image-terminal-filter",
+  "checked_at": "2026-12-02T00:29:58.715022+00:00",
+  "before_error_count": 6,
+  "after_error_count": 6,
+  "same_error_ids": true,
+  "error_ids_sha256": "75e66449b22bdcca0e01c9ae0bee80ec99378b0c1dd475b4d96f5818c85e752a"
+}

@@ -1,0 +1,142 @@
+{
+  "release_id": "20261202T002430Z-image-terminal-filter",
+  "rollback_release": "/opt/openai-login/releases/20261201T025006Z-image-supply-refresh",
+  "binary_sha256": "43d87a11c772be822a62202307409ddb9ad65c41233ec5ae8708dd4ecbca063f",
+  "admin_guard": {
+    "/": 303,
+    "/login": 200,
+    "/api/history": 401,
+    "/api/login/stream": 401
+  },
+  "ready": {
+    "database_ready": true,
+    "status": "ready",
+    "sub2_configured": false
+  },
+  "health": {
+    "max_concurrent": 1,
+    "status": "ok",
+    "sub2_configured": false,
+    "time": "2026-12-02T00:26:43Z"
+  },
+  "recovery_settings": {
+    "success": true,
+    "enabled": false,
+    "auto_recovery_enabled": false,
+    "running": false,
+    "blocked_reason": "Sub2 恢复服务未配置",
+    "interval_seconds": 60,
+    "recheck_overdue_seconds": null,
+    "inspection": {
+      "destination": "",
+      "attempt_seq": 0,
+      "complete_seq": 0,
+      "complete": false,
+      "unresolved_writes": null,
+      "last_complete_at": null,
+      "counts": null,
+      "alerts": [
+        "巡检未配置"
+      ],
+      "scope": {
+        "mode": "observe",
+        "category": "",
+        "remote_id": 0
+      }
+    },
+    "monitor_instance": "7DIJJADHMAIQJWXTGCFJBXZIIQ",
+    "scan_seq": 0,
+    "last_scan": null,
+    "last_effective_seq": 0,
+    "last_effective_at": null,
+    "last_scan_at": null,
+    "next_scan_at": null,
+    "scanning": false,
+    "last_error": "",
+    "auto_check_batch_id": "",
+    "summary": ""
+  },
+  "candidate_database_integrity": "ok",
+  "candidate_runtime": {
+    "release": "/opt/openai-login/releases/20261202T002430Z-image-terminal-filter",
+    "smoke": "/opt/openai-login/releases/20261202T002430Z-image-terminal-filter/kkai-auth-login-smoke",
+    "output_file": "/opt/openai-login/releases/20261202T002430Z-image-terminal-filter/CANDIDATE_RUNTIME.txt",
+    "returncode": 0
+  },
+  "rollback_runtime": {
+    "release": "/opt/openai-login/releases/20261201T025006Z-image-supply-refresh",
+    "smoke": "/opt/openai-login/releases/20261201T025006Z-image-supply-refresh/kkai-auth-login-smoke",
+    "output_file": "/opt/openai-login/releases/20261202T002430Z-image-terminal-filter/ROLLBACK_RUNTIME.txt",
+    "returncode": 0
+  },
+  "workspace_migration": {
+    "migration_id": "workspace-reclassification-v1",
+    "preview_sha256": "95f31c51062be755d0e5a67c65c5d8600c433694835daa0e92e0619eb3982e26",
+    "backup_sha256": "7551d61f4bb6c7090bf7a42f2583532274d1477897437e3e8c361b6df0258578",
+    "counts": {
+      "correct": 19,
+      "locked": 316,
+      "isolate_bindings": 0
+    },
+    "mode": "already_applied",
+    "script_sha256": "357091c073300d57c12725acf9f0bd78863bfd3a9318c72996a502370cef27ac"
+  },
+  "rollback_compatibility": {
+    "ready": {
+      "database_ready": true,
+      "status": "ready",
+      "sub2_configured": false
+    },
+    "health": {
+      "max_concurrent": 1,
+      "status": "ok",
+      "sub2_configured": false,
+      "time": "2026-12-02T00:26:51Z"
+    },
+    "process": {
+      "pid": 1128326,
+      "image_integration_disabled": true,
+      "sub2_integration_disabled": true
+    },
+    "behavior": {
+      "mode": "image_disabled_direct_accounts_read_only",
+      "binary_sha256": "7195085482d36de8eae23c6d79f0ba19c3ab56d68c41e93a6e4cb5888075cad8",
+      "protected_sha256": "be8ea69c1e1ed207c2c9c892bd006f7cd8b4c899a7dada6cc99aa59152999e85",
+      "protected_counts": {
+        "account_credential_repairs": 0,
+        "accounts": 4,
+        "image_bindings": 5,
+        "image_tasks": 11,
+        "login_attempts": 3
+      },
+      "direct_credential_http": [
+        500,
+        500,
+        500
+      ],
+      "ordinary_credential_http": 200,
+      "ordinary_credential_revision": 1,
+      "protected_state_unchanged": true
+    },
+    "upgrade_after_explicit_release": {
+      "database_ready": true,
+      "status": "ready",
+      "sub2_configured": false
+    }
+  },
+  "static_sha256": {
+    "/": {
+      "status": 200,
+      "sha256": "37b33d9306a612db58eddd9abe59503b84803b34ce274d7da84d46afdf9bbcbc"
+    },
+    "/api/client.js": {
+      "status": 200,
+      "sha256": "ed06be9c4f2985403e4fe4cc717aa795411f1f3df1702535d9544a20cd8af967"
+    },
+    "/api/image-batch-login.js": {
+      "status": 200,
+      "sha256": "c327c45bf0863d8c02a260d79d5e249db5e90c2bc938ad5a5cd6b88d96900141"
+    }
+  },
+  "candidate_pid": 1126684
+}

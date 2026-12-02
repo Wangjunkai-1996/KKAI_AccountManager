@@ -1,0 +1,16 @@
+{
+  "release_id": "20261202T002430Z-image-terminal-filter",
+  "checked_at": "2026-12-02T00:30:12.252853+00:00",
+  "removed_uploads": [
+    "20261202T002430Z-image-terminal-filter"
+  ],
+  "candidate_removed": true,
+  "current_and_rollback_retained": true,
+  "database_and_key_backups_retained": true,
+  "service": {
+    "NRestarts": "0",
+    "ActiveState": "active",
+    "SubState": "running"
+  },
+  "final_verifier_sha256": "06bea970571ed4ced93ad128d953c9c372aec6f34e9c8daa8fbd23fb841be191"
+}

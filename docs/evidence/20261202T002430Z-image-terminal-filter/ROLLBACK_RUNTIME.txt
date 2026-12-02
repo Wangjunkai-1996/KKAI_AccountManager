@@ -1,0 +1,12 @@
+v24.19.0
+Version 1.62.1
+=== RUN   TestNativeChromeStartupSmoke
+--- PASS: TestNativeChromeStartupSmoke (0.98s)
+=== RUN   TestPlaywrightBrowserStartupSmoke
+=== RUN   TestPlaywrightBrowserStartupSmoke/headless=true
+=== RUN   TestPlaywrightBrowserStartupSmoke/headless=false
+--- PASS: TestPlaywrightBrowserStartupSmoke (1.85s)
+    --- PASS: TestPlaywrightBrowserStartupSmoke/headless=true (0.88s)
+    --- PASS: TestPlaywrightBrowserStartupSmoke/headless=false (0.96s)
+PASS
+Runtime verification passed for /opt/openai-login/releases/20261201T025006Z-image-supply-refresh as openai-login

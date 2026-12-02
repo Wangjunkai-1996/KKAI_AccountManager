@@ -1,0 +1,26 @@
+{
+  "release_id": "20261202T002430Z-image-terminal-filter",
+  "checked_at": "2026-12-02T00:28:28.823308+00:00",
+  "screenshot_accounts_checked": [
+    1834,
+    2221,
+    2303,
+    2305,
+    2307,
+    2325,
+    2363,
+    2428,
+    2444,
+    2497,
+    2501,
+    2502
+  ],
+  "screenshot_accounts_absent_from_list_and_search": true,
+  "sorting_and_pagination_checked": true,
+  "list_total_matches_overview": true,
+  "visible_bindings": 64,
+  "ready": 54,
+  "screenshot_account_history_retained": true,
+  "screenshot_accounts_generated_images": 304,
+  "lifetime_generated_images": 1934
+}
