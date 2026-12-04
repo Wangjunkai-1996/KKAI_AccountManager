@@ -1,0 +1,63 @@
+{
+  "after_image_release_at": "2026-12-04T17:42:36+00:00",
+  "all_visible_rows_validated": 75,
+  "assets_checked": 7,
+  "blockers": {
+    "none": 39,
+    "quota_unknown": 1,
+    "quota_zero": 35
+  },
+  "checked_at": "2026-12-04T17:44:47.452245+00:00",
+  "complete_sync_after_image_release": true,
+  "last_full_reconciliation_at": "2026-12-04T17:44:20.248462+00:00",
+  "minimum_generated_images_after_smoke": 4961,
+  "new_field_presence": {
+    "dispatch_block_reason": 36,
+    "quota_checked_at": 2,
+    "quota_observation_code": 0,
+    "quota_recheck_not_before": 74
+  },
+  "overview": {
+    "backfill": 0,
+    "bindings": 75,
+    "bindings_auth_free": 73,
+    "bindings_direct_image": 2,
+    "first_free": 0,
+    "free_available": 73,
+    "free_bound_other": 35,
+    "free_covered": 73,
+    "free_covered_auth_free": 73,
+    "free_covered_direct_image": 0,
+    "free_ready": 38,
+    "free_ready_auth_free": 38,
+    "free_ready_direct_image": 0,
+    "free_unbound": 0,
+    "generated_images": 4961,
+    "needs_credentials": 0,
+    "quota_max": 24,
+    "quota_remaining": 622,
+    "quota_total": 0,
+    "quota_total_unknown": 38,
+    "quota_unknown": 0,
+    "ready": 38,
+    "unconfigured": 0,
+    "unknown": 0
+  },
+  "page_count": 1,
+  "persisted_new_field_presence": {
+    "dispatch_block_reason": 36,
+    "quota_checked_at": 2,
+    "quota_recheck_not_before": 74
+  },
+  "persisted_receipts": 159,
+  "release_id": "20261204T172816Z-quota-consistency",
+  "source_commit": "72609c8d79e6633b48cb889a31a5f625b1347889",
+  "states": {
+    "quota_wait": 36,
+    "ready": 38,
+    "removed": 1
+  },
+  "static_assets_match": true,
+  "supply_paused": false,
+  "unknown_or_stale_reused_old_balance": 0
+}
