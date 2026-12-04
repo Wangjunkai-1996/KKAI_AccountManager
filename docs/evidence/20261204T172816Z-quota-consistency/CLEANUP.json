@@ -1,0 +1,16 @@
+{
+  "release_id": "20261204T172816Z-quota-consistency",
+  "checked_at": "2026-12-04T17:38:58.174939+00:00",
+  "removed_uploads": [
+    "20261204T172816Z-quota-consistency"
+  ],
+  "candidate_removed": true,
+  "current_and_rollback_retained": true,
+  "database_and_key_backups_retained": true,
+  "service": {
+    "NRestarts": "0",
+    "ActiveState": "active",
+    "SubState": "running"
+  },
+  "final_verifier_sha256": "834e5c90606e7db415f2a9ee25ddc3ac47becb20513aafa0e0e04977e4e24080"
+}

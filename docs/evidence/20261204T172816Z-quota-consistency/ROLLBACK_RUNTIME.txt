@@ -1,0 +1,12 @@
+v24.19.0
+Version 1.62.1
+=== RUN   TestNativeChromeStartupSmoke
+--- PASS: TestNativeChromeStartupSmoke (1.11s)
+=== RUN   TestPlaywrightBrowserStartupSmoke
+=== RUN   TestPlaywrightBrowserStartupSmoke/headless=true
+=== RUN   TestPlaywrightBrowserStartupSmoke/headless=false
+--- PASS: TestPlaywrightBrowserStartupSmoke (2.01s)
+    --- PASS: TestPlaywrightBrowserStartupSmoke/headless=true (1.00s)
+    --- PASS: TestPlaywrightBrowserStartupSmoke/headless=false (1.01s)
+PASS
+Runtime verification passed for /opt/openai-login/releases/20261202T002430Z-image-terminal-filter as openai-login

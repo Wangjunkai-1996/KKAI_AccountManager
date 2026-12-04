@@ -1,0 +1,304 @@
+{
+  "active_release": "/opt/openai-login/releases/20261204T172816Z-quota-consistency",
+  "admin_guard": {
+    "/": 303,
+    "/api/history": 401,
+    "/api/login/stream": 401,
+    "/login": 200
+  },
+  "after_counts": {
+    "account_checks_active": 0,
+    "check_batches_active": 0,
+    "deliveries_active": 0,
+    "durable_image_work": {
+      "credential_repairs": 0,
+      "readonly_reconciliation": 0,
+      "unsent_queue": 0
+    },
+    "image_tasks_running": 0,
+    "image_writes_unresolved": 0,
+    "inspection_active": 0,
+    "inspection_retirement_inflight": 0,
+    "login_attempts_running": 0,
+    "plan_confirmation_batches_active": 0,
+    "plan_confirmation_items_active": 0,
+    "rechecks_active": 0,
+    "recovery_active": 0,
+    "repairs_active": 0,
+    "sub2_imports_active": 0
+  },
+  "after_stop_counts": {
+    "account_checks_active": 0,
+    "check_batches_active": 0,
+    "deliveries_active": 0,
+    "durable_image_work": {
+      "credential_repairs": 0,
+      "readonly_reconciliation": 0,
+      "unsent_queue": 0
+    },
+    "image_tasks_running": 0,
+    "image_writes_unresolved": 0,
+    "inspection_active": 0,
+    "inspection_retirement_inflight": 0,
+    "login_attempts_running": 0,
+    "plan_confirmation_batches_active": 0,
+    "plan_confirmation_items_active": 0,
+    "rechecks_active": 0,
+    "recovery_active": 0,
+    "repairs_active": 0,
+    "sub2_imports_active": 0,
+    "unknown_import_operations": 0,
+    "unresolved_delivery_writes": 0
+  },
+  "auth_mode": "session",
+  "backup_db": "/var/lib/openai-login/backups/accounts-before-20261204T172816Z-quota-consistency.db",
+  "backup_integrity": "ok",
+  "before_counts": {
+    "account_checks_active": 0,
+    "check_batches_active": 0,
+    "deliveries_active": 0,
+    "durable_image_work": {
+      "credential_repairs": 0,
+      "readonly_reconciliation": 0,
+      "unsent_queue": 0
+    },
+    "image_tasks_running": 0,
+    "image_writes_unresolved": 0,
+    "inspection_active": 0,
+    "inspection_retirement_inflight": 0,
+    "login_attempts_running": 0,
+    "plan_confirmation_batches_active": 0,
+    "plan_confirmation_items_active": 0,
+    "rechecks_active": 0,
+    "recovery_active": 0,
+    "repairs_active": 0,
+    "sub2_imports_active": 0,
+    "unknown_import_operations": 0,
+    "unresolved_delivery_writes": 0
+  },
+  "before_stop_counts": {
+    "account_checks_active": 0,
+    "check_batches_active": 0,
+    "deliveries_active": 0,
+    "durable_image_work": {
+      "credential_repairs": 0,
+      "readonly_reconciliation": 0,
+      "unsent_queue": 0
+    },
+    "image_tasks_running": 0,
+    "image_writes_unresolved": 0,
+    "inspection_active": 0,
+    "inspection_retirement_inflight": 0,
+    "login_attempts_running": 0,
+    "plan_confirmation_batches_active": 0,
+    "plan_confirmation_items_active": 0,
+    "rechecks_active": 0,
+    "recovery_active": 0,
+    "repairs_active": 0,
+    "sub2_imports_active": 0,
+    "unknown_import_operations": 0,
+    "unresolved_delivery_writes": 0
+  },
+  "binary_sha256": "7b8861145dbeddd82897f323c8afaba72c10983183374e7ba149bfaaf5db2a83",
+  "business_error_review": {
+    "accounts_sha256": "639a514c74284224400cb2ec1f5f5fe0cdb1977498e391c5193f1dbc8dbc938e",
+    "all_accounts_existed_before_release": true,
+    "all_official_terminal_removals_complete": true,
+    "checked_at": "2026-12-04T17:37:40.271026+00:00",
+    "classified_business_errors": {
+      "code": "account_deactivated",
+      "count": 9,
+      "http_status": 403,
+      "stage": "mfa"
+    },
+    "current_raw_journal_errors": {
+      "browser_runtime_permission": 0,
+      "database_locked": 0,
+      "fatal": 0,
+      "listen_failure": 0,
+      "login_failed": 9,
+      "oauth_401": 0,
+      "oauth_403": 0,
+      "oauth_5xx": 0,
+      "panic": 0,
+      "storage_failure": 0
+    },
+    "each_failure_has_one_automatic_reauthorization": true,
+    "matching_failures_before_release_30m": 8,
+    "raw_journal_errors": {
+      "browser_runtime_permission": 0,
+      "database_locked": 0,
+      "fatal": 0,
+      "listen_failure": 0,
+      "login_failed": 9,
+      "oauth_401": 0,
+      "oauth_403": 0,
+      "oauth_5xx": 0,
+      "panic": 0,
+      "storage_failure": 0
+    },
+    "release_id": "20261204T172816Z-quota-consistency",
+    "review_result": "accepted_business_failures_preserved",
+    "reviewed_until": "2026-12-04T17:36:45Z",
+    "started_at": "2026-12-04T17:31:19Z",
+    "system_error_counts": {
+      "browser_runtime_permission": 0,
+      "database_locked": 0,
+      "fatal": 0,
+      "listen_failure": 0,
+      "oauth_401": 0,
+      "oauth_403": 0,
+      "oauth_5xx": 0,
+      "panic": 0,
+      "storage_failure": 0
+    }
+  },
+  "delay_seconds": 60,
+  "health": {
+    "max_concurrent": 10,
+    "status": "ok",
+    "sub2_configured": true,
+    "time": "2026-12-04T17:37:40Z"
+  },
+  "independent_inspection": {
+    "complete_seq": 6496,
+    "error_ids_sha256": "75e66449b22bdcca0e01c9ae0bee80ec99378b0c1dd475b4d96f5818c85e752a",
+    "errors": 6,
+    "remote_ids_sha256": "2f470965fddc16d4f59bd2225d5ca899c061b2171000777e8137d03702178da0",
+    "total": 22
+  },
+  "journal_errors": {
+    "browser_runtime_permission": 0,
+    "database_locked": 0,
+    "fatal": 0,
+    "listen_failure": 0,
+    "login_failed": 9,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0,
+    "panic": 0,
+    "storage_failure": 0
+  },
+  "nrestarts": "0",
+  "phase": "delayed",
+  "public_unauthenticated_status": "401",
+  "ready": {
+    "database_ready": true,
+    "status": "ready",
+    "sub2_configured": true
+  },
+  "recovery_settings": {
+    "auto_check_batch_id": "",
+    "auto_recovery_enabled": true,
+    "blocked_reason": "",
+    "enabled": true,
+    "inspection": {
+      "alerts": [
+        "\u90e8\u5206\u8fdc\u7aef\u5f02\u5e38\u5f85\u6838\u5b9e\uff0c\u5df2\u4fdd\u7559\u9010\u8d26\u53f7\u8bb0\u5f55"
+      ],
+      "attempt_seq": 6496,
+      "complete": true,
+      "complete_seq": 6496,
+      "counts": {
+        "blocked": 0,
+        "classified": 0,
+        "cleaned": 62,
+        "cleaning": 0,
+        "errors": 6,
+        "image_attention": 16,
+        "image_supplied": 19,
+        "interaction": 0,
+        "oldest_pending_seconds": 0,
+        "pending": 0,
+        "retry_wait": 0,
+        "running": 0,
+        "terminal": 0,
+        "total": 22,
+        "unverified": 6,
+        "verified": 0
+      },
+      "destination": "https://lumen-d7e11.kkrich.ltd/api/v1#mac-auth",
+      "last_complete_at": "2026-12-04T17:37:29.406187947Z",
+      "scope": {
+        "category": "",
+        "mode": "auto",
+        "remote_id": 0
+      },
+      "unresolved_writes": 0
+    },
+    "interval_seconds": 60,
+    "last_effective_at": "2026-12-04T17:37:30.810239783Z",
+    "last_effective_seq": 7,
+    "last_error": "",
+    "last_scan": {
+      "changed": 0,
+      "checks_deferred_busy": 0,
+      "checks_submitted": 0,
+      "fresh": 6,
+      "outcome": "complete",
+      "recoveries_created": 0,
+      "recoveries_requeued": 0,
+      "recoveries_reused": 0,
+      "targets": 6,
+      "unattempted": 0,
+      "unknown": 0
+    },
+    "last_scan_at": "2026-12-04T17:37:30.810239783Z",
+    "monitor_instance": "QGLJLNDEAFIH5JN36NB677QO3O",
+    "next_scan_at": "2026-12-04T17:38:30.810239783Z",
+    "recheck_overdue_seconds": 0,
+    "running": true,
+    "scan_cycle": {
+      "attempted": 6,
+      "changed": 0,
+      "fresh": 6,
+      "targets": 6
+    },
+    "scan_seq": 7,
+    "scanning": false,
+    "success": true,
+    "summary": "\u5f85\u6062\u590d\u8d26\u53f7 0 \u4e2a\uff0c\u63d0\u4ea4\u68c0\u6d4b 0 \u4e2a\uff0c\u65b0\u5efa\u6062\u590d 0 \u4e2a\uff0c\u91cd\u65b0\u5165\u961f 0 \u4e2a\uff0c\u590d\u7528 0 \u4e2a\uff0c\u7b49\u5f85\u6216\u51b7\u5374 0 \u4e2a"
+  },
+  "release_id": "20261204T172816Z-quota-consistency",
+  "rollback_release": "/opt/openai-login/releases/20261202T002430Z-image-terminal-filter",
+  "runtime_smoke": {
+    "output": "/opt/openai-login/releases/20261204T172816Z-quota-consistency/PRODUCTION_RUNTIME.txt",
+    "pid": 4124680,
+    "release": "/opt/openai-login/releases/20261204T172816Z-quota-consistency",
+    "returncode": 0
+  },
+  "service_state": "active",
+  "socket_health": {
+    "max_concurrent": 10,
+    "status": "ok",
+    "sub2_configured": true,
+    "time": "2026-12-04T17:37:40Z"
+  },
+  "source_commit": "72609c8d79e6633b48cb889a31a5f625b1347889",
+  "started_at": "2026-12-04T17:31:19Z",
+  "static_hashes": {
+    "/": {
+      "sha256": "d0b81059a40cb0f5db040b6ee2c447136933969723be55d94769a63288bc2f44",
+      "status": 200
+    },
+    "/api/client.js": {
+      "sha256": "ed06be9c4f2985403e4fe4cc717aa795411f1f3df1702535d9544a20cd8af967",
+      "status": 200
+    },
+    "/api/image-batch-login.js": {
+      "sha256": "c327c45bf0863d8c02a260d79d5e249db5e90c2bc938ad5a5cd6b88d96900141",
+      "status": 200
+    }
+  },
+  "workspace_migration": {
+    "applied_at": 1795866290,
+    "backup_sha256": "7551d61f4bb6c7090bf7a42f2583532274d1477897437e3e8c361b6df0258578",
+    "counts": {
+      "correct": 19,
+      "isolate_bindings": 0,
+      "locked": 316
+    },
+    "migration_id": "workspace-reclassification-v1",
+    "preview_sha256": "95f31c51062be755d0e5a67c65c5d8600c433694835daa0e92e0619eb3982e26"
+  }
+}

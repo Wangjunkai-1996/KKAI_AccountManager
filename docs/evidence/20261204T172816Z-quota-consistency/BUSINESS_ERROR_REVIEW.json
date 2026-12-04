@@ -1,0 +1,53 @@
+{
+  "accounts_sha256": "639a514c74284224400cb2ec1f5f5fe0cdb1977498e391c5193f1dbc8dbc938e",
+  "all_accounts_existed_before_release": true,
+  "all_official_terminal_removals_complete": true,
+  "checked_at": "2026-12-04T17:41:45.587422+00:00",
+  "classified_business_errors": {
+    "code": "account_deactivated",
+    "count": 9,
+    "http_status": 403,
+    "stage": "mfa"
+  },
+  "current_raw_journal_errors": {
+    "browser_runtime_permission": 0,
+    "database_locked": 0,
+    "fatal": 0,
+    "listen_failure": 0,
+    "login_failed": 9,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0,
+    "panic": 0,
+    "storage_failure": 0
+  },
+  "each_failure_has_one_automatic_reauthorization": true,
+  "matching_failures_before_release_30m": 8,
+  "raw_journal_errors": {
+    "browser_runtime_permission": 0,
+    "database_locked": 0,
+    "fatal": 0,
+    "listen_failure": 0,
+    "login_failed": 9,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0,
+    "panic": 0,
+    "storage_failure": 0
+  },
+  "release_id": "20261204T172816Z-quota-consistency",
+  "review_result": "accepted_business_failures_preserved",
+  "reviewed_until": "2026-12-04T17:36:45Z",
+  "started_at": "2026-12-04T17:31:19Z",
+  "system_error_counts": {
+    "browser_runtime_permission": 0,
+    "database_locked": 0,
+    "fatal": 0,
+    "listen_failure": 0,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0,
+    "panic": 0,
+    "storage_failure": 0
+  }
+}
