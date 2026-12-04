@@ -18,6 +18,7 @@ class Element extends EventTarget {
     get text() { return this.textContent + this.children.map(child => child.text).join(''); }
     querySelectorAll(selector) { return this.byClass(selector.slice(1)); }
     querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+    contains(node) { return this === node || this.children.some(child => child.contains(node)); }
     focus() { document.activeElement = this; this.dispatchEvent(new Event('focus')); }
     byClass(name) {
         const matching = this.className?.split(' ').includes(name) ? [this] : [];
@@ -58,6 +59,20 @@ test('account history uses the reported cumulative total and distinguishes zero 
     }
 });
 
+test('blocked rows show the prior balance while no unspent slot is presented as dispatchable', () => {
+    for (const quota_total of [null, 5]) {
+        const row = window.imageSupplyQuota.renderRow({
+            account_id: 5, image_supply: {quota_total, quota_remaining: 3, quota_checked_at: '2026-11-29T12:05:00Z'}
+        }, {status: '生成中', canDispatch: false});
+        assert.match(row.byClass('qs-id')[0].text, /生成中/);
+        assert.match(row.byClass('qs-meter')[0].text, /上次余额3.*额度核验.*20:05:00/);
+        assert.equal(row.byClass('qs-open').length, 0);
+        const blocked = row.byClass('qs-unverified');
+        assert.equal(blocked.length, 3);
+        assert.ok(blocked.every(slot => slot['aria-label'].includes('当前暂不可派单')));
+    }
+});
+
 test('each confirmed quota unit keeps its position and the history of its own cycle', () => {
     const row = render({quota_total: 5, quota_remaining: 3, quota_reset_at: reset, recent_usage: recent, cycle_success_ranges: [[1, 1]]});
     const slots = row.byClass('qs-unit');
@@ -70,9 +85,9 @@ test('each confirmed quota unit keeps its position and the history of its own cy
     slots[1].dispatchEvent(new Event('focus'));
     assert.match(detail.text, /成功出图.*上游响应超时/);
     slots[2].dispatchEvent(Object.assign(new Event('pointerenter'), {pointerType: 'mouse'}));
-    assert.match(detail.text, /第 3 格.*HTTP 429.*未扣额度/);
+    assert.match(detail.text, /第 3 格.*HTTP 429.*未记本地用量/);
     row.byClass('qs-unassigned')[0].dispatchEvent(new Event('click'));
-    assert.match(detail.text, /执行进程失败.*扣额待确认/);
+    assert.match(detail.text, /执行进程失败.*用量待确认/);
 });
 
 test('attempt details use safe recorded diagnostics and distinguish missing historical evidence', () => {
@@ -83,12 +98,12 @@ test('attempt details use safe recorded diagnostics and distinguish missing hist
         return row.byClass('qs-detail')[0].text;
     };
     const old = description({});
-    assert.match(old, /具体阶段和原因未记录.*扣额待确认/);
+    assert.match(old, /具体阶段和原因未记录.*用量待确认/);
     assert.doesNotMatch(old, /提交生图|诊断编号/);
     assert.match(description({stage: 'download'}), /下载图片.*具体原因未记录/);
     assert.match(description({code: 'upstream_429', http_status: 429}), /提交生图.*上游请求限流.*HTTP 429/);
     const current = description({http_status: 503, diagnostic: {id, stage: 'download', code: 'upstream_http_error'}});
-    assert.match(current, /下载图片.*上游返回 HTTP 错误.*诊断编号 1234567890abcdef1234567890abcdef.*HTTP 503.*扣额待确认/);
+    assert.match(current, /下载图片.*上游返回 HTTP 错误.*诊断编号 1234567890abcdef1234567890abcdef.*HTTP 503.*用量待确认/);
     assert.doesNotMatch(current, /提交生图|worker_failed/);
     assert.match(description({diagnostic: {id, stage: 'unknown', code: 'worker_failed'}}), /阶段未知.*原因未分类.*诊断编号/);
     assert.doesNotMatch(description({diagnostic: {id: 'invalid-id', stage: 'stream', code: 'upstream_stream_error'}}), /invalid-id|诊断编号|提交生图|上游响应流异常/);
@@ -102,7 +117,7 @@ test('unknown total shows each reported remaining unit even without history or a
         assert.equal(row.byClass('qs-meter-top')[0].text, '剩余' + balance + '总额待确认');
     }
     assert.equal(render({quota_remaining: 0}).byClass('qs-unit').length, 0);
-    assert.match(render({quota_remaining: null}).text, /剩余未知总额待确认暂无使用记录/);
+    assert.match(render({quota_remaining: null}).text, /剩余未知总额待确认额度核验时间未知暂无使用记录/);
 });
 
 test('unassigned current-cycle events show recorded debits and share the next available unit for unpaid failures', () => {
@@ -114,14 +129,14 @@ test('unassigned current-cycle events show recorded debits and share the next av
     const lastFail = row.byClass('qs-failed')[0];
     lastFail.dispatchEvent(Object.assign(new Event('pointerenter'), {pointerType: 'mouse'}));
     assert.equal((row.byClass('qs-detail')[0].text.match(/上游响应超时/g) || []).length, 2);
-    assert.match(row.byClass('qs-detail')[0].text, /可用额度.*未扣额度/);
+    assert.match(row.byClass('qs-detail')[0].text, /可用额度.*未记本地用量/);
     const success = event(3, 'success', 'used', {cycle_reset_at: reset});
     const updated = renderCurrent([...failures, success], 4);
     assert.equal(updated.byClass('qs-open').length, 4);
     assert.equal(updated.byClass('qs-scar').length, 1);
     updated.byClass('qs-scar')[0].dispatchEvent(new Event('click'));
     assert.equal(updated.byClass('qs-log-failure').length, 2);
-    assert.match(updated.byClass('qs-detail')[0].text, /成功出图.*已扣额度/);
+    assert.match(updated.byClass('qs-detail')[0].text, /成功出图.*已记本地用量/);
     assert.equal(updated.byClass('qs-meter-top')[0].text, '剩余4总额待确认');
 });
 
@@ -136,7 +151,7 @@ test('uncertain charge and previous-cycle events stay outside the reported remai
     const [uncertain] = row.byClass('qs-uncertain');
     assert.match(uncertain.text, /× 失败 1 次/);
     uncertain.dispatchEvent(new Event('focus'));
-    assert.match(row.byClass('qs-detail')[0].text, /token_revoked.*HTTP 401.*扣额待确认/);
+    assert.match(row.byClass('qs-detail')[0].text, /token_revoked.*HTTP 401.*用量待确认/);
     assert.doesNotMatch(row.byClass('qs-detail')[0].text, /上游响应超时/);
     const other = row.byClass('qs-unassigned').find(node => node.text.startsWith('其他尝试'));
     other.dispatchEvent(new Event('click'));
@@ -156,7 +171,7 @@ test('a delivered image survives a change in two still-future refill estimates w
     assert.equal(row.byClass('qs-open').length, 4);
     assert.equal(row.byClass('qs-attempts').length, 0);
     assert.equal(row.byClass('qs-meter-top')[0].text, '剩余4总额待确认');
-    assert.match(green['aria-label'], /成功出图.*已扣额度.*预计重置时间已调整.*槽位待确认/);
+    assert.match(green['aria-label'], /成功出图.*已记本地用量.*预计重置时间已调整.*槽位待确认/);
     assert.doesNotMatch(green['aria-label'], /第.*格/);
     green.dispatchEvent(Object.assign(new Event('pointerenter'), {pointerType: 'mouse'}));
     assert.match(row.byClass('qs-detail')[0].text, /成功出图.*槽位待确认/);
@@ -172,7 +187,7 @@ test('changed estimates keep each confirmed debit independent and never attach a
     const row = render({quota_remaining: 2, quota_reset_at: reset, recent_usage: [later, debit, earlier]});
     assert.equal(row.byClass('qs-unit').length, 4);
     assert.match(row.byClass('qs-unit')[0].className, /qs-failed qs-charged/);
-    assert.match(row.byClass('qs-unit')[0]['aria-label'], /本地图片放大失败.*已扣额度.*槽位待确认/);
+    assert.match(row.byClass('qs-unit')[0]['aria-label'], /本地图片放大失败.*已记本地用量.*槽位待确认/);
     assert.match(row.byClass('qs-unit')[1].className, /qs-good/);
     assert.equal(row.byClass('qs-scar').length, 0);
     assert.equal(row.byClass('qs-attempt').length, 1);
@@ -239,6 +254,20 @@ test('known balance with large unknown capacity paginates slots and moves focus 
         assert.equal(document.activeElement, group[1]);
         assert.equal(group[0].tabIndex, -1);
         assert.equal(group[1].tabIndex, 0);
+        const root = new Element('div');
+        root.append(row);
+        group[1].dispatchEvent(new Event('click'));
+        const saved = window.imageSupplyQuota.capture(root);
+        const refreshed = window.imageSupplyQuota.renderRow({
+            account_id: 5, image_supply: {quota_remaining: 120, quota_total}
+        }, {status: '生成中', canDispatch: false});
+        root.replaceChildren(refreshed);
+        window.imageSupplyQuota.restore(root, saved);
+        const restored = refreshed.byClass('qs-unit');
+        assert.equal(document.activeElement, restored[1]);
+        assert.equal(restored[0].tabIndex, -1);
+        assert.equal(restored[1].tabIndex, 0);
+        assert.match(refreshed.byClass('qs-detail')[0].text, /52.*当前暂不可派单/);
         rack.byClass('qs-slot-paging')[0].children[2].dispatchEvent(new Event('click'));
         group = rack.byClass('qs-unit');
         assert.equal(group.length, 20);
@@ -252,5 +281,5 @@ test('a failed delivery with a confirmed debit keeps its slot and specific reaso
     const [slot] = row.byClass('qs-unit');
     assert.match(slot.className, /qs-failed qs-charged/);
     slot.dispatchEvent(new Event('focus'));
-    assert.match(row.byClass('qs-detail')[0].text, /本地图片放大失败.*已扣额度/);
+    assert.match(row.byClass('qs-detail')[0].text, /本地图片放大失败.*已记本地用量/);
 });

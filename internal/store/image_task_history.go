@@ -268,6 +268,16 @@ func imageReceiptResult(binding imageBinding, row ImageRemoteAccount, created in
 }
 
 func imageInstalledIdentity(binding imageBinding, row ImageRemoteAccount) bool {
+	if !imageInstalledProfile(binding, row) {
+		return false
+	}
+	if binding.EnrollmentSource == ImageSourceDirect && (row.QuotaRemaining == nil || row.quotaUnverified()) {
+		return false
+	}
+	return row.QuotaRemaining == nil || *row.QuotaRemaining >= 0 && (row.State != "ready" || *row.QuotaRemaining > 0)
+}
+
+func imageInstalledProfile(binding imageBinding, row ImageRemoteAccount) bool {
 	if row.TerminalBlocked || row.CredentialRevision <= 0 || row.WebUserID == nil {
 		return false
 	}
@@ -284,12 +294,7 @@ func imageInstalledIdentity(binding imageBinding, row ImageRemoteAccount) bool {
 	if row.PlanType != nil && strings.ToLower(strings.TrimSpace(*row.PlanType)) != "free" {
 		return false
 	}
-	if binding.EnrollmentSource == ImageSourceDirect && (row.PlanType == nil || row.WorkspaceID == nil ||
-		row.QuotaRemaining == nil || *row.QuotaRemaining < 0 || row.State == "ready" && *row.QuotaRemaining == 0) {
-		return false
-	}
-
-	return row.QuotaRemaining == nil || *row.QuotaRemaining >= 0 && (row.State != "ready" || *row.QuotaRemaining > 0)
+	return binding.EnrollmentSource != ImageSourceDirect || row.PlanType != nil && row.WorkspaceID != nil
 }
 
 func imageObservationTime(observedAt time.Time, created int64, now time.Time) time.Time {

@@ -97,6 +97,7 @@ let rejectOrigin = false;
 let failSettings = false;
 let failList = false;
 let settingsGate, listGate;
+let listAsOf = '2026-11-29T12:30:00Z';
 const response = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
 window.adminFetch = async (url, options = {}) => {
     requests.push({url, options});
@@ -105,19 +106,19 @@ window.adminFetch = async (url, options = {}) => {
         return response(200, settings);
     }
     if (url === '/api/image-supply/settings') {
-        await settingsGate;
+        const delayed = await settingsGate;
         if (failSettings) throw Error('settings unavailable');
-        return response(200, settings);
+        return response(200, delayed || settings);
     }
     if (url.startsWith('/api/image-supply/accounts?')) {
-        await listGate;
+        const delayed = await listGate;
         if (failList) return response(503);
         const query = new URL(url, 'http://localhost').searchParams;
         const page = Number(query.get('page')); const pageSize = Number(query.get('page_size'));
         const search = query.get('q');
         const matched = search ? listRows.filter(row => row.email?.includes(search) || String(row.account_id) === search) : listRows;
-        return response(200, {rows: matched.slice((page - 1) * pageSize, page * pageSize), total: matched.length, overview,
-            page, page_size: pageSize, as_of: null});
+        return response(200, delayed || {rows: matched.slice((page - 1) * pageSize, page * pageSize), total: matched.length, overview,
+            page, page_size: pageSize, as_of: listAsOf});
     }
     if (url === '/api/image-supply/actions') {
         if (failActions) { failActions = false; throw Error('lost response'); }
@@ -259,8 +260,29 @@ async function main() {
     assert.doesNotMatch(legacy.textContent, /触发重授权|已自动重登/);
     assert.match(unsafe.textContent, /服务未提供可显示的原因/);
     assert.doesNotMatch(unsafe.textContent, /PRIVATE/);
-    assert.match(quotaWait.textContent, /下次额度检查.*21:00:00/);
+    assert.match(quotaWait.textContent, /计划检查.*21:00:00/);
     assert.doesNotMatch(quotaWait.textContent, /下次重试/);
+
+    const [occupied, awaiting, rateLimited, transient, newerBlock, paused] = await showRows([
+        diagnostics({state: 'ready', quota_remaining: 4, dispatch_block_reason: 'generation_lease', quota_checked_at: '2026-11-29T12:20:00Z'}),
+        diagnostics({state: 'quota_wait', quota_remaining: null, dispatch_block_reason: 'quota_unknown', quota_observation_code: 'quota_exhausted',
+            quota_recheck_not_before: '2026-11-29T12:22:00Z'}),
+        diagnostics({state: 'ready', quota_remaining: 3, dispatch_block_reason: 'upstream_rate_limited'}),
+        diagnostics({state: 'quota_wait', quota_remaining: 3, quota_observation_code: 'upstream_timeout'}),
+        diagnostics({state: 'ready', quota_remaining: 3, dispatch_block_reason: 'UNKNOWN_REMOTE_VALUE'}),
+        diagnostics({state: 'paused', quota_remaining: 3, dispatch_block_reason: 'generation_lease'})
+    ]);
+    assert.match(occupied.textContent, /生成中.*上次余额 4.*额度最近核验.*20:20:00/);
+    assert.match(awaiting.textContent, /待核对额度.*最早可复核.*20:22:00.*排队时可能推后.*最近额度观察.*quota_exhausted/);
+    assert.match(rateLimited.textContent, /上游限流.*上次余额 3/);
+    assert.match(transient.textContent, /暂缓使用.*上次余额 3.*最近额度观察.*upstream_timeout/);
+    assert.match(newerBlock.textContent, /状态待确认/);
+    assert.doesNotMatch(newerBlock.textContent, /UNKNOWN_REMOTE_VALUE/);
+    assert.match(paused.textContent, /已暂停/);
+    assert.equal(supply('BoundLabel').textContent, '已接入');
+    assert.match(supply('Settings').textContent, /生图服务最近完整同步 · 尚未完成同步/);
+    await showRows([]);
+    assert.match(supply('ListNotice').textContent, /暂无供应账号.*清单更新时间/);
 
     listRows = Array.from({length: 101}, (_, index) => ({...row, account_id: index + 1}));
     await showRows(listRows);
@@ -309,13 +331,14 @@ async function main() {
     failSettings = true;
     await document.getElementById('freeRefresh').emit('click'); await tick();
     assert.match(supply('Pending').textContent, /接入设置待确认/);
-    assert.equal(supply('RefreshStatus').textContent, '供应设置刷新失败，请重试。');
+    assert.match(supply('RefreshStatus').textContent, /^清单已刷新 \d{2}:\d{2}:\d{2} · 供应设置刷新失败，请重试。$/);
     failList = true;
     await document.getElementById('freeRefresh').emit('click'); await tick();
     assert.equal(supply('RefreshStatus').textContent, '账号清单和供应设置刷新失败，请重试。');
     failSettings = false;
     await document.getElementById('freeRefresh').emit('click'); await tick();
     assert.equal(supply('RefreshStatus').textContent, '账号清单刷新失败，请重试。');
+    assert.match(supply('ListNotice').textContent, /已显示清单可能过期 · 清单更新时间/);
     failList = false;
 
     const refresh = document.getElementById('freeRefresh');
@@ -331,7 +354,41 @@ async function main() {
     assert.equal(status.textContent, '刷新中…');
     finishSettings(); await tick();
     assert.equal(refresh.disabled, false);
-    assert.match(status.textContent, /^已刷新 .*\d{1,2}:\d{2}:\d{2}$/);
+    assert.match(status.textContent, /^清单已刷新 \d{2}:\d{2}:\d{2}$/);
+    settingsGate = listGate = undefined;
+
+    settingsGate = new Promise(resolve => { finishSettings = resolve; });
+    listGate = new Promise(resolve => { finishList = resolve; });
+    await refresh.emit('click');
+    settingsGate = listGate = undefined;
+    settings = {...settings, last_reconciled_at: '2026-11-29T12:28:00Z'};
+    listAsOf = '2026-11-29T12:31:00Z';
+    await runTimer(60000);
+    assert.match(supply('Settings').textContent, /生图服务最近完整同步.*20:28:00.*状态可能过期/);
+    assert.match(supply('ListNotice').textContent, /清单更新时间.*20:31/);
+    const acknowledged = status.textContent;
+    finishSettings({...settings, last_reconciled_at: '2026-11-29T12:27:00Z'});
+    finishList({rows: [], total: 0, overview, as_of: '2026-11-29T12:29:00Z'});
+    await tick();
+    assert.equal(status.textContent, acknowledged);
+    assert.match(supply('Settings').textContent, /生图服务最近完整同步.*20:28:00/);
+    assert.match(supply('ListNotice').textContent, /清单更新时间.*20:31/);
+    assert.equal(supply('Rows').children.length, 25);
+
+    settingsGate = new Promise(resolve => { finishSettings = resolve; });
+    listGate = new Promise(resolve => { finishList = resolve; });
+    await refresh.emit('click');
+    await runTimer(15000);
+    await runTimer(15000);
+    assert.ok(requests.slice(-2).every(({options}) => options.signal.aborted));
+    finishSettings({...settings, last_reconciled_at: '2026-11-29T12:50:00Z'});
+    finishList({rows: [], total: 0, overview, as_of: '2026-11-29T12:51:00Z'});
+    await tick();
+    assert.equal(refresh.disabled, false);
+    assert.equal(status.textContent, '账号清单和供应设置刷新失败，请重试。');
+    assert.match(supply('Settings').textContent, /生图服务最近完整同步.*20:28:00.*设置可能过期/);
+    assert.match(supply('ListNotice').textContent, /已显示清单可能过期 · 清单更新时间.*20:31/);
+    assert.equal(supply('Rows').children.length, 25);
     settingsGate = listGate = undefined;
 
     settings = {...settings, configured: false, paused_reason: null};

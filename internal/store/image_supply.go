@@ -386,24 +386,27 @@ type ImageObservation struct {
 
 type ImageRemoteAccount struct {
 	ImageUsageSnapshot
-	SourceInstance     string            `json:"source_instance"`
-	OperationID        string            `json:"operation_id"`
-	DesiredState       string            `json:"desired_state"`
-	State              string            `json:"state"`
-	AccountID          int64             `json:"account_id"`
-	AcceptedRevision   int64             `json:"accepted_revision"`
-	ActiveRevision     int64             `json:"active_revision"`
-	CredentialRevision int64             `json:"credential_revision"`
-	Permanent          bool              `json:"permanent"`
-	TerminalBlocked    bool              `json:"terminal_blocked"`
-	WebUserID          *string           `json:"web_user_id"`
-	WorkspaceID        *string           `json:"workspace_id"`
-	PlanType           *string           `json:"plan_type"`
-	QuotaRemaining     *int              `json:"quota_remaining"`
-	QuotaResetAt       *time.Time        `json:"quota_reset_at"`
-	CheckedAt          *time.Time        `json:"checked_at"`
-	NextCheckAt        *time.Time        `json:"next_check_at"`
-	Observation        *ImageObservation `json:"observation"`
+	SourceInstance        string            `json:"source_instance"`
+	OperationID           string            `json:"operation_id"`
+	DesiredState          string            `json:"desired_state"`
+	State                 string            `json:"state"`
+	AccountID             int64             `json:"account_id"`
+	AcceptedRevision      int64             `json:"accepted_revision"`
+	ActiveRevision        int64             `json:"active_revision"`
+	CredentialRevision    int64             `json:"credential_revision"`
+	Permanent             bool              `json:"permanent"`
+	TerminalBlocked       bool              `json:"terminal_blocked"`
+	WebUserID             *string           `json:"web_user_id"`
+	WorkspaceID           *string           `json:"workspace_id"`
+	PlanType              *string           `json:"plan_type"`
+	QuotaRemaining        *int              `json:"quota_remaining"`
+	QuotaResetAt          *time.Time        `json:"quota_reset_at"`
+	QuotaCheckedAt        *time.Time        `json:"quota_checked_at,omitempty"`
+	QuotaRecheckNotBefore *time.Time        `json:"quota_recheck_not_before,omitempty"`
+	DispatchBlockReason   string            `json:"dispatch_block_reason,omitempty"`
+	CheckedAt             *time.Time        `json:"checked_at"`
+	NextCheckAt           *time.Time        `json:"next_check_at"`
+	Observation           *ImageObservation `json:"observation"`
 }
 
 type imageBinding struct {
@@ -686,18 +689,22 @@ type ImageSupplyAction struct {
 
 type ImageSupplyStatus struct {
 	ImageUsageSnapshot
-	EnrollmentSource string                 `json:"enrollment_source"`
-	Revision         int64                  `json:"revision"`
-	State            string                 `json:"state"`
-	Reason           string                 `json:"reason"`
-	QuotaRemaining   *int                   `json:"quota_remaining"`
-	QuotaResetAt     *time.Time             `json:"quota_reset_at"`
-	CheckedAt        *time.Time             `json:"checked_at"`
-	NextRetryAt      *time.Time             `json:"next_retry_at"`
-	NextCheckAt      *time.Time             `json:"next_check_at,omitempty"`
-	CurrentTask      *ImageSupplyTaskStatus `json:"current_task,omitempty"`
-	UpdatedAt        time.Time              `json:"updated_at"`
-	Stale            bool                   `json:"stale"`
+	EnrollmentSource      string                 `json:"enrollment_source"`
+	Revision              int64                  `json:"revision"`
+	State                 string                 `json:"state"`
+	Reason                string                 `json:"reason"`
+	QuotaRemaining        *int                   `json:"quota_remaining"`
+	QuotaResetAt          *time.Time             `json:"quota_reset_at"`
+	QuotaCheckedAt        *time.Time             `json:"quota_checked_at,omitempty"`
+	QuotaRecheckNotBefore *time.Time             `json:"quota_recheck_not_before,omitempty"`
+	DispatchBlockReason   string                 `json:"dispatch_block_reason,omitempty"`
+	QuotaObservationCode  string                 `json:"quota_observation_code,omitempty"`
+	CheckedAt             *time.Time             `json:"checked_at"`
+	NextRetryAt           *time.Time             `json:"next_retry_at"`
+	NextCheckAt           *time.Time             `json:"next_check_at,omitempty"`
+	CurrentTask           *ImageSupplyTaskStatus `json:"current_task,omitempty"`
+	UpdatedAt             time.Time              `json:"updated_at"`
+	Stale                 bool                   `json:"stale"`
 }
 
 // Attempts counts browser logins started by this task, including those before
@@ -881,6 +888,19 @@ func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid in
 			QuotaRemaining: b.Remote.QuotaRemaining, QuotaResetAt: b.Remote.QuotaResetAt, CheckedAt: b.Remote.CheckedAt,
 			UpdatedAt: time.UnixMilli(b.UpdatedAt).UTC(),
 			Stale:     cfg.LastReconciledAt == nil || now.Sub(*cfg.LastReconciledAt) > 3*time.Minute}
+		if b.currentActiveRemote(cfg.Source, aid) && (b.State != "ready" || b.Remote.State == "ready") {
+			status.QuotaCheckedAt = b.Remote.QuotaCheckedAt
+			status.QuotaRecheckNotBefore = b.Remote.QuotaRecheckNotBefore
+			status.DispatchBlockReason = imageDispatchBlockReason(b.Remote.DispatchBlockReason)
+			if ob := b.Remote.Observation; ob != nil && ob.ID != "" && ob.ManagedRevision == b.ActiveRevision && ob.CredentialRevision == b.CredentialRevision {
+				switch ob.Code {
+				case "quota_unknown", "quota_exhausted", "upstream_429", "upstream_timeout", "upstream_5xx":
+					status.QuotaObservationCode = ob.Code
+				}
+			}
+		} else if b.State == "ready" {
+			status.DispatchBlockReason = "unknown"
+		}
 		total := status.successfulImages()
 		status.SuccessfulImagesTotal = &total
 		if task != nil {
@@ -903,6 +923,27 @@ const retiredImageSupplySQL = `(state='removed' AND EXISTS (
  SELECT 1 FROM accounts WHERE id=auth_account_id
  AND (status IN ('deleted','deactivated','deleted_or_deactivated') OR sub2_policy='official_unavailable')))`
 
+func imageDispatchBlockReason(reason string) string {
+	switch reason {
+	case "", "quota_zero", "quota_unknown", "quota_stale", "upstream_rate_limited", "maintenance_lease", "generation_lease":
+		return reason
+	default:
+		return "unknown"
+	}
+}
+
+func (b imageBinding) currentActiveRemote(source string, accountID int64) bool {
+	return b.DesiredState == "active" && !b.Permanent && b.ManagedRevision == b.ActiveRevision && b.effectiveActiveRemote(source, accountID)
+}
+
+func (b imageBinding) effectiveActiveRemote(source string, accountID int64) bool {
+	r := b.Remote
+	return b.ActiveRevision > 0 && b.AcceptedRevision == b.ActiveRevision && b.CredentialRevision > 0 && !b.TerminalBlocked &&
+		r.SourceInstance == source && r.AccountID == accountID && r.DesiredState == "active" &&
+		r.AcceptedRevision == b.ActiveRevision && r.ActiveRevision == b.ActiveRevision &&
+		r.CredentialRevision == b.CredentialRevision && !r.TerminalBlocked
+}
+
 // Pool counts exclude removed official terminal accounts. Lifetime generation totals
 // retain their history. Free coverage uses the Free account list's availability.
 func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf time.Time) (*ImageSupplyOverview, error) {
@@ -912,7 +953,8 @@ func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf 
 		covered       bool
 	}
 	states := make(map[int64]bindingSummary)
-	rows, err := tx.QueryContext(ctx, `SELECT auth_account_id,state,enrollment_source, (state='ready' OR (state='quota_wait' AND accepted_revision=active_revision AND active_revision=managed_revision AND active_revision>0 AND credential_revision>0 AND terminal_blocked=0)),json_extract(remote_json,'$.quota_remaining'),json_extract(remote_json,'$.quota_total'),
+	rows, err := tx.QueryContext(ctx, `SELECT auth_account_id,state,enrollment_source, (state='ready' OR (state='quota_wait' AND accepted_revision=active_revision AND active_revision=managed_revision AND active_revision>0 AND credential_revision>0 AND terminal_blocked=0)),
+ desired_state,managed_revision,accepted_revision,active_revision,credential_revision,permanent,terminal_blocked,remote_json,
  `+successfulImagesSQL+`,`+retiredImageSupplySQL+`
  FROM image_bindings WHERE source_instance=? AND target_instance=?`, cfg.Source, cfg.Target)
 	if err != nil {
@@ -920,11 +962,14 @@ func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf 
 	}
 	defer rows.Close()
 	for rows.Next() {
+		var b imageBinding
 		var id, generated int64
 		var binding bindingSummary
-		var quota, total sql.NullInt64
+		var raw string
 		var retired bool
-		if err := rows.Scan(&id, &binding.state, &binding.source, &binding.covered, &quota, &total, &generated, &retired); err != nil {
+		if err := rows.Scan(&id, &binding.state, &binding.source, &binding.covered,
+			&b.DesiredState, &b.ManagedRevision, &b.AcceptedRevision, &b.ActiveRevision, &b.CredentialRevision, &b.Permanent, &b.TerminalBlocked,
+			&raw, &generated, &retired); err != nil {
 			return nil, err
 		}
 		states[id] = binding
@@ -938,18 +983,25 @@ func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf 
 		} else {
 			result.BindingsAuthFree++
 		}
-		result.QuotaMax = max(result.QuotaMax, quota.Int64)
-		if binding.state == "ready" {
+		if binding.state != "ready" ||
+			b.DesiredState != "active" || b.ManagedRevision <= 0 || b.AcceptedRevision != b.ManagedRevision ||
+			b.ActiveRevision != b.ManagedRevision || b.CredentialRevision <= 0 || b.TerminalBlocked {
+			continue
+		}
+		if err := json.Unmarshal([]byte(raw), &b.Remote); err != nil {
+			return nil, err
+		}
+		r := b.Remote
+		if b.currentActiveRemote(cfg.Source, id) && r.State == "ready" && r.DispatchBlockReason == "" &&
+			r.QuotaRemaining != nil && *r.QuotaRemaining > 0 {
 			result.Ready++
-			if total.Valid && total.Int64 >= 0 {
-				result.QuotaTotal += total.Int64
+			quota := int64(*r.QuotaRemaining)
+			result.QuotaRemaining += quota
+			result.QuotaMax = max(result.QuotaMax, quota)
+			if r.QuotaTotal != nil && *r.QuotaTotal >= 0 {
+				result.QuotaTotal += int64(*r.QuotaTotal)
 			} else {
 				result.QuotaTotalUnknown++
-			}
-			if quota.Valid && quota.Int64 >= 0 {
-				result.QuotaRemaining += quota.Int64
-			} else {
-				result.QuotaUnknown++
 			}
 		}
 	}
@@ -1630,10 +1682,11 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 		return ErrImageStale
 	}
 	var receiptID, receiptCreated int64
+	var receiptState, receiptResult string
 	var breakerTrial bool
-	if err = tx.QueryRowContext(ctx, `SELECT id,created_at,breaker_trial FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id=?
+	if err = tx.QueryRowContext(ctx, `SELECT id,created_at,breaker_trial,state,result_json FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id=?
  AND desired_state=? AND permanent=? AND sent=1 AND phase IN ('apply','verify')`, b.ID, row.AcceptedRevision, row.OperationID,
-		row.DesiredState, row.Permanent).Scan(&receiptID, &receiptCreated, &breakerTrial); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		row.DesiredState, row.Permanent).Scan(&receiptID, &receiptCreated, &breakerTrial, &receiptState, &receiptResult); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if receiptID == 0 {
@@ -1648,9 +1701,47 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 	}
 	installed := !row.TerminalBlocked && row.DesiredState == "active" && row.ActiveRevision == row.AcceptedRevision &&
 		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
+	ob := row.Observation
+	activeObservation := ob != nil && ob.ID != "" && ob.ManagedRevision > 0 && ob.ManagedRevision == row.ActiveRevision && ob.CredentialRevision > 0 && ob.CredentialRevision == row.CredentialRevision
 	if installed {
 		if !imageInstalledIdentity(b, row) {
-			return ErrImageConflict
+			quotaWait := row.State == "quota_wait"
+			authInvalid := row.State == "reauth_required" && row.WebUserID != nil && activeObservation && imageAuthInvalid(ob, *row.WebUserID)
+			if b.EnrollmentSource != ImageSourceDirect || !quotaWait && !authInvalid || row.QuotaRemaining != nil && !row.quotaUnverified() ||
+				b.TerminalBlocked || !imageInstalledProfile(b, row) {
+				return ErrImageConflict
+			}
+			switch receiptState {
+			case "queued", "running", "retry_wait":
+				// Missing quota keeps this candidate pending without consuming its payload.
+				if quotaWait && b.DesiredState == "active" && !b.Permanent && row.ActiveRevision == b.ManagedRevision {
+					return nil
+				}
+				return ErrImageConflict
+			case "done":
+				if !b.effectiveActiveRemote(cfg.Source, row.AccountID) || b.Remote.OperationID != row.OperationID ||
+					b.WebUserID == "" || b.Remote.WebUserID == nil || strings.TrimSpace(*b.Remote.WebUserID) != strings.TrimSpace(b.WebUserID) ||
+					b.Remote.WorkspaceID == nil || b.Remote.PlanType == nil || !imageInstalledProfile(b, b.Remote) {
+					return ErrImageConflict
+				}
+				var result imageOperationResult
+				if err := json.Unmarshal([]byte(receiptResult), &result); err != nil {
+					return err
+				}
+				if result.Outcome != "installed" || result.AcceptedRevision != b.AcceptedRevision ||
+					result.ActiveRevision != b.ActiveRevision || result.CredentialRevision <= 0 || result.CredentialRevision > b.CredentialRevision {
+					return ErrImageConflict
+				}
+				if b.Permanent {
+					// Let permanent removal deliver after its point read without writing the old active receipt.
+					if b.DesiredState == "removed" && row.AcceptedRevision < b.ManagedRevision {
+						return nil
+					}
+					return ErrImageConflict
+				}
+			default:
+				return ErrImageConflict
+			}
 		}
 		webUser = strings.TrimSpace(*row.WebUserID)
 	}
@@ -1671,8 +1762,6 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 		return err
 	}
 	b.AcceptedRevision, b.ActiveRevision, b.CredentialRevision = row.AcceptedRevision, row.ActiveRevision, row.CredentialRevision
-	ob := row.Observation
-	activeObservation := ob != nil && ob.ID != "" && ob.ManagedRevision > 0 && ob.ManagedRevision == row.ActiveRevision && ob.CredentialRevision > 0 && ob.CredentialRevision == row.CredentialRevision
 	if activeObservation && row.TerminalBlocked && row.State == "removed" && ob.Kind == "official_terminal" && b.WebUserID != "" && ob.ObservedWebUserID != nil &&
 		strings.TrimSpace(*ob.ObservedWebUserID) == strings.TrimSpace(b.WebUserID) && ob.SourceEndpoint != nil && (*ob.SourceEndpoint == "web_me" || *ob.SourceEndpoint == "web_accounts") &&
 		(ob.Code == "account_deleted" || ob.Code == "account_deactivated") && ob.ID != b.ObservationID {

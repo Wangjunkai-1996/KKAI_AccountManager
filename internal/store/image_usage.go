@@ -158,6 +158,20 @@ func (s *ImageUsageSnapshot) normalize() bool {
 }
 
 func (row *ImageRemoteAccount) mergeUsage(previous ImageRemoteAccount) {
+	row.DispatchBlockReason = imageDispatchBlockReason(row.DispatchBlockReason)
+	quotaUnavailable := row.quotaUnverified() || row.QuotaRemaining == nil &&
+		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
+	row.mergeUsageSnapshot(previous)
+	if quotaUnavailable {
+		row.QuotaRemaining = nil
+	}
+}
+
+func (row ImageRemoteAccount) quotaUnverified() bool {
+	return row.DispatchBlockReason == "quota_unknown" || row.DispatchBlockReason == "quota_stale"
+}
+
+func (row *ImageRemoteAccount) mergeUsageSnapshot(previous ImageRemoteAccount) {
 	if row.UsageRevision == nil {
 		// Older producers still report quota and lifecycle changes. Retain the
 		// recorded history, but never carry a total into an unconfirmed period.
@@ -171,7 +185,7 @@ func (row *ImageRemoteAccount) mergeUsage(previous ImageRemoteAccount) {
 	if !row.ImageUsageSnapshot.normalize() || previous.UsageRevision != nil && *row.UsageRevision < *previous.UsageRevision {
 		row.ImageUsageSnapshot = previous.ImageUsageSnapshot
 		if previous.UsageRevision != nil {
-			row.QuotaRemaining, row.QuotaResetAt = previous.QuotaRemaining, previous.QuotaResetAt
+			row.retainQuota(previous)
 		}
 		return
 	}
@@ -187,8 +201,15 @@ func (row *ImageRemoteAccount) mergeUsage(previous ImageRemoteAccount) {
 	}
 	if previous.UsageRevision != nil && *row.UsageRevision == previousRevision {
 		// The producer can gain its cumulative field between two events.
+		checkedAt := row.QuotaCheckedAt
+		sameBalance := row.QuotaRemaining != nil && previous.QuotaRemaining != nil && *row.QuotaRemaining == *previous.QuotaRemaining &&
+			(row.QuotaResetAt == nil && previous.QuotaResetAt == nil ||
+				row.QuotaResetAt != nil && previous.QuotaResetAt != nil && row.QuotaResetAt.Equal(*previous.QuotaResetAt))
 		row.ImageUsageSnapshot = previous.ImageUsageSnapshot
-		row.QuotaRemaining, row.QuotaResetAt = previous.QuotaRemaining, previous.QuotaResetAt
+		row.retainQuota(previous)
+		if checkedAt == nil || sameBalance && row.QuotaCheckedAt == nil {
+			row.QuotaCheckedAt = checkedAt
+		}
 	}
 	row.SuccessfulImagesTotal = &total
 	if previous.LastUsedAt != nil && (row.LastUsedAt == nil || previous.LastUsedAt.After(*row.LastUsedAt)) {
@@ -197,4 +218,12 @@ func (row *ImageRemoteAccount) mergeUsage(previous ImageRemoteAccount) {
 	if row.QuotaResetAt == nil {
 		row.CycleSuccessRanges = nil
 	}
+}
+
+func (row *ImageRemoteAccount) retainQuota(previous ImageRemoteAccount) {
+	if previous.ActiveRevision != row.ActiveRevision || previous.CredentialRevision != row.CredentialRevision {
+		row.QuotaTotal, row.CycleSuccessRanges = nil, nil
+		return
+	}
+	row.QuotaRemaining, row.QuotaResetAt, row.QuotaCheckedAt = previous.QuotaRemaining, previous.QuotaResetAt, previous.QuotaCheckedAt
 }

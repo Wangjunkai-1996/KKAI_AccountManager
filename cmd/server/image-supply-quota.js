@@ -79,11 +79,11 @@
             if (hasDiagnostic) parts.push('诊断编号 ' + diagnostic.id);
         }
         if (Number.isInteger(event.http_status) && event.http_status >= 100 && event.http_status <= 599) parts.push('HTTP ' + event.http_status);
-        parts.push(event.charge === 'used' ? '已扣额度' : event.charge === 'unused' ? '未扣额度' : '扣额待确认');
+        parts.push(event.charge === 'used' ? '已记本地用量' : event.charge === 'unused' ? '未记本地用量' : '用量待确认');
         return parts.join(' · ');
     }
 
-    function renderRow(row, {expanded = false, details = [], status = ''} = {}) {
+    function renderRow(row, {expanded = false, details = [], status = '', canDispatch = true} = {}) {
         const supply = row.image_supply || {};
         const total = validCount(supply.quota_total) ? supply.quota_total : null;
         const remaining = validCount(supply.quota_remaining) ? supply.quota_remaining : null;
@@ -151,12 +151,15 @@
         account.append(avatar, identity);
         const meter = el('div', 'qs-meter');
         const count = el('div', 'qs-meter-top');
-        count.append(el('span', '', '剩余'), el('strong', '', remaining === null ? '未知' : String(remaining)),
+        const previousBalance = remaining > 0 && !canDispatch;
+        count.append(el('span', '', previousBalance ? '上次余额' : '剩余'), el('strong', '', remaining === null ? '未知' : String(remaining)),
             el('span', '', total === null ? '总额待确认' : '/ ' + total));
         const rail = el('div', 'qs-rack');
         rail.setAttribute('role', 'group');
-        rail.setAttribute('aria-label', total === null ? '已记录扣额和当前剩余额度' : '本周期额度槽位');
+        rail.setAttribute('aria-label', total === null ? '本地用量和剩余额度' : '本周期额度槽位');
         meter.append(count);
+        const quotaAt = milliseconds(supply.quota_checked_at);
+        if (row.image_supply) meter.append(el('small', 'qs-gap', Number.isFinite(quotaAt) ? '额度核验 ' + fullDate.format(quotaAt) : '额度核验时间未知'));
         if (visibleUnits > 0 || total !== null) meter.append(rail);
 
         const when = el('div', 'qs-time', Number.isFinite(usedAt) ? clock.format(usedAt) : '—');
@@ -260,6 +263,9 @@
             } else if (position <= spent) {
                 tone = 'qs-spent';
                 message = '此份额度已消耗，暂无逐次使用记录';
+            } else if (!canDispatch) {
+                tone = 'qs-unverified';
+                message = '当前暂不可派单';
             }
             return mark('第 ' + position + ' 格', 'slot-' + cycleKey + '-' + position, tone, message,
                 failed && !success ? history.slice(0, -1) : history, failed);
@@ -272,13 +278,14 @@
                 const tone = failed ? 'qs-failed qs-charged' : history.length > 1 ? 'qs-good qs-scar' : 'qs-good';
                 const adjusted = milliseconds(result.cycle_reset_at) !== resetAt;
                 const message = describe(result) + (adjusted ? ' · 预计重置时间已调整 · 槽位待确认' : '');
-                return mark('已记录扣额', 'slot-used-' + result.seq + '-' + result.at, tone, message, history.slice(0, -1), failed);
+                return mark('已记本地用量', 'slot-used-' + result.seq + '-' + result.at, tone, message, history.slice(0, -1), failed);
             }
             const available = position - observedUsed.length;
             const failure = available === 1 ? pendingFailures.at(-1) : null;
-            return mark('可用额度 · 第 ' + available + ' 份',
+            return mark((canDispatch ? '可用额度' : '上次余额') + ' · 第 ' + available + ' 份',
                 'slot-' + cycleKey + (failure ? '-retry-' + failure.seq : '-available-' + available),
-                failure ? 'qs-failed' : 'qs-open', failure ? describe(failure) : '当前可用',
+                failure ? 'qs-failed' : canDispatch ? 'qs-open' : 'qs-unverified',
+                failure ? describe(failure) : canDispatch ? '当前可用' : '当前暂不可派单',
                 failure ? pendingFailures.slice(0, -1) : [], !!failure);
         }
         const perPage = 50;
@@ -324,7 +331,7 @@
             units[position].focus();
         });
         if (uncertain.length) {
-            const text = '失败 ' + uncertain.length + ' 次 · 扣额待确认';
+            const text = '失败 ' + uncertain.length + ' 次 · 用量待确认';
             const trigger = button('qs-unassigned qs-uncertain');
             trigger.append(el('span', 'qs-log-failure', '× ' + text));
             meter.append(inspectable(trigger, 'uncertain-' + cycleKey, text,
@@ -361,6 +368,9 @@
                 if (focused) {
                     const target = entries.get(focused)?.control || [...accountDetail.querySelectorAll('[data-image-supply-action]')]
                         .find(action => action.dataset.imageSupplyAction === focused) || account;
+                    if (target.dataset.quotaKey?.startsWith('slot-')) {
+                        for (const unit of rail.querySelectorAll('.qs-unit')) unit.tabIndex = unit === target ? 0 : -1;
+                    }
                     target.focus({preventScroll: true});
                 }
                 inspect(state.activeKey, state.pinned);

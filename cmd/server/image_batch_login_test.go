@@ -325,6 +325,155 @@ func TestImageDirectValidationOutcomes(t *testing.T) {
 	}
 }
 
+func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
+	for _, usePoint := range []bool{false, true} {
+		name := "put"
+		if usePoint {
+			name = "point"
+		}
+		t.Run(name, func(t *testing.T) {
+			var candidate atomic.Pointer[store.ImageRemoteAccount]
+			var installed atomic.Pointer[store.ImageRemoteAccount]
+			var wantPagination atomic.Bool
+			var pageTwo atomic.Int32
+			var puts atomic.Int32
+			var failLastPage atomic.Bool
+			var candidateID atomic.Int64
+			makeCandidate := func(operation string, revision int64) *store.ImageRemoteAccount {
+				user, workspace, plan := "fixture-user", "fixture-workspace", "free"
+				recheck := time.Now().UTC().Add(time.Minute)
+				return &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: candidateID.Load(), OperationID: operation,
+					AcceptedRevision: revision, ActiveRevision: revision, CredentialRevision: 1, State: "quota_wait", DesiredState: "active",
+					WebUserID: &user, WorkspaceID: &workspace, PlanType: &plan, DispatchBlockReason: "quota_unknown", QuotaRecheckNotBefore: &recheck}
+			}
+			target := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					puts.Add(1)
+					cmd := decodeBatchTargetCommand(t, r)
+					candidate.Store(makeCandidate(cmd.OperationID, cmd.Revision))
+				}
+				if r.Method == http.MethodPut || r.URL.Query().Has("account_id") {
+					_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: candidate.Load()})
+					return
+				}
+				if r.URL.Query().Get("limit") != "25" || !wantPagination.Load() {
+					t.Error("unexpected page request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				cursor := r.URL.Query().Get("after_account_id")
+				if cursor == "0" {
+					row := candidate.Load()
+					_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{row}, "next_after_account_id": row.AccountID})
+					return
+				}
+				if cursor == fmt.Sprint(candidateID.Load()) {
+					pageTwo.Add(1)
+					row := installed.Load()
+					_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{row}, "next_after_account_id": row.AccountID})
+					return
+				}
+				if failLastPage.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []store.ImageRemoteAccount{}})
+			})
+			s, h, _ := newBatchLoginFixture(t, target)
+			candidateID.Store(batchAdmit(t, h).AccountID)
+			s.executeLogin(claimBatchWork(t, s, "login"))
+			control := claimBatchWork(t, s, "control")
+			if usePoint {
+				if err := s.store.MarkImageTaskSent(s.ctx, control); err != nil {
+					t.Fatal(err)
+				}
+				control.Sent = true
+				candidate.Store(makeCandidate(control.OperationID, control.ManagedRevision))
+			}
+			s.executeControl(control)
+			if usePoint && puts.Load() != 0 || !usePoint && puts.Load() != 1 {
+				t.Fatalf("PUT requests = %d in %s case", puts.Load(), name)
+			}
+			checkPending := func() {
+				t.Helper()
+				got := batchQueryReceipt(t, h, imageTestKey)
+				if got.TaskState != "retry_wait" || got.OperationOutcome != "unknown" || got.QuotaRemaining != nil || got.NextRetryAt == nil ||
+					time.Until(*got.NextRetryAt) > 10*time.Second {
+					t.Fatalf("pending verification = %+v", got)
+				}
+			}
+			checkPending()
+
+			bound, _, err := s.store.SubmitImageLoginRequest(s.ctx, store.ImageLoginRequest{
+				RequestKey: imageTestKey2, Email: "second@example.test", Password: "fixture-password",
+			})
+			if err != nil || bound.AccountID <= candidateID.Load() {
+				t.Fatalf("second account = %+v, err = %v", bound, err)
+			}
+			login := claimBatchWork(t, s, "login")
+			if err := s.store.SaveImageLoginResult(s.ctx, login, store.ImageCredentials{
+				AccessToken: "fixture-second-access", RefreshToken: "fixture-second-refresh", ExpectedEmail: "second@example.test",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			second := claimBatchWork(t, s, "control")
+			if err := s.store.MarkImageTaskSent(s.ctx, second); err != nil {
+				t.Fatal(err)
+			}
+			secondReceipt := *makeCandidate(second.OperationID, second.ManagedRevision)
+			quota, checked := 7, time.Now().UTC()
+			secondReceipt.AccountID = second.AccountID
+			secondReceipt.State, secondReceipt.QuotaRemaining = "ready", &quota
+			secondReceipt.DispatchBlockReason, secondReceipt.QuotaCheckedAt, secondReceipt.QuotaRecheckNotBefore = "", nil, nil
+			installed.Store(&secondReceipt)
+			checkQuota := func(ready int, quota int64, state string) {
+				t.Helper()
+				list, err := s.store.ListImageSupplyAccounts(s.ctx, store.ImageSupplyFilter{Q: "second@example.test", Sort: "quota_desc"})
+				if err != nil || list.Overview == nil || list.Overview.Ready != ready || list.Overview.QuotaRemaining != quota ||
+					list.Overview.Bindings != 2 || len(list.Rows) != 1 || list.Rows[0].ImageSupply == nil ||
+					list.Rows[0].ImageSupply.State != state {
+					t.Fatalf("filtered supply = %+v, overview = %+v, err = %v", list, list.Overview, err)
+				}
+				balance := list.Rows[0].ImageSupply.QuotaRemaining
+				if ready == 0 && balance != nil || ready == 1 && (balance == nil || int64(*balance) != quota) {
+					t.Fatalf("filtered balance=%v, overview quota=%d", balance, quota)
+				}
+			}
+			wantPagination.Store(true)
+			s.reconcile()
+			settings, err := s.store.ImageSupplySettings(s.ctx)
+			if err != nil || settings.LastReconciledAt == nil || pageTwo.Load() != 1 {
+				t.Fatalf("complete paged sync = %+v, second pages = %d, err = %v", settings, pageTwo.Load(), err)
+			}
+			checkQuota(1, 7, "ready")
+			checkPending()
+
+			blocked := secondReceipt
+			blocked.State, blocked.QuotaRemaining = "quota_wait", nil
+			blocked.DispatchBlockReason, blocked.QuotaCheckedAt = "quota_unknown", &checked
+			installed.Store(&blocked)
+			failLastPage.Store(true)
+			s.reconcile()
+			after, err := s.store.ImageSupplySettings(s.ctx)
+			if err != nil || after.LastReconciledAt == nil || !after.LastReconciledAt.Equal(*settings.LastReconciledAt) || pageTwo.Load() != 2 {
+				t.Fatalf("partial paged sync = %+v, second pages = %d, err = %v", after, pageTwo.Load(), err)
+			}
+			checkQuota(0, 0, "quota_wait")
+			checkPending()
+
+			failLastPage.Store(false)
+			installed.Store(&secondReceipt)
+			s.reconcile()
+			after, err = s.store.ImageSupplySettings(s.ctx)
+			if err != nil || after.LastReconciledAt == nil || !after.LastReconciledAt.After(*settings.LastReconciledAt) || pageTwo.Load() != 3 {
+				t.Fatalf("recovered paged sync = %+v, second pages = %d, err = %v", after, pageTwo.Load(), err)
+			}
+			checkQuota(1, 7, "ready")
+			checkPending()
+		})
+	}
+}
+
 func TestImageDirectSupersededUnknownWrite(t *testing.T) {
 	var remote atomic.Pointer[store.ImageRemoteAccount]
 	started, resume := make(chan struct{}), make(chan struct{})

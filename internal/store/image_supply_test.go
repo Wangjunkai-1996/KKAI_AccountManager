@@ -634,6 +634,42 @@ func TestImageSupplyGeneratedImagesAcrossProducerUpgrade(t *testing.T) {
 	check(snapshot(85, &total, 85), 81) // incremental evidence outruns reset/shorter baseline
 }
 
+func TestImageSupplyReadyReceiptCannotRestoreUnknownQuota(t *testing.T) {
+	s, ctx, account := imageSupplyConfigured(t, true)
+	login := directImageClaim(t, s, ctx, "login")
+	if err := s.SaveImageLoginResult(ctx, login, ImageCredentials{AccessToken: "web-at", RefreshToken: "web-rt", ExpectedEmail: account.Email}); err != nil {
+		t.Fatal(err)
+	}
+	control := directImageClaim(t, s, ctx, "control")
+	if err := s.MarkImageTaskSent(ctx, control); err != nil {
+		t.Fatal(err)
+	}
+	quota, revision := 4, int64(3)
+	row := ImageRemoteAccount{SourceInstance: "auth", AccountID: account.ID, DesiredState: "active", State: "ready",
+		OperationID: control.OperationID, AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision,
+		CredentialRevision: 1, WebUserID: strptr("test-web-user"), QuotaRemaining: &quota,
+		ImageUsageSnapshot: ImageUsageSnapshot{UsageRevision: &revision}}
+	reconcile := func(wantReady int) {
+		t.Helper()
+		if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
+			t.Fatal(err)
+		}
+		list, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{Sort: "quota_desc"})
+		if err != nil || len(list.Rows) != 1 || list.Overview == nil || list.Overview.Ready != wantReady ||
+			(list.Rows[0].ImageSupply.QuotaRemaining != nil) != (wantReady == 1) {
+			t.Fatalf("list = %+v overview = %+v err = %v", list, list.Overview, err)
+		}
+	}
+	reconcile(1)
+	row.QuotaRemaining = nil
+	reconcile(0)
+	nextRevision := revision + 1
+	row.UsageRevision, row.QuotaRemaining = &nextRevision, &quota
+	reconcile(1)
+	row.State, row.QuotaRemaining, row.DispatchBlockReason = "quota_wait", nil, "quota_unknown"
+	reconcile(0)
+}
+
 func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := t.Context()
@@ -677,8 +713,10 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	binding := func(account int64, state string, quota any) {
-		exec(`INSERT INTO image_bindings (source_instance,target_instance,auth_account_id,state,remote_json,updated_at)
- VALUES('auth','image',?,?,json_object('quota_remaining',?),1)`, account, state, quota)
+		exec(`INSERT INTO image_bindings (source_instance,target_instance,auth_account_id,state,desired_state,managed_revision,accepted_revision,active_revision,credential_revision,remote_json,updated_at)
+ VALUES('auth','image',?,?,'active',1,1,1,1,
+ json_object('account_id',?,'source_instance','auth','state',?,'desired_state','active',
+ 'accepted_revision',1,'active_revision',1,'credential_revision',1,'quota_remaining',?),1)`, account, state, account, state, quota)
 	}
 	binding(ready, "ready", 15)
 	binding(nullQuota, "ready", nil)
@@ -702,9 +740,9 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 	// An unrelated instance cannot affect either the coverage or the quota scale.
 	exec(`INSERT INTO image_bindings (source_instance,target_instance,auth_account_id,state,remote_json,updated_at)
  VALUES('other','image',?,'ready','{"quota_remaining":1000,"successful_images_total":100}',1)`, ready)
-	want := ImageSupplyOverview{FreeAvailable: 7, FreeReady: 2, FreeReadyAuthFree: 2, FreeCovered: 2, FreeCoveredAuthFree: 2, BindingsAuthFree: 5, FreeBoundOther: 1, FreeUnbound: 4, Backfill: 1,
-		FirstFree: 1, Unknown: 1, NeedsCredentials: 1, Bindings: 5, Ready: 3, QuotaRemaining: 45, QuotaUnknown: 1, QuotaMax: 30,
-		QuotaTotal: 35, QuotaTotalUnknown: 2, GeneratedImages: 129}
+	want := ImageSupplyOverview{FreeAvailable: 7, FreeReady: 2, FreeReadyAuthFree: 2, FreeCovered: 3, FreeCoveredAuthFree: 3, BindingsAuthFree: 5, FreeBoundOther: 1, FreeUnbound: 4, Backfill: 1,
+		FirstFree: 1, Unknown: 1, NeedsCredentials: 1, Bindings: 5, Ready: 2, QuotaRemaining: 45, QuotaMax: 30,
+		QuotaTotal: 35, QuotaTotalUnknown: 1, GeneratedImages: 129}
 	for _, tc := range []struct {
 		sort   string
 		page   int

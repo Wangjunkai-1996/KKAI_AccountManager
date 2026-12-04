@@ -65,9 +65,16 @@ def validate_image(row):
     supply = row['image_supply']
     if supply is None:
         return
-    metadata(supply, IMAGE, ('successful_images_total', 'next_check_at', 'current_task'),
+    metadata(supply, IMAGE, ('successful_images_total', 'next_check_at', 'current_task', 'quota_checked_at',
+                              'quota_recheck_not_before', 'dispatch_block_reason', 'quota_observation_code'),
              ('recent_usage', 'cycle_success_ranges', 'current_task'))
     require(supply['enrollment_source'] in ('auth_free', 'direct_image'), 'invalid image source')
+    if 'dispatch_block_reason' in supply:
+        require(supply['dispatch_block_reason'] in ('quota_zero', 'quota_unknown', 'quota_stale', 'upstream_rate_limited',
+                                                    'maintenance_lease', 'generation_lease', 'unknown'), 'invalid image quota blocker')
+    if 'quota_observation_code' in supply:
+        require(supply['quota_observation_code'] in ('quota_unknown', 'quota_exhausted', 'upstream_429', 'upstream_timeout',
+                                                   'upstream_5xx'), 'invalid image quota observation')
     require(supply['recent_usage'] is None or isinstance(supply['recent_usage'], list), 'invalid image usage')
     for event in supply['recent_usage'] or ():
         metadata(event, IMAGE_EVENT, ('cycle_reset_at', 'slot', 'stage', 'code', 'http_status', 'diagnostic'),

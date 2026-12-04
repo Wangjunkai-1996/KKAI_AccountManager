@@ -71,6 +71,173 @@ func directImageInstall(t *testing.T, s *Store, ctx context.Context, r ImageLogi
 	return row
 }
 
+func TestImageBatchLoginQuotaUnknownRuntime(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	r := admitDirectImage(t, s, ctx, directImageRequest(1))
+	login := directImageClaim(t, s, ctx, "login")
+	if err := s.SaveImageLoginResult(ctx, login, ImageCredentials{AccessToken: "fixture-web-at", RefreshToken: "fixture-web-rt", ExpectedEmail: *r.Email}); err != nil {
+		t.Fatal(err)
+	}
+	control := directImageClaim(t, s, ctx, "control")
+	if err := s.MarkImageTaskSent(ctx, control); err != nil {
+		t.Fatal(err)
+	}
+	revision, quota, total := int64(5), 4, 8
+	checked := time.Now().UTC()
+	recheck := checked.Add(time.Minute)
+	row := ImageRemoteAccount{SourceInstance: "auth", AccountID: r.AccountID, OperationID: control.OperationID, DesiredState: "active",
+		State: "quota_wait", AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision, CredentialRevision: 1,
+		WebUserID: strptr("web-user"), WorkspaceID: strptr("personal-workspace"), PlanType: strptr("free"),
+		ImageUsageSnapshot: ImageUsageSnapshot{UsageRevision: &revision, QuotaTotal: &total}}
+	reconcile := func(got ImageRemoteAccount) {
+		t.Helper()
+		if err := s.ReconcileImageAccount(ctx, "image", got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	history := func() ImageOperationHistory {
+		t.Helper()
+		got, err := s.GetImageOperationHistory(ctx, control.OperationID)
+		if err != nil || got == nil {
+			t.Fatalf("operation=%+v err=%v", got, err)
+		}
+		return *got
+	}
+	read := func(reason string, wantQuota *int, ready int) *ImageSupplyStatus {
+		t.Helper()
+		list, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{})
+		if err != nil || len(list.Rows) != 1 || list.Overview == nil || list.Overview.Ready != ready {
+			t.Fatalf("list=%+v err=%v", list, err)
+		}
+		got := list.Rows[0].ImageSupply
+		if got == nil || got.DispatchBlockReason != reason ||
+			(got.QuotaRemaining == nil) != (wantQuota == nil) || wantQuota != nil && *got.QuotaRemaining != *wantQuota {
+			t.Fatalf("supply=%+v want blocker=%q quota=%v", got, reason, wantQuota)
+		}
+		if ready == 1 && (list.Overview.QuotaRemaining != int64(quota) || list.Overview.QuotaTotal != int64(total) || list.Overview.QuotaMax != int64(quota)) ||
+			ready == 0 && (list.Overview.QuotaRemaining != 0 || list.Overview.QuotaTotal != 0 || list.Overview.QuotaMax != 0) {
+			t.Fatalf("overview=%+v", list.Overview)
+		}
+		return got
+	}
+	reconcile(row)
+	if h := history(); h.TaskState != "running" || h.OperationOutcome != "unknown" {
+		t.Fatalf("pending operation=%+v", h)
+	}
+	var hasPayload bool
+	if err := s.db.QueryRowContext(ctx, "SELECT payload_cipher IS NOT NULL FROM image_tasks WHERE id=?", control.ID).Scan(&hasPayload); err != nil || !hasPayload {
+		t.Fatalf("retained payload=%t err=%v", hasPayload, err)
+	}
+	candidate := row
+	candidate.QuotaRemaining, candidate.DispatchBlockReason = &quota, "quota_stale"
+	reconcile(candidate)
+	if h := history(); h.TaskState != "running" || h.OperationOutcome != "unknown" {
+		t.Fatalf("unverified balance accepted=%+v", h)
+	}
+	candidate = row
+	candidate.State = "ready"
+	if err := s.ReconcileImageAccount(ctx, "image", candidate); !errors.Is(err, ErrImageConflict) {
+		t.Fatalf("ready without a verified balance err=%v", err)
+	}
+	row.State, row.QuotaRemaining, row.QuotaCheckedAt = "ready", &quota, &checked
+	reconcile(row)
+	installed := history()
+	if installed.TaskState != "done" || installed.OperationOutcome != "installed" {
+		t.Fatalf("installed operation=%+v", installed)
+	}
+	read("", &quota, 1)
+	row.DispatchBlockReason = "generation_lease"
+	reconcile(row)
+	read("generation_lease", &quota, 0)
+	row.DispatchBlockReason = "unrecognized_remote_payload"
+	reconcile(row)
+	read("unknown", &quota, 0)
+	row.DispatchBlockReason = ""
+	reconcile(row)
+	read("", &quota, 1)
+
+	olderRevision, olderQuota := revision-1, quota-1
+	olderTime := checked.Add(-time.Minute)
+	candidate = row
+	candidate.UsageRevision, candidate.QuotaRemaining, candidate.QuotaCheckedAt = &olderRevision, &olderQuota, &olderTime
+	reconcile(candidate)
+	if got := read("", &quota, 1); got.QuotaCheckedAt == nil || !got.QuotaCheckedAt.Equal(checked) {
+		t.Fatalf("older receipt replaced quota evidence=%+v", got)
+	}
+	candidate = row
+	candidate.QuotaCheckedAt = nil
+	reconcile(candidate)
+	if got := read("", &quota, 1); got.QuotaCheckedAt != nil {
+		t.Fatalf("legacy receipt retained unsupported timestamp=%+v", got)
+	}
+	reconcile(row)
+	if got := read("", &quota, 1); got.QuotaCheckedAt == nil || !got.QuotaCheckedAt.Equal(checked) {
+		t.Fatalf("current matching receipt did not restore timestamp=%+v", got)
+	}
+
+	row.State, row.QuotaRemaining = "quota_wait", nil
+	candidate = row
+	candidate.WorkspaceID = strptr("different-workspace")
+	if err := s.ReconcileImageAccount(ctx, "image", candidate); !errors.Is(err, ErrImageConflict) {
+		t.Fatalf("workspace mismatch err=%v", err)
+	}
+	reconcile(row) // Legacy receipt with the same usage revision.
+	read("", nil, 0)
+	row.DispatchBlockReason, row.QuotaRecheckNotBefore = "quota_unknown", &recheck
+	row.Observation = &ImageObservation{ID: "quota-check", Code: "quota_exhausted", ManagedRevision: row.ActiveRevision, CredentialRevision: row.CredentialRevision}
+	reconcile(row)
+	if got := read("quota_unknown", nil, 0); got.QuotaObservationCode != "quota_exhausted" ||
+		got.QuotaRecheckNotBefore == nil || !got.QuotaRecheckNotBefore.Equal(recheck) || got.QuotaCheckedAt == nil || !got.QuotaCheckedAt.Equal(checked) {
+		t.Fatalf("quota wait=%+v", got)
+	}
+	if got := history(); got.TaskState != "done" || got.OperationOutcome != "installed" || !got.OperationObservedAt.Equal(*installed.OperationObservedAt) {
+		t.Fatalf("operation changed=%+v", got)
+	}
+	nextRevision := revision + 1
+	row.UsageRevision = &nextRevision
+	row.State, row.QuotaRemaining, row.DispatchBlockReason = "ready", &quota, ""
+	row.QuotaRecheckNotBefore, row.Observation = nil, nil
+	reconcile(row)
+	read("", &quota, 1)
+
+	row.State, row.QuotaRemaining = "reauth_required", nil
+	if err := s.ReconcileImageAccount(ctx, "image", row); !errors.Is(err, ErrImageConflict) {
+		t.Fatalf("authorization state without evidence err=%v", err)
+	}
+	httpStatus := 401
+	row.Observation = &ImageObservation{ID: "auth-invalid", Kind: "auth_invalid", Code: "upstream_401", Stage: "quota",
+		SourceEndpoint: strptr("web_conversation_init"), HTTPStatus: &httpStatus, ObservedWebUserID: row.WebUserID,
+		ManagedRevision: row.ActiveRevision, CredentialRevision: row.CredentialRevision, CheckedAt: checked}
+	reconcile(row)
+	if got := read("", nil, 0); got.State != "recovering" || got.CurrentTask == nil || !got.CurrentTask.Reauthorization ||
+		got.CurrentTask.Trigger == nil || got.CurrentTask.Trigger.Code != "upstream_401" {
+		t.Fatalf("reauthorization with quota unknown=%+v", got)
+	}
+	// The recovery control task reads the previous operation before its PUT.
+	reconcile(row)
+	if got := read("", nil, 0); got.State != "recovering" || got.CurrentTask == nil || !got.CurrentTask.Reauthorization {
+		t.Fatalf("old active receipt replaced pending recovery=%+v", got)
+	}
+	if got := history(); got.OperationOutcome != "installed" || !got.OperationObservedAt.Equal(*installed.OperationObservedAt) {
+		t.Fatalf("original installed result changed=%+v", got)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := retireImageBindingsTx(ctx, tx, r.AccountID, "official_terminal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	reconcile(row)
+	if got := read("", nil, 0); got.State != "removing" || got.CurrentTask == nil || got.CurrentTask.Reauthorization {
+		t.Fatalf("old active receipt blocked permanent removal=%+v", got)
+	}
+}
+
 func TestImageBatchLoginConcurrentReceipts(t *testing.T) {
 	s, ctx, _ := directImageStore(t)
 	type result struct {

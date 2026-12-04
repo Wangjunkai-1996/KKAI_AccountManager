@@ -31,6 +31,8 @@ class FreeReleaseCheckTests(unittest.TestCase):
         event = dict(seq=1, at='now', outcome='failure', charge='unknown',
                      diagnostic=dict(id='0' * 32, stage='generate', code='upstream_timeout'))
         supply.update(recent_usage=[event], cycle_success_ranges=[[2, 3]], enrollment_source='direct_image',
+                      quota_checked_at='2026-11-30T08:00:00Z', quota_recheck_not_before='2026-11-30T08:05:00Z',
+                      dispatch_block_reason='quota_zero', quota_observation_code='quota_exhausted',
                       current_task=dict(operation_id='91928c61-021c-45c4-94f1-f8e350df12a6', required_action='none',
                                         phase='login', state='retry_wait', automatic=False, reauthorization=False,
                                         blocked_by_settings=False, attempts=1, created_at='2026-11-30T07:00:00Z',
@@ -102,6 +104,11 @@ class FreeReleaseCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(check.CheckFailed, 'invalid image source'):
                 check.validate_image(row)
             supply['enrollment_source'] = 'direct_image'
+            supply['dispatch_block_reason'] = 'raw_provider_value'
+            with self.assertRaisesRegex(check.CheckFailed, 'invalid image quota blocker'):
+                check.validate_image(row)
+            supply['dispatch_block_reason'] = 'unknown'
+            check.validate_image(row)
             supply['current_task']['password'] = 'fixture-secret'
             with self.assertRaisesRegex(check.CheckFailed, 'metadata field mismatch'):
                 check.validate_image(row)
