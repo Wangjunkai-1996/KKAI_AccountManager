@@ -1,0 +1,31 @@
+{
+  "accounts": [],
+  "baseline_release": "20261204T172816Z-quota-consistency",
+  "business_mutations": false,
+  "checked_at": "2026-12-05T10:58:40.567460+00:00",
+  "event_count": 0,
+  "evidence_scope": "Natural terminal logs and current observable fields; no synthetic business test.",
+  "inspection_baseline": {
+    "before_complete_seq": 7510,
+    "before_error_count": 2,
+    "before_error_ids_sha256": "917eb230e0a30cfb339cc24095cd9427a9f4ba16051ad5ede1762d7e79675080",
+    "current_complete_seq": 7513,
+    "current_error_count": 2,
+    "current_error_ids_sha256": "917eb230e0a30cfb339cc24095cd9427a9f4ba16051ad5ede1762d7e79675080",
+    "current_manifest_error_count": 2,
+    "current_manifest_error_ids_sha256": "917eb230e0a30cfb339cc24095cd9427a9f4ba16051ad5ede1762d7e79675080",
+    "current_snapshot_complete": true,
+    "manifest_matches_current_database": true,
+    "result": "unchanged",
+    "same_error_ids": true
+  },
+  "logs_until": "2026-12-05T10:58:40Z",
+  "natural_sample": "not_observed",
+  "probe_oauth_delete_invoked": false,
+  "production_pid": 4086724,
+  "release_id": "20261205T105227Z-temp-unschedulable",
+  "result_counts": {},
+  "source_commit": "e9f2d271dba3b616b7fdbd050d3f0b73b2b8216f",
+  "started_at": "2026-12-05T10:56:00Z",
+  "unrecognized_event_count": 0
+}

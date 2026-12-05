@@ -1,0 +1,16 @@
+{
+  "candidate_removed": true,
+  "checked_at": "2026-12-05T10:57:59.001147+00:00",
+  "current_and_rollback_retained": true,
+  "database_and_key_backups_retained": true,
+  "final_verifier_sha256": "994c239e8f154865e8549399a6f330511df6717d56f74e5abd93311f5bcb157a",
+  "release_id": "20261205T105227Z-temp-unschedulable",
+  "removed_uploads": [
+    "20261205T105227Z-temp-unschedulable"
+  ],
+  "service": {
+    "ActiveState": "active",
+    "NRestarts": "0",
+    "SubState": "running"
+  }
+}

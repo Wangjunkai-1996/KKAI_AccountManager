@@ -1,0 +1,20 @@
+{
+  "business_error_exemptions": [],
+  "checked_at": "2026-12-05T10:57:24.969580+00:00",
+  "journal_errors": {
+    "browser_runtime_permission": 0,
+    "database_locked": 0,
+    "fatal": 0,
+    "image_configuration_invalid": 0,
+    "image_storage_paused": 0,
+    "listen_failure": 0,
+    "login_failed": 0,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0,
+    "panic": 0,
+    "storage_failure": 0
+  },
+  "release_id": "20261205T105227Z-temp-unschedulable",
+  "started_at": "2026-12-05T10:56:00Z"
+}

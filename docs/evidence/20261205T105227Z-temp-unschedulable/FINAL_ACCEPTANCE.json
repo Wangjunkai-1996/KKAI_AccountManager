@@ -1,0 +1,221 @@
+{
+  "assets_checked": 7,
+  "assets_match": true,
+  "backup_history_rows": {
+    "accounts": 855,
+    "login_attempts": 3261
+  },
+  "backup_integrity": "ok",
+  "backup_mode": "0600",
+  "binary_sha256": "67b10ca5e883380062a74556cd96b0f6da2bbec58243bad8151ad32186307af3",
+  "binding_lookup_index": true,
+  "business_error_exemptions": [],
+  "checked_at": "2026-12-05T10:57:24.993207+00:00",
+  "delayed_acceptance_sha256": "0a2e99d1b6fd730e2c1607e6f87dc53bdbd0545eb21da87c9284e9c0b103522f",
+  "effective_auth_route": "http://unix:/run/tls/auth/login.sock:",
+  "free_and_plan": {
+    "active_batches": 0,
+    "counts": {
+      "candidates": {
+        "available": 0,
+        "needs_credentials": 0,
+        "needs_reconfirmation": 15,
+        "plan_unconfirmed": 0,
+        "total": 15
+      },
+      "free": {
+        "available": 75,
+        "needs_credentials": 0,
+        "needs_reconfirmation": 0,
+        "plan_unconfirmed": 0,
+        "total": 75
+      }
+    },
+    "sampled_batch_details": 0
+  },
+  "health": "ok",
+  "history_rows": {
+    "account_check_batches": 10591,
+    "account_checks": 62292,
+    "account_deliveries": 809,
+    "account_lifecycle_events": 2195,
+    "account_recovery_tasks": 2348,
+    "accounts": 855,
+    "image_bindings": 165,
+    "image_tasks": 395,
+    "login_attempts": 3261,
+    "plan_confirmation_batches": 31,
+    "plan_confirmation_items": 79,
+    "sub2_imports": 682,
+    "sub2_inspection_findings": 259,
+    "sub2_inspection_inventory": 1,
+    "sub2_inspection_retirements": 67
+  },
+  "image_batch_business_acceptance": "controlled_tests_and_runtime_only",
+  "image_operation_history_columns": true,
+  "image_supply": {
+    "configured": true,
+    "duplicate_active_tasks": 0,
+    "enabled": true,
+    "last_reconciled_at": "2026-12-05T10:57:06.208185+00:00",
+    "overview": {
+      "backfill": 0,
+      "bindings": 77,
+      "bindings_auth_free": 75,
+      "bindings_direct_image": 2,
+      "first_free": 0,
+      "free_available": 75,
+      "free_bound_other": 22,
+      "free_covered": 75,
+      "free_covered_auth_free": 75,
+      "free_covered_direct_image": 0,
+      "free_ready": 53,
+      "free_ready_auth_free": 53,
+      "free_ready_direct_image": 0,
+      "free_unbound": 0,
+      "generated_images": 5268,
+      "needs_credentials": 0,
+      "quota_max": 25,
+      "quota_remaining": 786,
+      "quota_total": 0,
+      "quota_total_unknown": 54,
+      "quota_unknown": 0,
+      "ready": 54,
+      "unconfigured": 0,
+      "unknown": 0
+    },
+    "revision": 13,
+    "sampled_binding_states": {
+      "quota_wait": 22,
+      "ready": 54,
+      "removed": 1
+    }
+  },
+  "inspection": {
+    "counts": {
+      "blocked": 0,
+      "classified": 0,
+      "cleaned": 66,
+      "cleaning": 0,
+      "errors": 2,
+      "image_attention": 17,
+      "image_supplied": 21,
+      "interaction": 0,
+      "oldest_pending_seconds": 0,
+      "pending": 0,
+      "retry_wait": 0,
+      "running": 0,
+      "terminal": 0,
+      "total": 21,
+      "unverified": 2,
+      "verified": 0
+    },
+    "independent": {
+      "complete_seq": 7512,
+      "error_ids_sha256": "917eb230e0a30cfb339cc24095cd9427a9f4ba16051ad5ede1762d7e79675080",
+      "errors": 2,
+      "remote_ids_sha256": "1372b21777d8165dec3a740f91d63a3e4a8ce42e2571f0c04bd1ec5de746e985",
+      "total": 21
+    },
+    "last_effective_seq": 2,
+    "scan_seq": 2
+  },
+  "journal_error_window": {
+    "business_error_exemptions": [],
+    "checked_at": "2026-12-05T10:57:24.969580+00:00",
+    "journal_errors": {
+      "browser_runtime_permission": 0,
+      "database_locked": 0,
+      "fatal": 0,
+      "image_configuration_invalid": 0,
+      "image_storage_paused": 0,
+      "listen_failure": 0,
+      "login_failed": 0,
+      "oauth_401": 0,
+      "oauth_403": 0,
+      "oauth_5xx": 0,
+      "panic": 0,
+      "storage_failure": 0
+    },
+    "release_id": "20261205T105227Z-temp-unschedulable",
+    "started_at": "2026-12-05T10:56:00Z"
+  },
+  "journal_errors": {
+    "browser_runtime_permission": 0,
+    "database_locked": 0,
+    "fatal": 0,
+    "image_configuration_invalid": 0,
+    "image_storage_paused": 0,
+    "listen_failure": 0,
+    "login_failed": 0,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0,
+    "panic": 0,
+    "storage_failure": 0
+  },
+  "key_backup_matches": true,
+  "oauth_acceptance": {
+    "candidate": "controlled_tests_and_runtime_only",
+    "production": "controlled_tests_and_runtime_only",
+    "real_oauth_initiated_by_verifier": false
+  },
+  "pre_rollback_counts": {
+    "account_checks_active": 0,
+    "check_batches_active": 0,
+    "deliveries_active": 0,
+    "durable_image_work": {
+      "credential_repairs": 0,
+      "readonly_reconciliation": 0,
+      "unsent_queue": 0
+    },
+    "image_tasks_running": 0,
+    "image_writes_unresolved": 0,
+    "inspection_active": 0,
+    "inspection_retirement_inflight": 0,
+    "login_attempts_running": 0,
+    "plan_confirmation_batches_active": 0,
+    "plan_confirmation_items_active": 0,
+    "rechecks_active": 0,
+    "recovery_active": 0,
+    "repairs_active": 0,
+    "sub2_imports_active": 0
+  },
+  "production_pid": 4086724,
+  "public_unauthenticated_status": 401,
+  "ready": "ready",
+  "release_id": "20261205T105227Z-temp-unschedulable",
+  "rollback_ready": true,
+  "rollback_rehearsal_mode": "image_disabled_direct_accounts_read_only",
+  "rollback_release": "20261204T172816Z-quota-consistency",
+  "runtime_smoke_passed": true,
+  "service": {
+    "ActiveState": "active",
+    "NRestarts": "0",
+    "SubState": "running"
+  },
+  "socket_health": "ok",
+  "source_commit": "e9f2d271dba3b616b7fdbd050d3f0b73b2b8216f",
+  "system_error_counts": {
+    "browser_runtime_permission": 0,
+    "database_locked": 0,
+    "fatal": 0,
+    "image_configuration_invalid": 0,
+    "image_storage_paused": 0,
+    "listen_failure": 0,
+    "login_failed": 0,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0,
+    "panic": 0,
+    "storage_failure": 0
+  },
+  "temp_cleanup_acceptance": {
+    "artificial_failures_or_login_triggered": false,
+    "cleared_limits_restored_by_version_rollback": false,
+    "in_memory_queue_included_in_durable_inflight_counts": false,
+    "natural_samples": "separate_verification_required"
+  },
+  "unresolved_delivery_writes": 0,
+  "unresolved_imports": 0
+}
