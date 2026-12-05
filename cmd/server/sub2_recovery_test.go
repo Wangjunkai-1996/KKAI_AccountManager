@@ -53,6 +53,19 @@ type recoveryFixture struct {
 	probeStatus         int
 	probePausesAccount  bool
 	enableFailsOnce     bool
+	tempUntil           any
+	tempReason          string
+	rateLimitResetAt    any
+	overloadUntil       any
+	accountExpiry       any
+	autoPauseOnExpired  bool
+	modelRateLimits     map[string]any
+	modelMapping        map[string]any
+	clearCalls          int
+	clearStatus         int
+	clearKeepsTemp      bool
+	clearKeepsModels    bool
+	clearReplyLostOnce  bool
 	testCalls           int
 	methods             []string
 	events              []string
@@ -169,7 +182,10 @@ func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
 		detail := map[string]any{
 			"id": 901, "platform": "openai", "type": "oauth", "schedulable": f.schedule,
 			"status": f.detailStatus, "error_message": f.detailError,
-			"credentials":        map[string]any{"email": f.detailEmail, "chatgpt_account_id": f.detailWorkspace, "organization_id": f.detailOrg, "plan_type": f.detailPlan, "expires_at": f.detailExpiry},
+			"temp_unschedulable_until": f.tempUntil, "temp_unschedulable_reason": f.tempReason,
+			"rate_limit_reset_at": f.rateLimitResetAt, "overload_until": f.overloadUntil,
+			"expires_at": f.accountExpiry, "auto_pause_on_expired": f.autoPauseOnExpired,
+			"credentials":        map[string]any{"email": f.detailEmail, "chatgpt_account_id": f.detailWorkspace, "organization_id": f.detailOrg, "plan_type": f.detailPlan, "expires_at": f.detailExpiry, "model_mapping": f.modelMapping},
 			"credentials_status": map[string]any{"has_access_token": f.credentialReady, "has_refresh_token": f.credentialReady},
 			"extra":              map[string]any{"kkai_auth_import": map[string]any{"source_account_id": f.account.ID, "operation_id": f.detailOperation}},
 		}
@@ -178,6 +194,9 @@ func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		if f.recoveryMarker != nil {
 			detail["extra"].(map[string]any)["kkai_auth_recovery"] = f.recoveryMarker
+		}
+		if f.modelRateLimits != nil {
+			detail["extra"].(map[string]any)["model_rate_limits"] = f.modelRateLimits
 		}
 		if r.URL.Path == "/admin/accounts" {
 			writeRecoveryEnvelope(w, map[string]any{"items": []any{detail}, "total": 1, "pages": 1})
@@ -257,6 +276,30 @@ func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
 		if f.applyReplyLostOnce {
 			f.applyReplyLostOnce = false
 			io.WriteString(w, "{")
+			return
+		}
+		writeRecoveryEnvelope(w, map[string]any{})
+	case "/admin/accounts/901/temp-unschedulable":
+		if r.Method != http.MethodDelete {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		f.clearCalls++
+		f.events = append(f.events, "clear")
+		if f.clearStatus != 0 {
+			w.Header().Set("Retry-After", "180")
+			writeRecoveryError(w, f.clearStatus, "unavailable", "temporary failure")
+			return
+		}
+		if !f.clearKeepsTemp {
+			f.tempUntil, f.tempReason = nil, ""
+		}
+		if !f.clearKeepsModels {
+			f.modelRateLimits = nil
+		}
+		if f.clearReplyLostOnce {
+			f.clearReplyLostOnce = false
+			_, _ = io.WriteString(w, "{")
 			return
 		}
 		writeRecoveryEnvelope(w, map[string]any{})

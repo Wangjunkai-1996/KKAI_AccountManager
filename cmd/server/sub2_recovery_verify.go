@@ -38,15 +38,16 @@ func (e *recoveryOperationError) Error() string {
 		return "账号已在本地退役，操作已停止"
 	}
 	messages := map[string]string{
-		"inspection_scope_paused": "巡检恢复范围已暂停或不包含此账号，保留检查点等待范围恢复",
-		"storage_read_deferred":   "本地状态读取暂未完成，已保留本次任务的检查点",
-		"workspace_issue":         "工作区或订阅待核实，付费操作已暂停",
-		"group_unavailable":       "所选 Sub2 分组已删除、停用或不支持 OpenAI，请重新选择",
-		"group_conflict":          "Sub2 当前分组与本批目标不一致，请选择保留当前分组或按目标分组修正",
-		"egress_mismatch":         "Sub2 出口配置与本批所选 IP 不一致，请人工核对",
-		"egress_unavailable":      "账号在 Sub2 当前绑定的代理均不可用于登录，请检查代理后重试",
-		"import_unconfirmed":      "尚未核对到 Sub2 创建结果；可重新核对，避免重复创建",
-		"network_error":           "网络暂不可用，稍后自动重试", "timeout": "请求超时，稍后自动重试",
+		"inspection_scope_paused":    "巡检恢复范围已暂停或不包含此账号，保留检查点等待范围恢复",
+		"storage_read_deferred":      "本地状态读取暂未完成，已保留本次任务的检查点",
+		"check_queue_storage_failed": "检测任务保存失败，已暂停自动派发，请修复存储后重启服务",
+		"workspace_issue":            "工作区或订阅待核实，付费操作已暂停",
+		"group_unavailable":          "所选 Sub2 分组已删除、停用或不支持 OpenAI，请重新选择",
+		"group_conflict":             "Sub2 当前分组与本批目标不一致，请选择保留当前分组或按目标分组修正",
+		"egress_mismatch":            "Sub2 出口配置与本批所选 IP 不一致，请人工核对",
+		"egress_unavailable":         "账号在 Sub2 当前绑定的代理均不可用于登录，请检查代理后重试",
+		"import_unconfirmed":         "尚未核对到 Sub2 创建结果；可重新核对，避免重复创建",
+		"network_error":              "网络暂不可用，稍后自动重试", "timeout": "请求超时，稍后自动重试",
 		"interrupted": "任务被中断，稍后自动核对", "rate_limited": "请求受到限流，等待后自动重试",
 		"upstream_error": "上游服务暂不可用，稍后自动重试", "probe_failed": "Sub2 检测未通过，稍后自动复查",
 		"protocol_error": "Sub2 响应未能确认，稍后自动核对", "credential_invalid": "新凭据已被上游明确拒绝，将重新登录",
@@ -68,6 +69,12 @@ func (e *recoveryOperationError) Error() string {
 		"verify_remote_refresh":       "请先核对原 Sub2 账号的正常续期状态，必要时再重新授权",
 		"manual_pause":                "Sub2 调度已关闭或账号已禁用，暂停来源未确认，保持原状态", "version_changed": "本地凭据版本已变化，请核对后继续",
 		"probe_unsupported":        "Sub2 尚不支持保留错误状态的探测，请先升级 Sub2 后重新复检",
+		"temp_cleanup_unsupported": "Sub2 尚不支持清理临时禁调度，请核对接口版本后重新复检",
+		"temp_state_changed":       "探测期间临时禁调度、调度状态或模型映射发生变化，稍后重新核对",
+		"temp_cleanup_unconfirmed": "临时禁调度字段尚未确认清除，稍后重新核对",
+		"scheduling_unknown":       "凭据探测通过，调度条件仍待核对",
+		"scheduling_blocked":       "凭据探测通过，等待临时限制、额度或过载恢复",
+		"account_expired":          "Sub2 账号有效期已到期且启用了到期停调，请人工核对",
 		"binding_evidence_missing": "旧任务等待按当前绑定重新核对",
 		"checkpoint_unconfirmed":   "无法确认恢复检查点归属，请人工核对", "account_busy": "账号正在处理其他任务，稍后自动重试",
 	}
@@ -158,6 +165,19 @@ func recoveryRetryAfter(raw string) int {
 	return seconds
 }
 
+func recoveryWrappedConcurrency503(message string) bool {
+	const prefix = "authentication failed (status=503): "
+	if !strings.HasPrefix(message, prefix) {
+		return false
+	}
+	var detail map[string]json.RawMessage
+	if json.Unmarshal([]byte(strings.TrimPrefix(message, prefix)), &detail) != nil || len(detail) != 1 {
+		return false
+	}
+	var reason string
+	return json.Unmarshal(detail["error"], &reason) == nil && reason == "Too many concurrent requests"
+}
+
 // parseRecoveryWrappedError accepts the exact error string emitted by Sub2's
 // account-test endpoint when an upstream request fails. Its status is authoritative;
 // a JSON body can provide a more specific code but cannot replace that status.
@@ -184,8 +204,9 @@ func parseRecoveryWrappedError(raw string) (status int, code string, ok bool) {
 		return 0, "", false
 	}
 	var envelope struct {
-		Code  string          `json:"code"`
-		Error json.RawMessage `json:"error"`
+		Code      string          `json:"code"`
+		ErrorCode string          `json:"error_code"`
+		Error     json.RawMessage `json:"error"`
 	}
 	if json.Unmarshal([]byte(strings.TrimSpace(rest[4:])), &envelope) != nil {
 		return status, "", true
@@ -195,14 +216,26 @@ func parseRecoveryWrappedError(raw string) (status int, code string, ok bool) {
 	}
 	if len(envelope.Error) > 0 && string(envelope.Error) != "null" {
 		var nested struct {
-			Code string `json:"code"`
-			Type string `json:"type"`
+			Code    string `json:"code"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
 		}
 		if json.Unmarshal(envelope.Error, &nested) == nil {
 			if nested.Code != "" {
 				code = nested.Code
 			} else if nested.Type != "" {
 				code = nested.Type
+			}
+			if status == http.StatusUnauthorized && nested.Code == "" && nested.Type == "authentication_error" && recoveryWrappedConcurrency503(nested.Message) {
+				// This exact provider wrapper reports a transient capacity failure.
+				// Keep the observed 401 and never supersede an explicit error code.
+				code = envelope.Code
+				if code == "" {
+					code = envelope.ErrorCode
+				}
+				if code == "" {
+					code = "upstream_error"
+				}
 			}
 		}
 	}
@@ -224,10 +257,15 @@ func recoveryProbeEventError(payload []byte) *recoveryOperationError {
 	if json.Unmarshal(payload, &event) != nil {
 		return failure
 	}
+	explicitCode := event.Code
+	if explicitCode == "" {
+		explicitCode = event.ErrorCode
+	}
 	if len(event.Error) > 0 {
 		var nested struct {
 			Code       string `json:"code"`
 			Type       string `json:"type"`
+			Message    string `json:"message"`
 			Status     int    `json:"status"`
 			StatusCode int    `json:"status_code"`
 		}
@@ -242,6 +280,13 @@ func recoveryProbeEventError(payload []byte) *recoveryOperationError {
 			}
 			if nested.StatusCode != 0 {
 				event.StatusCode = nested.StatusCode
+			}
+			status := event.Status
+			if status == 0 {
+				status = event.StatusCode
+			}
+			if status == http.StatusUnauthorized && nested.Code == "" && nested.Type == "authentication_error" && recoveryWrappedConcurrency503(nested.Message) {
+				event.Code = "upstream_error"
 			}
 		} else {
 			var code string
@@ -259,6 +304,9 @@ func recoveryProbeEventError(payload []byte) *recoveryOperationError {
 	}
 	if event.Status == 0 {
 		event.Status = event.StatusCode
+	}
+	if event.Status == http.StatusUnauthorized && event.Code == "upstream_error" && explicitCode != "" {
+		event.Code = explicitCode
 	}
 	failure.HTTPStatus = event.Status
 	if event.RetryAfter > 0 && event.RetryAfter <= 86400 {

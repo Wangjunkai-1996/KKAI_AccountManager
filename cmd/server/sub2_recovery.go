@@ -54,6 +54,7 @@ type sub2RecoveryService struct {
 	monitorWake             chan struct{}
 	monitorState            sub2MonitorState
 	monitorGeneration       uint64
+	tempCleanup             tempCleanupQueue
 	scanCursor              monitorScanCursor
 	retryMaintenanceID      int64
 	retryDueTime            int64
@@ -184,11 +185,11 @@ func (s *sub2RecoveryService) worker() {
 // A successful turn yields to the next class. Empty or deferred queues do not
 // monopolize the worker; a storage pause stops every subsequent claim.
 func (s *sub2RecoveryService) processNextWork(next *int) bool {
-	for n := 0; n < 4; n++ {
+	for n := 0; n < 5; n++ {
 		if s.ctx.Err() != nil || s.paused.Load() {
 			return false
 		}
-		queue := (*next + n) % 4
+		queue := (*next + n) % 5
 		var worked bool
 		switch queue {
 		case 0:
@@ -199,9 +200,11 @@ func (s *sub2RecoveryService) processNextWork(next *int) bool {
 			worked = s.configured() && s.processNextRecheck()
 		case 3:
 			worked = s.processNextInspection()
+		case 4:
+			worked = s.processNextTempCleanup()
 		}
 		if worked {
-			*next = (queue + 1) % 4
+			*next = (queue + 1) % 5
 			return true
 		}
 	}
@@ -974,6 +977,42 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		fail(store.RecoveryEnablingSchedule, err)
 		return
 	}
+	if task.OriginalSchedulable {
+		readCleanupDetail := func(readCtx context.Context) (map[string]any, error) {
+			if s.paused.Load() || s.ctx.Err() != nil {
+				return nil, &recoveryOperationError{Code: "interrupted"}
+			}
+			if failure, err := s.automationFailure(readCtx, task.AccountID); err != nil {
+				return nil, &recoveryStorageReadError{err}
+			} else if failure != nil {
+				return nil, failure
+			}
+			if err := recoveryVersionError(s.store.ValidateAccountRecoveryVersion(readCtx, task.ID)); err != nil {
+				return nil, err
+			}
+			latest, err := s.checkedTaskDetail(readCtx, task, account, binding)
+			if err != nil {
+				return nil, err
+			}
+			if !recoveryMarkerMatches(latest, task) || verifySub2RecoveryMetadata(latest, task.Sub2AccountID, task.AccountID, account, binding) != nil {
+				return nil, &recoveryOperationError{Code: "checkpoint_unconfirmed", RequiresAction: true}
+			}
+			if err := verifySub2RecoveryRuntime(latest); err != nil {
+				return nil, err
+			}
+			if scheduled, known := boolField(latest, "schedulable"); !known || scheduled {
+				return nil, &recoveryOperationError{Code: "manual_pause", RequiresAction: true}
+			}
+			return latest, nil
+		}
+		// The active task already owns this pause and its saved credentials.
+		// Cleanup failures resume this checkpoint without another login/apply.
+		beforeEnable, err = s.clearTempAfterProbe(ctx, task.Sub2AccountID, after, readCleanupDetail)
+		if err != nil {
+			fail(store.RecoveryEnablingSchedule, err)
+			return
+		}
+	}
 	if err := recoveryVersionError(s.store.ValidateAccountRecoveryVersion(ctx, task.ID)); err != nil {
 		fail(store.RecoveryEnablingSchedule, err)
 		return
@@ -1057,17 +1096,11 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		return
 	}
 	completion := "凭据已更新，Sub2 检测通过并已开启调度"
-	now := time.Now()
-	status, _ := enabled["status"].(string)
-	expiry, expires := remoteStatusTime(enabled["expires_at"])
-	if !strings.EqualFold(status, "active") || expires && !expiry.After(now) {
-		completion = "凭据已更新，调度开关已开启，当前不可调度"
+	if schedulingErr := verifySub2Scheduling(enabled, true); schedulingErr != nil {
+		completion = "凭据已更新，调度开关已开启；" + safeRecoveryMessage(schedulingErr)
 	}
-	for _, field := range []string{"rate_limit_reset_at", "overload_until", "temp_unschedulable_until"} {
-		if until, ok := remoteStatusTime(enabled[field]); ok && until.After(now) {
-			completion = "凭据已更新，调度开关已开启，冷却期间不可调度"
-			break
-		}
+	if summary := tempCleanupSummary(enabled); summary != "" {
+		completion += "；" + summary
 	}
 	if !s.setState(task.ID, store.RecoveryCompleted, completion) {
 		s.pauseRecoverySchedule(task, account, binding)

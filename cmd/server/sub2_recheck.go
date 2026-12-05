@@ -110,16 +110,37 @@ func (s *sub2RecoveryService) processRecheck(check store.AccountRecoveryRecheck)
 		s.recheckFailure(check, err)
 		return
 	}
-	binding, _, err := s.validateRecheckOwnership(ctx, task)
+	binding, beforeProbe, err := s.validateRecheckOwnership(ctx, task)
 	if err != nil {
 		s.recheckFailure(check, err)
 		return
+	}
+	s.monitorMu.Lock()
+	generation := s.monitorGeneration
+	s.monitorMu.Unlock()
+	scope, err := s.store.GetInspectionScope(ctx, s.sub2.destinationKey)
+	if err != nil {
+		s.recheckFailure(check, &recoveryStorageReadError{err})
+		return
+	}
+	validateAutomaticContext := func(readCtx context.Context) error {
+		if !s.scanGenerationCurrent(generation) {
+			return &recoveryOperationError{Code: "inspection_scope_paused"}
+		}
+		currentScope, err := s.store.GetInspectionScope(readCtx, s.sub2.destinationKey)
+		if err != nil {
+			return &recoveryStorageReadError{err}
+		}
+		if currentScope != scope {
+			return &recoveryOperationError{Code: "inspection_scope_paused"}
+		}
+		return nil
 	}
 	err = s.verifySub2AccountProbe(ctx, task.Sub2AccountID)
 	// The probe preserves concurrent failures. Re-read ownership and runtime
 	// state: a successful request cannot clear or supersede another request's 401.
 	current, detail, ownershipErr := s.validateRecheckOwnership(ctx, task)
-	if ownershipErr == nil && !sameCleanupBinding(current, binding) {
+	if ownershipErr == nil && !sameTempCleanupBinding(current, binding) {
 		ownershipErr = &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
 	}
 	if ownershipErr != nil {
@@ -127,11 +148,41 @@ func (s *sub2RecoveryService) processRecheck(check store.AccountRecoveryRecheck)
 		return
 	}
 	if err == nil {
-		if runtimeErr := verifySub2RecoveryRuntime(detail); runtimeErr != nil {
-			s.recheckFailure(check, runtimeErr)
+		readCleanupDetail := func(readCtx context.Context) (map[string]any, error) {
+			current, latest, err := s.validateRecheckOwnership(readCtx, task)
+			if err != nil {
+				return nil, err
+			}
+			if !sameTempCleanupBinding(current, binding) {
+				return nil, &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
+			}
+			if err := verifySub2RecoveryRuntime(latest); err != nil {
+				return nil, err
+			}
+			if scheduled, known := boolField(latest, "schedulable"); !known || !scheduled {
+				return nil, &recoveryOperationError{Code: "manual_pause", RequiresAction: true}
+			}
+			active, err := activeTempUnschedulable(latest)
+			if err != nil {
+				return nil, err
+			}
+			if active {
+				if err := validateAutomaticContext(readCtx); err != nil {
+					return nil, err
+				}
+			}
+			return latest, nil
+		}
+		detail, err = s.clearTempAfterProbe(ctx, task.Sub2AccountID, beforeProbe, readCleanupDetail)
+		if err != nil {
+			s.recheckFailure(check, err)
 			return
 		}
-		s.finishRecheck(check, "passed", "", nil)
+		if schedulingErr := verifySub2Scheduling(detail, true); schedulingErr != nil {
+			s.recheckFailure(check, schedulingErr)
+			return
+		}
+		s.finishRecheck(check, "passed", tempCleanupSummary(detail), nil)
 		return
 	}
 	failure := classifyRecoveryError(err)
@@ -156,6 +207,10 @@ func (s *sub2RecoveryService) processRecheck(check store.AccountRecoveryRecheck)
 	if !s.autoRecovery.Load() {
 		next := time.Now().UTC().Add(5 * time.Minute)
 		s.finishRecheck(check, "pending", "Sub2 凭据已失效；自动恢复关闭，启用后继续处理", &next)
+		return
+	}
+	if err := validateAutomaticContext(ctx); err != nil {
+		s.recheckFailure(check, err)
 		return
 	}
 	if _, err := s.store.QueueAccountRecoveryFromRecheck(ctx, task.ID); err != nil {

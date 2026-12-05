@@ -57,6 +57,7 @@ func (s *sub2RecoveryService) readMonitorStatuses(ctx context.Context, report *m
 			discover = append(discover, a)
 		}
 	}
+	s.pruneTempCleanupRetries(byID, bindings)
 	var observationErr error
 	if len(discover) > 0 {
 		// Discovery has its own budget, so an unavailable list cannot consume the
@@ -117,6 +118,10 @@ func (s *sub2RecoveryService) readMonitorStatuses(ctx context.Context, report *m
 						if strings.HasPrefix(b.OperationID, "linked-") {
 							status.AssociationStatus = "linked"
 						}
+					}
+					if tempCleanupStatusCandidate(status) {
+						candidate := newTempCleanupCandidate(b, a)
+						status.tempCandidate = &candidate
 					}
 				}
 				mu.Lock()

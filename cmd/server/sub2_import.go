@@ -554,7 +554,8 @@ type sub2ListResponse struct {
 // current remote account state. A failed lookup is marked stale/unknown so a
 // transient management API failure cannot be mistaken for a deleted account.
 type sub2AccountStatus struct {
-	confirmedMissing        bool // True only for a fresh trusted 404 saved for the observed binding.
+	tempCandidate           *tempCleanupCandidate // Private scan evidence; never serialized to history.
+	confirmedMissing        bool                  // True only for a fresh trusted 404 saved for the observed binding.
 	bindingChanged          bool
 	storageFailed           bool
 	Name                    string     `json:"name,omitempty"`

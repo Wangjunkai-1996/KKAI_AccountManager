@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -195,6 +196,80 @@ func TestRecoveryVerifyWrappedError(t *testing.T) {
 				t.Fatalf("wrong or unsafe classification: %+v", failure)
 			}
 		})
+	}
+}
+
+func TestRecoveryVerifyWrappedConcurrency503(t *testing.T) {
+	const message = `authentication failed (status=503): {"error":"Too many concurrent requests"}`
+	for _, tc := range []struct {
+		name, message, errorType, nestedCode, explicitCode, want string
+		status                                                   int
+		invalid, manual                                          bool
+	}{
+		{"known_wrapper", message, "authentication_error", "", "", "upstream_error", 401, false, false},
+		{"inner_json_whitespace", "authentication failed (status=503): { \"error\" : \"Too many concurrent requests\" }", "authentication_error", "", "", "upstream_error", 401, false, false},
+		{"revoked", message, "authentication_error", "token_revoked", "", "credential_invalid", 401, true, false},
+		{"invalidated", message, "authentication_error", "token_invalidated", "", "credential_invalid", 401, true, false},
+		{"disabled", message, "authentication_error", "account_disabled", "", "account_disabled", 401, false, false},
+		{"workspace", message, "authentication_error", "deactivated_workspace", "", "deactivated_workspace", 401, false, true},
+		{"explicit_revoked", message, "authentication_error", "", "token_revoked", "credential_invalid", 401, true, false},
+		{"explicit_workspace", message, "authentication_error", "", "deactivated_workspace", "deactivated_workspace", 401, false, true},
+		{"other_401", `authentication failed (status=401): {"error":"Too many concurrent requests"}`, "authentication_error", "", "", "credential_invalid", 401, true, false},
+		{"other_503", `authentication failed (status=503): {"error":"invalid credentials"}`, "authentication_error", "", "", "credential_invalid", 401, true, false},
+		{"embedded_message", "at-secret " + message, "authentication_error", "", "", "credential_invalid", 401, true, false},
+		{"malformed_json", `authentication failed (status=503): {"error":"Too many concurrent requests"`, "authentication_error", "", "", "credential_invalid", 401, true, false},
+		{"trailing_text", message + " at-secret", "authentication_error", "", "", "credential_invalid", 401, true, false},
+		{"inner_code", `authentication failed (status=503): {"error":"Too many concurrent requests","code":"token_revoked"}`, "authentication_error", "", "", "credential_invalid", 401, true, false},
+		{"wrong_type", message, "permission_error", "", "", "credential_invalid", 401, true, false},
+		{"wrong_outer_status", message, "authentication_error", "", "", "credential_invalid", 403, true, false},
+	} {
+		for _, wrapped := range []bool{false, true} {
+			form := "structured"
+			if wrapped {
+				form = "sub2_string"
+			}
+			t.Run(tc.name+"/"+form, func(t *testing.T) {
+				nested := map[string]any{"type": tc.errorType, "code": nil, "message": tc.message}
+				if tc.nestedCode != "" {
+					nested["code"] = tc.nestedCode
+				}
+				event := map[string]any{"type": "error", "status": tc.status, "error": nested, "retry_after": 120}
+				if tc.explicitCode != "" {
+					event["code"] = tc.explicitCode
+				}
+				if wrapped {
+					body, err := json.Marshal(map[string]any{"error": nested})
+					if err != nil {
+						t.Fatal(err)
+					}
+					event["error"] = "API returned " + strconv.Itoa(tc.status) + ": " + string(body)
+				}
+				payload, err := json.Marshal(event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				failure := classifyRecoveryError(readRecoveryProbeEvents(strings.NewReader("data: " + string(payload) + "\n\n")))
+				if failure.Code != tc.want || failure.CredentialInvalid != tc.invalid || failure.RequiresAction != tc.manual || failure.HTTPStatus != tc.status || failure.RetryAfterSeconds != 120 {
+					t.Fatalf("classification=%+v", failure)
+				}
+				if strings.Contains(failure.Error(), "at-secret") || strings.Contains(failure.Error(), "Too many concurrent requests") {
+					t.Fatal("probe classification leaked upstream message")
+				}
+			})
+		}
+	}
+	for _, body := range []string{
+		`{"code":"token_revoked","error":{"type":"authentication_error","message":"authentication failed (status=503): {\"error\":\"Too many concurrent requests\"}"}}`,
+		`{"error_code":"token_revoked","error":{"type":"authentication_error","message":"authentication failed (status=503): {\"error\":\"Too many concurrent requests\"}"}}`,
+		`{"error":{"type":"authentication_error","message":"Unauthorized"},"echo":"authentication failed (status=503): {\"error\":\"Too many concurrent requests\"}"}`,
+	} {
+		payload, err := json.Marshal(map[string]any{"type": "error", "error": "API returned 401: " + body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failure := recoveryProbeEventError(payload); failure.Code != "credential_invalid" || !failure.CredentialInvalid {
+			t.Fatalf("explicit code or echoed text bypassed credential failure: %+v", failure)
+		}
 	}
 }
 

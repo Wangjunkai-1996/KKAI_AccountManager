@@ -21,17 +21,19 @@ const sub2MonitorInterval = time.Minute
 type monitorScanResult struct {
 	cycle *monitorScanCycle
 
-	Outcome            string `json:"outcome"`
-	Targets            *int   `json:"targets"`
-	Fresh              *int   `json:"fresh"`
-	Unknown            *int   `json:"unknown"`
-	Unattempted        *int   `json:"unattempted"`
-	Changed            *int   `json:"changed"`
-	ChecksSubmitted    int    `json:"checks_submitted"`
-	ChecksDeferredBusy int    `json:"checks_deferred_busy"`
-	RecoveriesCreated  int    `json:"recoveries_created"`
-	RecoveriesReused   int    `json:"recoveries_reused"`
-	RecoveriesRequeued int    `json:"recoveries_requeued"`
+	Outcome             string `json:"outcome"`
+	Targets             *int   `json:"targets"`
+	Fresh               *int   `json:"fresh"`
+	Unknown             *int   `json:"unknown"`
+	Unattempted         *int   `json:"unattempted"`
+	Changed             *int   `json:"changed"`
+	ChecksSubmitted     int    `json:"checks_submitted"`
+	ChecksDeferredBusy  int    `json:"checks_deferred_busy"`
+	TempCleanupQueued   int    `json:"temp_cleanup_queued"`
+	TempCleanupDeferred int    `json:"temp_cleanup_deferred"`
+	RecoveriesCreated   int    `json:"recoveries_created"`
+	RecoveriesReused    int    `json:"recoveries_reused"`
+	RecoveriesRequeued  int    `json:"recoveries_requeued"`
 }
 
 func (r monitorScanResult) classify(interrupted, failed bool) (outcome string, effective bool) {
@@ -223,6 +225,7 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 	}
 	s.monitorState.Scanning = true
 	generation := s.monitorGeneration
+	scanSeq := s.monitorState.ScanSeq + 1
 	s.monitorMu.Unlock()
 	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
@@ -271,6 +274,7 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 		lastError = "Sub2 状态同步失败，下次扫描重试"
 		return
 	}
+	result.TempCleanupQueued, result.TempCleanupDeferred = s.enqueueTempCleanups(statuses, generation, scanSeq)
 	checks, err := s.store.ListAccountCheckSummaries(ctx, s.sub2.destinationKey)
 	if err != nil {
 		lastError = "读取检测记录失败"
@@ -375,6 +379,9 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 		}
 	}
 	summary = fmt.Sprintf("待恢复账号 %d 个，提交检测 %d 个，新建恢复 %d 个，重新入队 %d 个，复用 %d 个，等待或冷却 %d 个", candidateCount, submitted, result.RecoveriesCreated, result.RecoveriesRequeued, result.RecoveriesReused, waiting)
+	if result.TempCleanupQueued+result.TempCleanupDeferred > 0 {
+		summary += fmt.Sprintf("；临时禁调度待清理 %d 个，延期 %d 个", result.TempCleanupQueued, result.TempCleanupDeferred)
+	}
 	if unknown > 0 {
 		summary += fmt.Sprintf("；%d 个状态暂时未知", unknown)
 	}
