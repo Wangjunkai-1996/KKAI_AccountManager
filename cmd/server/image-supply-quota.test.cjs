@@ -105,6 +105,12 @@ test('attempt details use safe recorded diagnostics and distinguish missing hist
     const current = description({http_status: 503, diagnostic: {id, stage: 'download', code: 'upstream_http_error'}});
     assert.match(current, /下载图片.*上游返回 HTTP 错误.*诊断编号 1234567890abcdef1234567890abcdef.*HTTP 503.*用量待确认/);
     assert.doesNotMatch(current, /提交生图|worker_failed/);
+    assert.match(description({code: 'no_image', diagnostic: {id, stage: 'stream', code: 'image_local_file_required'}}),
+        /提示词依赖本机文件，请在本机运行项目或上传参考图.*诊断编号.*用量待确认/);
+    assert.match(description({code: 'no_image', diagnostic: {id, stage: 'stream', code: 'image_text_only'}}),
+        /上游仅返回文字，请直接描述所需画面/);
+    assert.match(description({code: 'no_image', diagnostic: {id, stage: 'poll', code: 'image_result_missing'}}),
+        /等待出图.*已检查上游结果，未取得图片/);
     assert.match(description({diagnostic: {id, stage: 'unknown', code: 'worker_failed'}}), /阶段未知.*原因未分类.*诊断编号/);
     assert.doesNotMatch(description({diagnostic: {id: 'invalid-id', stage: 'stream', code: 'upstream_stream_error'}}), /invalid-id|诊断编号|提交生图|上游响应流异常/);
 });

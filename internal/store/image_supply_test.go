@@ -579,6 +579,9 @@ func TestImageSupplyUsageDiagnostic(t *testing.T) {
 	}{
 		{"recorded", `{"id":"` + id + `","stage":"stream","code":"upstream_stream_error","extra":"discard"}`, "failure", &ImageUsageDiagnostic{id, "stream", "upstream_stream_error"}},
 		{"existing observation", `{"id":"` + id + `","stage":"poll","code":"upstream_timeout"}`, "failure", &ImageUsageDiagnostic{id, "poll", "upstream_timeout"}},
+		{"local file required", `{"id":"` + id + `","stage":"stream","code":"image_local_file_required"}`, "failure", &ImageUsageDiagnostic{id, "stream", "image_local_file_required"}},
+		{"text reply", `{"id":"` + id + `","stage":"stream","code":"image_text_only"}`, "failure", &ImageUsageDiagnostic{id, "stream", "image_text_only"}},
+		{"missing image", `{"id":"` + id + `","stage":"poll","code":"image_result_missing"}`, "failure", &ImageUsageDiagnostic{id, "poll", "image_result_missing"}},
 		{"unsafe fields", `{"id":"` + id + `","stage":"private stage","code":"private message"}`, "failure", &ImageUsageDiagnostic{id, "unknown", "worker_failed"}},
 		{"unsafe id", `{"id":"bad identifier","stage":"download","code":"upstream_http_error"}`, "failure", nil},
 		{"wrong type", `{"id":["invalid"]}`, "failure", nil},

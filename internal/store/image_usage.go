@@ -91,7 +91,8 @@ func (d *ImageUsageDiagnostic) normalize() *ImageUsageDiagnostic {
 	}
 	switch d.Code {
 	case "upstream_connection_error", "upstream_stream_error", "upstream_response_invalid", "upstream_http_error",
-		"upstream_transport_error", "local_processing_error", "worker_start_failed", "worker_protocol_error":
+		"upstream_transport_error", "local_processing_error", "worker_start_failed", "worker_protocol_error",
+		"image_local_file_required", "image_text_only", "image_result_missing":
 	default:
 		d.Code = imageUsageCode(d.Code)
 	}
