@@ -582,6 +582,7 @@ func TestImageSupplyUsageDiagnostic(t *testing.T) {
 		{"local file required", `{"id":"` + id + `","stage":"stream","code":"image_local_file_required"}`, "failure", &ImageUsageDiagnostic{id, "stream", "image_local_file_required"}},
 		{"text reply", `{"id":"` + id + `","stage":"stream","code":"image_text_only"}`, "failure", &ImageUsageDiagnostic{id, "stream", "image_text_only"}},
 		{"missing image", `{"id":"` + id + `","stage":"poll","code":"image_result_missing"}`, "failure", &ImageUsageDiagnostic{id, "poll", "image_result_missing"}},
+		{"upstream image quota", `{"id":"` + id + `","stage":"poll","code":"image_upstream_quota_exhausted"}`, "failure", &ImageUsageDiagnostic{id, "poll", "image_upstream_quota_exhausted"}},
 		{"unsafe fields", `{"id":"` + id + `","stage":"private stage","code":"private message"}`, "failure", &ImageUsageDiagnostic{id, "unknown", "worker_failed"}},
 		{"unsafe id", `{"id":"bad identifier","stage":"download","code":"upstream_http_error"}`, "failure", nil},
 		{"wrong type", `{"id":["invalid"]}`, "failure", nil},

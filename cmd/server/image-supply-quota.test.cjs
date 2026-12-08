@@ -111,6 +111,8 @@ test('attempt details use safe recorded diagnostics and distinguish missing hist
         /上游仅返回文字，请直接描述所需画面/);
     assert.match(description({code: 'no_image', diagnostic: {id, stage: 'poll', code: 'image_result_missing'}}),
         /等待出图.*已检查上游结果，未取得图片/);
+    assert.match(description({code: 'no_image', diagnostic: {id, stage: 'poll', code: 'image_upstream_quota_exhausted'}}),
+        /等待出图.*上游账号报告生图额度不足.*用量待确认/);
     assert.match(description({diagnostic: {id, stage: 'unknown', code: 'worker_failed'}}), /阶段未知.*原因未分类.*诊断编号/);
     assert.doesNotMatch(description({diagnostic: {id: 'invalid-id', stage: 'stream', code: 'upstream_stream_error'}}), /invalid-id|诊断编号|提交生图|上游响应流异常/);
 });

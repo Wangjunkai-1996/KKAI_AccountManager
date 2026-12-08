@@ -17,6 +17,7 @@
         image_local_file_required: '提示词依赖本机文件，请在本机运行项目或上传参考图',
         image_text_only: '上游仅返回文字，请直接描述所需画面',
         image_result_missing: '已检查上游结果，未取得图片',
+        image_upstream_quota_exhausted: '上游账号报告生图额度不足',
         worker_interrupted: '执行进程中断', upscale_failed: '本地图片放大失败',
         upstream_connection_error: '上游连接失败', upstream_stream_error: '上游响应流异常',
         upstream_response_invalid: '上游响应格式异常', upstream_http_error: '上游返回 HTTP 错误',
