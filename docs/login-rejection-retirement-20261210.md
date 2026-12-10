@@ -1,6 +1,6 @@
 # 确定性登录失败自动清退（2026-12-10）
 
-状态：本地实现、定向功能及竞态验证、Linux amd64 构建与发布打包完成。尚未上传或切换生产，未删除线上账号。发布前等待确认浏览器端批量登录已全部结束；不能用服务端瞬时在途为零代替确认，依据 [NEW_CHAT_CONTEXT.md](../NEW_CHAT_CONTEXT.md) 第 62、68 行。
+北京时间 2026-12-10 14:04 切换 sys1 AUTH 至 `20261210T054500Z-login-retirement`，14:08:58 完成最终验收。应用提交 `977093450b21f6c1853e3d3666a8d28d5539ae52` 已推送 `origin/main`。Sub2 账号 17673、17674 均已补清理。
 
 ## 当前规则
 
@@ -50,16 +50,36 @@ GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=f
 GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test -trimpath -c ./internal/login -o ../package/kkai-auth-login-smoke
 ```
 
-完整测试套件未运行。没有改 schema、依赖、Sub2 源码或线上配置；没有提交／推送代码。待完成生产候选与切换门禁、即时／延迟验收和两账号补清理的读回证据。旧生图专用失败如果没有普通登录记录和可验证版本，不凭错误文案追溯删除；本次覆盖其新失败处理路径。
+完整测试套件未运行。旧生图专用失败需要普通登录记录和可验证版本才能追溯清理，本次覆盖其新失败处理路径。
 
-## 待发布材料
+## 发布材料
 
-打包前逐文件确认 312 个构建输入与当前工作区一致；`DOCS_INDEX.md` 保留构建时副本，构建后只新增了本文和索引说明。没有重复构建或扩大测试范围。发布包包含源码归档、两个 Linux 二进制、运行环境检查脚本、当前 7 项页面资源清单和既有发布操作脚本；对应 stage/deploy 包装脚本已通过 Python `compile()` 语法检查，未执行。
+提交后逐文件核对 312 个非文档构建输入与 `9770934` 一致，复用已验证的 Linux 二进制。发布包使用此提交的 `git archive` 源码，包含两个 Linux 二进制、运行环境检查脚本、7 项页面资源清单和发布操作脚本。
 
 - 目录：`/var/folders/tm/gclh_4_j3530jvnqmxrhjv7c0000gn/T/kkai-auth-retirement-hcm94_ov`
 - 包：`kkai-auth-20261210T054500Z-login-retirement.tar.gz`
-- 包 SHA-256：`9469d585e5ab3fb6cce7d3e3f061fdd925f162bcf3e5f0da52b32ef0604c06c9`
+- 包 SHA-256：`22a5b619bee18ec9d91b79e6a38355a61a3107d55657a1fcb99ee6baf22b1e98`
+- 发布来源指纹：`d7c22aaf29edfef9fa481206a7f594b26701e0c8b3fb836204e0cbee7ab52a8d`
 - 主二进制 SHA-256：`143aab77fccd6372c821ae9ffeea42581a9fbade65b16aa3e2a8fecf08df97ea`
 - 状态及完整清单：该目录 `state.json`、`package/SOURCE.json`；另有 `/tmp/kkai-auth-retirement-state.json`。
 
-本轮只读确认生产基线为 `20261208T143310Z-image-quota-report`，来源指纹 `b15c6d6febc9e623f07add11431d68b5d29b5d9893d56f9b7c8d75d2cfbea7a1`，源码提交与本次构建基线一致。正式执行前必须重新核验；准备好的脚本会在基线不符时停止。两个历史残留的补清理仍需执行前重新核对，不以本地打包完成代替线上处理成功。
+## 生产验收
+
+- 隔离候选、服务身份浏览器 smoke、回滚兼容和 7 项静态资源均通过。切换前和停服后在途任务均为 0。SQLite 一致性备份 `/var/lib/openai-login/backups/accounts-before-20261210T054500Z-login-retirement.db` 完整性为 `ok`，备份权限为 0600，key 备份哈希匹配。回滚版本 `20261208T143310Z-image-quota-report` 已保留。
+- 即时、60 秒延迟和最终验收均通过。服务 `active/running`、`NRestarts=0`，health、ready、Unix socket、有效路由及公网未认证 401 正常。发布窗口 12 类错误计数全部为 0。
+- 北京时间 14:08:23 完成两条残留清理。逐条核对了本地记录无新账号或绑定、失败快照、最后成功凭据的工作区、远端标记和修订、完整分页无子账号。两次 DELETE 均获确认，详情均返回可信 JSON 404，完整列表无这两个 ID。巡检随后到达完整扫描 14270，扫描与独立列表一致，9 条 OpenAI OAuth 账号仅余 `17035` 报错，其确定性登录失败证据尚未成立。
+- 线上验收含真实浏览器运行环境检查和这两次已验证的补清理。新规则覆盖由定向测试验证，发布窗口未主动触发真实 OAuth 或制造 TOTP 失败。临时上传和隔离候选已清理，正式版、回滚版、DB/key 备份和验收记录已保留。
+
+验收文件位于 sys1 `/opt/openai-login/releases/20261210T054500Z-login-retirement`，包括 `SOURCE.json`、`CANDIDATE_ACCEPTANCE.json`、`CANDIDATE_FREE_ACCEPTANCE.json`、`ACCEPTANCE.json`、`DELAYED_ACCEPTANCE.json`、`ORPHAN_RETIREMENT.json`、`FINAL_ACCEPTANCE.json`、`JOURNAL_ERROR_WINDOW.json`、`CLEANUP.json`。
+
+执行的发布检查如下，均 exit 0。`release_work` 为上文发布材料目录。补清理预检首轮因 systemd 主进程是浏览器启动包装器而停止，改用发布工具定位实际 AUTH 进程后通过，随后才执行删除。
+
+```sh
+release_work=/var/folders/tm/gclh_4_j3530jvnqmxrhjv7c0000gn/T/kkai-auth-retirement-hcm94_ov
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 sys1 'sudo -n python3 -B -u -' < "$release_work/stage-run.py"
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 sys1 'sudo -n python3 -B -u -' < "$release_work/deploy-run.py"
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 sys1 'sudo -n python3 -B -u -' < "$release_work/cleanup-orphans.py"
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 sys1 'sudo -n python3 -B -u - --apply' < "$release_work/cleanup-orphans.py"
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 sys1 'sudo -n env AUTH_RELEASE_ID=20261210T054500Z-login-retirement AUTH_BASELINE_RELEASE=20261208T143310Z-image-quota-report python3 -B -u /opt/openai-login/releases/20261210T054500Z-login-retirement/operations/final-check.py'
+ssh -T -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 sys1 'sudo -n python3 -B -u -' < "$release_work/cleanup-upload.py"
+```
