@@ -1433,18 +1433,16 @@ func (s *Store) finishAttemptTx(ctx context.Context, tx *sql.Tx, id int64, succe
 		if isOfficialLifecycleStatus(status) {
 			policyValue = Sub2PolicyOfficialUnavailable
 		} else if !failure.Retryable && isDiscardedLoginFailure(failure.Code, failure.Stage, failure.HTTPStatus) {
-			var superseded, automaticReview bool
+			var superseded bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM login_attempts newer
-				WHERE newer.account_id=f.account_id AND newer.status='success' AND newer.id>f.id),`+automaticPlanReviewAttempt+`
-				FROM login_attempts f WHERE f.id=?`, id).Scan(&superseded, &automaticReview); err != nil {
+				WHERE newer.account_id=f.account_id AND newer.status='success' AND newer.id>f.id)
+				FROM login_attempts f WHERE f.id=?`, id).Scan(&superseded); err != nil {
 				return err
 			}
 			if superseded {
 				return ErrAccountRecoveryVersionChanged
 			}
-			if !automaticReview {
-				status, policyValue, source = "discarded", Sub2PolicyDiscarded, "login_discarded"
-			}
+			status, policyValue, source = "discarded", Sub2PolicyDiscarded, "login_discarded"
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET status=?,sub2_policy=?,last_error_code=?,last_error=?,last_http_status=?,updated_at=? WHERE id=?`, status, policyValue, failure.Code, failure.Message, failure.HTTPStatus, now, accountID); err != nil {
 			return err

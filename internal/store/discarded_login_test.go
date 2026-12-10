@@ -51,7 +51,15 @@ func TestDiscardedLoginRevokesAccess(t *testing.T) {
 		{"password_rejected", "proxy", false},
 		{"email_verification_required", "token", false},
 		{"unauthorized", "password", false},
-		{"invalid_otp", "mfa", false},
+		{"totp_rejected", "mfa", true},
+		{"invalid_totp", "mfa", true},
+		{"verification_code_rejected", "mfa", true},
+		{"invalid_otp", "mfa", true},
+		{"phone_verification_required", "phone", true},
+		{"totp_rejected", "proxy", false},
+		{"totp_rejected", "", false},
+		{"invalid_otp", "token", false},
+		{"phone_verification_required", "configuration", false},
 	} {
 		t.Run(scenario.code+"/"+scenario.stage, func(t *testing.T) {
 			s, _ := testStore(t)

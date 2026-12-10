@@ -95,7 +95,10 @@ func isDiscardedLoginCode(code string) bool {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "password_rejected", "invalid_password", "incorrect_password", "wrong_password",
 		"credentials_rejected", "invalid_credentials", "incorrect_credentials", "invalid_username_or_password",
-		"email_verification_required", "email_verification_needed":
+		"email_verification_required", "email_verification_needed",
+		"phone_verification_required", "phone_verification_needed", "sms_verification_required",
+		"totp_rejected", "invalid_totp", "incorrect_totp",
+		"verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
 		return true
 	}
 	return false
@@ -110,6 +113,12 @@ func isDiscardedLoginFailure(code, stage string, httpStatus int) bool {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "email_verification_required", "email_verification_needed":
 		return stage == "email"
+	case "phone_verification_required", "phone_verification_needed", "sms_verification_required":
+		return stage == "phone"
+	case "totp_rejected", "invalid_totp", "incorrect_totp":
+		return stage == "mfa"
+	case "verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
+		return stage == "mfa" || stage == "email" || stage == "phone"
 	case "credentials_rejected", "invalid_credentials", "incorrect_credentials", "invalid_username_or_password":
 		return stage == "password" || stage == "email"
 	default:

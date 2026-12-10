@@ -13,6 +13,12 @@ func TestDiscardedHistory(t *testing.T) {
 	}{
 		{"confirmed original binding", "invalid_username_or_password", "", true, true},
 		{"email verification", "email_verification_required", "", true, true},
+		{"TOTP rejection", "totp_rejected", "", true, true},
+		{"verification rejection", "verification_code_rejected", "", true, true},
+		{"phone verification", "phone_verification_required", "", true, true},
+		{"TOTP transient response", "totp_rejected", "overload", false, false},
+		{"TOTP later success", "totp_rejected", "later-success", false, false},
+		{"TOTP edited credentials", "totp_rejected", "edited", false, false},
 		{"old binding version", "password_rejected", "older-version", true, true},
 		{"replaced operation", "invalid_username_or_password", "replaced", true, false},
 		{"uncorroborated target", "password_rejected", "different-target", true, false},
@@ -47,8 +53,13 @@ func TestDiscardedHistory(t *testing.T) {
 			exec(`UPDATE sub2_imports SET created_at=?,updated_at=? WHERE id=?`, start-10, start-8, b.ID)
 			exec(`INSERT INTO account_recovery_tasks(account_id,source_credential_attempt_id,sub2_account_id,destination_key,state,created_at,updated_at) VALUES(?,?,42,'test','failed',?,?)`, b.AccountID, version, (start-5)*1000, (start+2)*1000)
 			stage := "password"
-			if tc.code == "email_verification_required" {
+			switch tc.code {
+			case "email_verification_required":
 				stage = "email"
+			case "totp_rejected", "verification_code_rejected":
+				stage = "mfa"
+			case "phone_verification_required":
+				stage = "phone"
 			}
 			exec(`INSERT INTO login_attempts(account_id,status,stage,error_code,http_status,started_at,finished_at) VALUES(?,'failed',?,?,401,?,?)`, b.AccountID, stage, tc.code, start, start+1)
 			exec(`UPDATE accounts SET status='failed',last_error_code=?,updated_at=? WHERE id=?`, tc.code, start+1, b.AccountID)

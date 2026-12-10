@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/login"
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
@@ -26,6 +25,8 @@ func TestLoginAutomationDeterministicFailures(t *testing.T) {
 			switch code {
 			case "email_verification_required":
 				stage = "email"
+			case "phone_verification_required":
+				stage = "phone"
 			case "password_rejected", "credentials_rejected":
 				stage = "password"
 			}
@@ -34,44 +35,20 @@ func TestLoginAutomationDeterministicFailures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			switch code {
-			case "email_verification_required", "password_rejected", "credentials_rejected":
-				account, err := f.store.GetAccountByID(ctx, f.account.ID)
-				if err != nil || !account.IsTerminalUnavailable() || account.IsOfficialUnavailable() {
-					t.Fatalf("expected discarded account: %s, %v", account.Status, err)
-				}
-				allowed, err := f.service.automaticRecoveryAllowed(ctx, f.account.ID)
-				if err != nil || allowed || f.loginCalls != 0 {
-					t.Fatalf("discarded account can retry: %t, %v", allowed, err)
-				}
-				return
-			}
-			if _, err = f.db.Exec(`UPDATE account_recovery_tasks SET state='completed',retry_action='',next_retry_at=NULL,manual_action='' WHERE id=?`, f.task.ID); err != nil {
-				t.Fatal(err)
+			account, err := f.store.GetAccountByID(ctx, f.account.ID)
+			if err != nil || !account.IsTerminalUnavailable() || account.IsOfficialUnavailable() {
+				t.Fatalf("expected discarded account: %s, %v", account.Status, err)
 			}
 			allowed, err := f.service.automaticRecoveryAllowed(ctx, f.account.ID)
-			if err != nil || allowed {
-				t.Fatal("completed old task bypassed deterministic login stop")
+			if err != nil || allowed || f.loginCalls != 0 {
+				t.Fatalf("discarded account can retry: %t, %v", allowed, err)
 			}
-			if _, err = f.db.Exec(`UPDATE account_recovery_tasks SET state='unknown',retry_action='relogin',next_retry_at=?,manual_action='' WHERE id=?`, time.Now().Add(-time.Minute).UnixMilli(), f.task.ID); err != nil {
-				t.Fatal(err)
+			binding, err := f.store.GetSub2Import(ctx, f.service.sub2.destinationKey, f.account.ID)
+			if err != nil || binding.State != "cleanup_pending" {
+				t.Fatalf("missing cleanup: %+v %v", binding, err)
 			}
-			f.service.autoRecovery.Store(true)
-			f.service.retryDueRecoveries()
-			got := f.state(t)
-			if !got.RequiresAction || got.ErrorCode != code || got.NextRetryAt != nil || got.RetryAction != "manual" || f.loginCalls != 0 {
-				t.Fatalf("old retry did not stop: %+v", got)
-			}
-			failure := classifyRecoveryLoginInfo(login.LoginErrorInfo{Code: code, HTTPStatus: 400}, 0)
-			if failure.Code != code || !failure.RequiresAction || failure.HTTPStatus != 400 {
-				t.Fatal("specific error lost to generic 4xx")
-			}
-			if _, err = f.db.Exec(`DELETE FROM account_recovery_tasks WHERE id=?`, f.task.ID); err != nil {
-				t.Fatal(err)
-			}
-			allowed, err = f.service.automaticRecoveryAllowed(ctx, f.account.ID)
-			if err != nil || allowed {
-				t.Fatal("absence of recovery task bypassed login stop")
+			if allowed, err := f.store.HasDiscardedSub2CleanupEvidence(ctx, binding); err != nil || !allowed {
+				t.Fatalf("missing cleanup evidence: %t %v", allowed, err)
 			}
 		})
 	}

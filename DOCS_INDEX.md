@@ -1,5 +1,9 @@
 # KKAI_AUTH 文档索引
 
+## 确定性登录失败自动清退（2026-12-10，待上线）
+
+TOTP／验证码拒绝及手机验证与既有密码／邮箱失败统一进入本地废弃清理。普通登录、复活、自动套餐复核和生图网页登录共用退役策略，保留原绑定与版本门禁；定向功能、竞态和 Linux 构建通过。两条已失去本地绑定的历史异常需单独核对补清理。[实现、精确验证命令与发布状态](docs/login-rejection-retirement-20261210.md)。本条覆盖历史文档中“不因 TOTP／手机验证失败清退”和自动套餐复核豁免的旧规则。
+
 ## AUTH 临时不可调度自动恢复（2026-12-05，已上线）
 
 已按 AUTH-only 方案在复活收尾、延迟复检和常规巡检接入“探测成功 → 清临时不可调度 → 新鲜读回”，允许连带清除模型级限流。原账号锁、身份/权限与人工暂停保护保留；新增有界候选队列、跨扫描退避及写后核对。定向功能/竞态验证和独立代码审查已完成，`e9f2d27` 已推送并上线 sys1；候选、即时/延迟及最终门禁通过，生产自然清理样本仍待观察。[发布与验证边界](docs/evidence/20261205T105227Z-temp-unschedulable/release-result.md)。[实施与验证](docs/auth-temp-unschedulable-recovery-implementation-20261205.md) · [开发规格](docs/auth-temp-unschedulable-recovery-development-20261205.md) · [#17739 故障证据](docs/401-recovery-diagnosis-20261205.md)

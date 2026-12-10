@@ -7,13 +7,6 @@ import (
 	"time"
 )
 
-// These automatic reviews stop for an operator when login needs interaction.
-// Their recorded failures remain available across restarts.
-const automaticPlanReviewAttempt = `EXISTS(SELECT 1 FROM plan_confirmation_items item
- JOIN plan_confirmation_batches batch ON batch.id=item.batch_id
- WHERE item.id=f.plan_confirmation_item_id AND item.account_id=f.account_id
- AND (batch.request_key GLOB 'inspection-*' OR batch.request_key GLOB 'image-*'))`
-
 // convergeDiscardedAttempts applies the retirement policy to evidence saved
 // by older releases. It never starts a login or contacts a remote service.
 func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
@@ -26,7 +19,6 @@ func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
 		FROM accounts a JOIN login_attempts f ON f.id=(SELECT MAX(id) FROM login_attempts WHERE account_id=a.id)
 		WHERE a.status='failed' AND a.sub2_policy NOT IN ('discarded','official_unavailable')
 		AND f.status='failed' AND f.retryable=0 AND f.started_at>0 AND f.finished_at>=f.started_at
-		AND NOT `+automaticPlanReviewAttempt+`
 		AND a.updated_at=f.finished_at AND a.last_error_code=f.error_code AND a.last_success_at<=f.started_at
 		AND NOT EXISTS (SELECT 1 FROM login_attempts ok WHERE ok.account_id=a.id
 			AND ok.status='success' AND ok.finished_at>f.started_at)
@@ -55,6 +47,10 @@ func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
 		switch strings.ToLower(strings.TrimSpace(event.Code)) {
 		case "email_verification_required", "email_verification_needed":
 			event.Reason = "登录要求邮箱验证，账号已废弃"
+		case "phone_verification_required", "phone_verification_needed", "sms_verification_required":
+			event.Reason = "登录要求手机验证，账号已废弃"
+		case "totp_rejected", "invalid_totp", "incorrect_totp", "verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
+			event.Reason = "登录验证码被拒绝，账号已废弃"
 		}
 		events = append(events, event)
 	}

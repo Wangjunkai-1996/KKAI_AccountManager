@@ -7,6 +7,100 @@ import (
 	"time"
 )
 
+func TestImageLoginRejectionRetiresCurrentAccount(t *testing.T) {
+	for _, scenario := range []string{"automatic", "direct", "direct_bound", "new_success", "changed_input", "replaced_binding", "rate_limit", "retryable", "wrong_stage"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			var s *Store
+			var a Account
+			var binding Sub2Import
+			if scenario == "automatic" {
+				s, ctx, a = imageSupplyConfigured(t, true)
+			} else {
+				s, _ = testStore(t)
+				if err := s.ConfigureImageSupply(ctx, "auth", "image"); err != nil {
+					t.Fatal(err)
+				}
+				request := ImageLoginRequest{RequestKey: "image-login-745558f2-41b7-4fec-845e-87da4c46549a", Email: "direct-rejected@example.test", Password: "fixture-password"}
+				if scenario == "direct_bound" || scenario == "replaced_binding" {
+					account, attempt, err := s.BeginAttempt(ctx, Credentials{Email: request.Email, Password: request.Password})
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = s.FinishAttempt(ctx, attempt.ID, true, &Result{PlanType: "plus", ChatGPTAccountID: "workspace", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil)
+					attempt.Release()
+					if err != nil {
+						t.Fatal(err)
+					}
+					binding = bindLifecycleAccount(t, s, account.Email)
+				}
+				receipt, _, err := s.SubmitImageLoginRequest(ctx, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, err = s.GetAccountByID(ctx, receipt.AccountID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			task, err := s.ClaimImageTask(ctx, "login")
+			if err != nil || task == nil || task.AccountID != a.ID {
+				t.Fatalf("claim: %+v %v", task, err)
+			}
+			if err = s.MarkImageLoginStarted(ctx, *task); err != nil {
+				t.Fatal(err)
+			}
+			failure := Failure{Code: "totp_rejected", Stage: "mfa", HTTPStatus: 403}
+			switch scenario {
+			case "new_success":
+				_, err = s.db.Exec(`INSERT INTO login_attempts(account_id,status,started_at,finished_at) VALUES(?,'success',1,1)`, a.ID)
+			case "changed_input":
+				_, err = s.db.Exec(`UPDATE accounts SET login_credentials_revision=login_credentials_revision+1 WHERE id=?`, a.ID)
+			case "replaced_binding":
+				_, err = s.db.Exec(`UPDATE sub2_imports SET operation_id='replacement' WHERE id=?`, binding.ID)
+			case "rate_limit":
+				failure.HTTPStatus = 429
+			case "retryable":
+				failure.Retryable = true
+			case "wrong_stage":
+				failure.Stage = "proxy"
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = s.RecordImageLoginFailure(ctx, *task, failure)
+			stale := scenario == "new_success" || scenario == "changed_input"
+			if stale && !errors.Is(err, ErrImageStale) || !stale && err != nil {
+				t.Fatalf("failure result: %v", err)
+			}
+			account, err := s.GetAccountByID(ctx, a.ID)
+			retired := scenario == "automatic" || scenario == "direct" || scenario == "direct_bound" || scenario == "replaced_binding"
+			if err != nil || account.IsTerminalUnavailable() != retired || account.IsOfficialUnavailable() {
+				t.Fatalf("retirement: status=%s policy=%s %v", account.Status, account.Sub2Policy, err)
+			}
+			if binding.ID > 0 {
+				latest, err := s.GetSub2ImportByID(ctx, binding.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				allowed, err := s.HasDiscardedSub2CleanupEvidence(ctx, latest)
+				if err != nil || allowed != (scenario == "direct_bound") {
+					t.Fatalf("remote cleanup grant: %t %v", allowed, err)
+				}
+			}
+			if retired {
+				control, err := s.ClaimImageTask(ctx, "control")
+				if err != nil || control == nil || control.AccountID != a.ID || control.DesiredState != "removed" || !control.Permanent {
+					t.Fatalf("missing image removal: %+v %v", control, err)
+				}
+				if err := s.RecordImageLoginFailure(ctx, *task, failure); !errors.Is(err, ErrImageStale) {
+					t.Fatalf("stale replay: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestRetireImageLoginAccount(t *testing.T) {
 	s, ctx, a := imageSupplyConfigured(t, true)
 	task, err := s.ClaimImageTask(ctx, "login")

@@ -275,7 +275,13 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, code, submittedEmail string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	info := login.DescribeError(failure)
-	if err := s.store.RecordImageLoginFailure(ctx, task, store.Failure{Stage: info.Stage, Code: code, HTTPStatus: info.HTTPStatus}); err != nil {
+	if err := s.store.RecordImageLoginFailure(ctx, task, store.Failure{Stage: info.Stage, Code: code, HTTPStatus: info.HTTPStatus, Retryable: info.Retryable}); err != nil {
+		cancel()
+		s.taskError(task, err)
+		return
+	}
+	// Retirement supersedes this login task with the existing removal command.
+	if err := s.store.CheckImageTask(ctx, task); err != nil {
 		cancel()
 		s.taskError(task, err)
 		return

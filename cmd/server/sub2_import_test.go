@@ -60,7 +60,7 @@ func finishFreeCleanupLogin(t *testing.T, history *store.Store) int64 {
 }
 
 func TestOfficialSub2CleanupFence(t *testing.T) {
-	for _, scenario := range []string{"confirmed", "payment_required", "subscription_expired", "deactivated_workspace", "official_page", "discarded", "free", "has_shadow", "already_missing", "unsupported", "delete_404_target_present", "untrusted_target_404", "no_evidence", "unbound_evidence", "stale_version", "wrong_operation", "wrong_workspace", "pause_unconfirmed", "changed_revision", "lost_delete_response", "lost_pause_response"} {
+	for _, scenario := range []string{"confirmed", "payment_required", "subscription_expired", "deactivated_workspace", "official_page", "discarded", "totp_rejected", "verification_code_rejected", "phone_verification_required", "free", "has_shadow", "already_missing", "unsupported", "delete_404_target_present", "untrusted_target_404", "no_evidence", "unbound_evidence", "stale_version", "wrong_operation", "wrong_workspace", "pause_unconfirmed", "changed_revision", "lost_delete_response", "lost_pause_response"} {
 		t.Run(scenario, func(t *testing.T) {
 			history, accountID := testOAuthStore(t)
 			ctx := context.Background()
@@ -84,12 +84,18 @@ func TestOfficialSub2CleanupFence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			} else if scenario == "discarded" {
+			} else if scenario == "discarded" || scenario == "totp_rejected" || scenario == "verification_code_rejected" || scenario == "phone_verification_required" {
 				attempt, err := history.StartAttempt(ctx, "sub2@example.com")
 				if err != nil {
 					t.Fatal(err)
 				}
-				err = history.FinishAttempt(ctx, attempt.ID, false, nil, &store.Failure{Stage: "password", Code: "password_rejected"})
+				stage, code := "password", "password_rejected"
+				if scenario == "totp_rejected" || scenario == "verification_code_rejected" {
+					stage, code = "mfa", scenario
+				} else if scenario == "phone_verification_required" {
+					stage, code = "phone", scenario
+				}
+				err = history.FinishAttempt(ctx, attempt.ID, false, nil, &store.Failure{Stage: stage, Code: code})
 				attempt.Release()
 				if err != nil {
 					t.Fatal(err)
@@ -205,7 +211,7 @@ func TestOfficialSub2CleanupFence(t *testing.T) {
 			}))
 			defer server.Close()
 			service := &sub2ImportService{store: history, baseURL: server.URL, adminAPIKey: "fixture", destinationKey: "test", client: server.Client()}
-			if scenario == "discarded" {
+			if scenario == "discarded" || scenario == "totp_rejected" || scenario == "verification_code_rejected" || scenario == "phone_verification_required" {
 				if _, err := service.ensureTask(ctx, accountID); !errors.Is(err, store.ErrAccountDiscarded) {
 					t.Fatalf("discarded import: %v", err)
 				}
@@ -223,7 +229,7 @@ func TestOfficialSub2CleanupFence(t *testing.T) {
 					t.Fatalf("issued %d writes without ownership evidence", writes.Load())
 				}
 			}
-			wantDelete := scenario == "confirmed" || scenario == "official_page" || scenario == "discarded" || scenario == "free" || scenario == "already_missing" || scenario == "lost_delete_response" || scenario == "lost_pause_response"
+			wantDelete := scenario == "confirmed" || scenario == "official_page" || (scenario == "discarded" || scenario == "totp_rejected" || scenario == "verification_code_rejected" || scenario == "phone_verification_required") || scenario == "free" || scenario == "already_missing" || scenario == "lost_delete_response" || scenario == "lost_pause_response"
 			if deleted.Load() != (wantDelete || scenario == "untrusted_target_404") || (err == nil) != wantDelete {
 				t.Fatalf("deleted = %t, err = %v, want delete = %t", deleted.Load(), err, wantDelete)
 			}

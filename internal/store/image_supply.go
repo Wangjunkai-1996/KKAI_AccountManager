@@ -255,6 +255,35 @@ func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, fai
 		Reason: "个人生图网页登录失败", DedupeKey: fmt.Sprintf("image-login-failure:%s:%d", task.OperationID, attempts)}); err != nil {
 		return err
 	}
+	request := "image-login:" + task.OperationID
+	if task.Phase == "login" && task.DesiredState == "active" && attempts > 0 && !failure.Retryable && isDiscardedLoginFailure(code, stage, failure.HTTPStatus) {
+		var currentVersion int64
+		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM login_attempts WHERE account_id=? AND status='success'`, task.AccountID).Scan(&currentVersion); err != nil {
+			return err
+		}
+		if currentVersion != task.SourceVersion {
+			return ErrImageStale
+		}
+		const reason = "网页登录验证失败，账号已废弃"
+		if err = recordLifecycleEventTx(ctx, tx, LifecycleEvent{AccountID: task.AccountID, Email: email,
+			Source: "login_discarded", Status: Sub2PolicyDiscarded, Code: code, HTTPStatus: failure.HTTPStatus,
+			Reason: reason, DedupeKey: request}); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET last_reason=? WHERE id=?`, code, task.ID); err != nil {
+			return err
+		}
+		if err = authorizeFrozenCleanupTx(ctx, tx, request); err != nil {
+			return err
+		}
+		if err = finalizeTerminalUnavailableTx(ctx, tx, task.AccountID, reason, 0, Sub2PolicyDiscarded); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE request_key IN (?1,'quarantine:'||?1)`, request); err != nil {
+		return err
+	}
 	reason := failure.Code
 	if !imageBreakerCode(reason) {
 		return tx.Commit()
@@ -1466,6 +1495,13 @@ func (s *Store) MarkImageLoginStarted(ctx context.Context, task ImageTask) error
 	if err = s.checkImageTaskTx(ctx, tx, task, true); err != nil {
 		return err
 	}
+	request := "image-login:" + task.OperationID
+	if _, err = tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE request_key IN (?1,'quarantine:'||?1)`, request); err != nil {
+		return err
+	}
+	if err = freezeLifecycleBindingsTx(ctx, tx, request, task.AccountID); err != nil {
+		return err
+	}
 	now := time.Now().UnixMilli()
 	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET attempts=attempts+1,last_reason=NULL,updated_at=? WHERE id=?`, now, task.ID); err != nil {
 		return err
@@ -1508,6 +1544,9 @@ func (s *Store) SaveImageLoginResult(ctx context.Context, task ImageTask, creden
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET state='delivering',updated_at=? WHERE id=?`, now, task.BindingID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE request_key IN (?1,'quarantine:'||?1)`, "image-login:"+task.OperationID); err != nil {
 		return err
 	}
 	return tx.Commit()
