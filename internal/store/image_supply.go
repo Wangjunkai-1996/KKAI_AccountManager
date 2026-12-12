@@ -433,6 +433,7 @@ type ImageRemoteAccount struct {
 	QuotaCheckedAt        *time.Time        `json:"quota_checked_at,omitempty"`
 	QuotaRecheckNotBefore *time.Time        `json:"quota_recheck_not_before,omitempty"`
 	DispatchBlockReason   string            `json:"dispatch_block_reason,omitempty"`
+	CooldownUntil         *time.Time        `json:"cooldown_until,omitempty"`
 	CheckedAt             *time.Time        `json:"checked_at"`
 	NextCheckAt           *time.Time        `json:"next_check_at"`
 	Observation           *ImageObservation `json:"observation"`
@@ -727,6 +728,7 @@ type ImageSupplyStatus struct {
 	QuotaCheckedAt        *time.Time             `json:"quota_checked_at,omitempty"`
 	QuotaRecheckNotBefore *time.Time             `json:"quota_recheck_not_before,omitempty"`
 	DispatchBlockReason   string                 `json:"dispatch_block_reason,omitempty"`
+	CooldownUntil         *time.Time             `json:"cooldown_until,omitempty"`
 	QuotaObservationCode  string                 `json:"quota_observation_code,omitempty"`
 	CheckedAt             *time.Time             `json:"checked_at"`
 	NextRetryAt           *time.Time             `json:"next_retry_at"`
@@ -915,20 +917,19 @@ func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid in
 		}
 		status := ImageSupplyStatus{EnrollmentSource: b.EnrollmentSource, ImageUsageSnapshot: b.Remote.ImageUsageSnapshot, Revision: b.ControlRevision, State: b.State, Reason: b.Reason,
 			QuotaRemaining: b.Remote.QuotaRemaining, QuotaResetAt: b.Remote.QuotaResetAt, CheckedAt: b.Remote.CheckedAt,
-			UpdatedAt: time.UnixMilli(b.UpdatedAt).UTC(),
-			Stale:     cfg.LastReconciledAt == nil || now.Sub(*cfg.LastReconciledAt) > 3*time.Minute}
+			DispatchBlockReason: b.dispatchBlockReason(cfg.Source, aid),
+			UpdatedAt:           time.UnixMilli(b.UpdatedAt).UTC(),
+			Stale:               cfg.LastReconciledAt == nil || now.Sub(*cfg.LastReconciledAt) > 3*time.Minute}
 		if b.currentActiveRemote(cfg.Source, aid) && (b.State != "ready" || b.Remote.State == "ready") {
 			status.QuotaCheckedAt = b.Remote.QuotaCheckedAt
 			status.QuotaRecheckNotBefore = b.Remote.QuotaRecheckNotBefore
-			status.DispatchBlockReason = imageDispatchBlockReason(b.Remote.DispatchBlockReason)
+			status.CooldownUntil = b.Remote.CooldownUntil
 			if ob := b.Remote.Observation; ob != nil && ob.ID != "" && ob.ManagedRevision == b.ActiveRevision && ob.CredentialRevision == b.CredentialRevision {
 				switch ob.Code {
 				case "quota_unknown", "quota_exhausted", "upstream_429", "upstream_timeout", "upstream_5xx":
 					status.QuotaObservationCode = ob.Code
 				}
 			}
-		} else if b.State == "ready" {
-			status.DispatchBlockReason = "unknown"
 		}
 		total := status.successfulImages()
 		status.SuccessfulImagesTotal = &total
@@ -954,11 +955,21 @@ const retiredImageSupplySQL = `(state='removed' AND EXISTS (
 
 func imageDispatchBlockReason(reason string) string {
 	switch reason {
-	case "", "quota_zero", "quota_unknown", "quota_stale", "upstream_rate_limited", "maintenance_lease", "generation_lease":
+	case "", "quota_zero", "quota_unknown", "quota_stale", "upstream_rate_limited", "maintenance_lease", "generation_lease", "image_poll_cooldown":
 		return reason
 	default:
 		return "unknown"
 	}
+}
+
+func (b imageBinding) dispatchBlockReason(source string, accountID int64) string {
+	if b.currentActiveRemote(source, accountID) && (b.State != "ready" || b.Remote.State == "ready") {
+		return imageDispatchBlockReason(b.Remote.DispatchBlockReason)
+	}
+	if b.State == "ready" {
+		return "unknown"
+	}
+	return ""
 }
 
 func (b imageBinding) currentActiveRemote(source string, accountID int64) bool {
@@ -1020,9 +1031,9 @@ func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf 
 		if err := json.Unmarshal([]byte(raw), &b.Remote); err != nil {
 			return nil, err
 		}
+		b.State = binding.state
 		r := b.Remote
-		if b.currentActiveRemote(cfg.Source, id) && r.State == "ready" && r.DispatchBlockReason == "" &&
-			r.QuotaRemaining != nil && *r.QuotaRemaining > 0 {
+		if b.dispatchBlockReason(cfg.Source, id) == "" && r.QuotaRemaining != nil && *r.QuotaRemaining > 0 {
 			result.Ready++
 			quota := int64(*r.QuotaRemaining)
 			result.QuotaRemaining += quota

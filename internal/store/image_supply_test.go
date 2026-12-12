@@ -653,25 +653,81 @@ func TestImageSupplyReadyReceiptCannotRestoreUnknownQuota(t *testing.T) {
 		OperationID: control.OperationID, AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision,
 		CredentialRevision: 1, WebUserID: strptr("test-web-user"), QuotaRemaining: &quota,
 		ImageUsageSnapshot: ImageUsageSnapshot{UsageRevision: &revision}}
-	reconcile := func(wantReady int) {
+	reconcile := func(wantReady, wantQuota int, wantBlock string, wantCooldown *time.Time) {
 		t.Helper()
 		if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
 			t.Fatal(err)
 		}
 		list, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{Sort: "quota_desc"})
 		if err != nil || len(list.Rows) != 1 || list.Overview == nil || list.Overview.Ready != wantReady ||
-			(list.Rows[0].ImageSupply.QuotaRemaining != nil) != (wantReady == 1) {
+			list.Overview.QuotaRemaining != int64(wantReady*max(wantQuota, 0)) {
 			t.Fatalf("list = %+v overview = %+v err = %v", list, list.Overview, err)
 		}
+		status := list.Rows[0].ImageSupply
+		if status.QuotaRemaining == nil && wantQuota >= 0 || status.QuotaRemaining != nil && *status.QuotaRemaining != wantQuota ||
+			status.DispatchBlockReason != wantBlock || (status.CooldownUntil == nil) != (wantCooldown == nil) ||
+			wantCooldown != nil && !status.CooldownUntil.Equal(*wantCooldown) {
+			t.Fatalf("status = %+v, want quota %d, block %q, cooldown %v", status, wantQuota, wantBlock, wantCooldown)
+		}
 	}
-	reconcile(1)
+	reconcile(1, quota, "", nil)
+	until := time.Date(2026, 12, 12, 5, 11, 41, 500000000, time.UTC)
+	row.DispatchBlockReason, row.CooldownUntil = "image_poll_cooldown", &until
+	reconcile(0, quota, "image_poll_cooldown", &until)
+	older, invalid := revision-1, int64(-1)
+	row.DispatchBlockReason, row.CooldownUntil = "", nil
+	for _, staleRevision := range []int64{older, invalid} {
+		row.UsageRevision = &staleRevision
+		reconcile(0, quota, "image_poll_cooldown", &until)
+	}
+	row.UsageRevision, row.DispatchBlockReason = &revision, "image_poll_cooldown"
+	reconcile(0, quota, "image_poll_cooldown", nil)
+	row.DispatchBlockReason = ""
+	reconcile(1, quota, "", nil)
 	row.QuotaRemaining = nil
-	reconcile(0)
+	reconcile(0, -1, "", nil)
 	nextRevision := revision + 1
 	row.UsageRevision, row.QuotaRemaining = &nextRevision, &quota
-	reconcile(1)
+	reconcile(1, quota, "", nil)
+	zero := 0
+	row.State, row.QuotaRemaining, row.DispatchBlockReason = "quota_wait", &zero, "quota_zero"
+	reconcile(0, 0, "quota_zero", nil)
 	row.State, row.QuotaRemaining, row.DispatchBlockReason = "quota_wait", nil, "quota_unknown"
-	reconcile(0)
+	row.CooldownUntil = &until
+	reconcile(0, -1, "quota_unknown", &until)
+	row.UsageRevision = nil
+	row.State, row.QuotaRemaining, row.DispatchBlockReason, row.CooldownUntil = "ready", &quota, "", nil
+	reconcile(1, quota, "", nil)
+}
+
+func TestImageRemoteAccountCooldownTime(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		want   string
+	}{
+		{`,"cooldown_until":"2026-12-12T13:11:41+08:00"`, "2026-12-12T05:11:41Z"},
+		{`,"cooldown_until":"2026-12-12T13:11:41.5+08:00"`, "2026-12-12T05:11:41.5Z"},
+		{"", ""},
+		{`,"cooldown_until":null`, ""},
+		{`,"cooldown_until":12345`, ""},
+		{`,"cooldown_until":"next hour"`, ""},
+	} {
+		t.Run(tc.fields, func(t *testing.T) {
+			prior := time.Now()
+			row := ImageRemoteAccount{CooldownUntil: &prior}
+			payload := `{"account_id":12,"dispatch_block_reason":"image_poll_cooldown","usage_revision":3` + tc.fields + `}`
+			if err := json.Unmarshal([]byte(payload), &row); err != nil {
+				t.Fatal(err)
+			}
+			got := ""
+			if row.CooldownUntil != nil {
+				got = row.CooldownUntil.Format(time.RFC3339Nano)
+			}
+			if got != tc.want || row.AccountID != 12 || row.DispatchBlockReason != "image_poll_cooldown" || row.UsageRevision == nil || *row.UsageRevision != 3 {
+				t.Fatalf("decoded receipt = %+v, want cooldown time %q", row, tc.want)
+			}
+		})
+	}
 }
 
 func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {

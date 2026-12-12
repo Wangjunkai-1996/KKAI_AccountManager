@@ -263,22 +263,32 @@ async function main() {
     assert.match(quotaWait.textContent, /计划检查.*21:00:00/);
     assert.doesNotMatch(quotaWait.textContent, /下次重试/);
 
-    const [occupied, awaiting, rateLimited, transient, newerBlock, paused] = await showRows([
+    const [occupied, awaiting, rateLimited, transient, newerBlock, paused, cooled, undated, malformed, exhausted] = await showRows([
         diagnostics({state: 'ready', quota_remaining: 4, dispatch_block_reason: 'generation_lease', quota_checked_at: '2026-11-29T12:20:00Z'}),
         diagnostics({state: 'quota_wait', quota_remaining: null, dispatch_block_reason: 'quota_unknown', quota_observation_code: 'quota_exhausted',
-            quota_recheck_not_before: '2026-11-29T12:22:00Z'}),
+            quota_recheck_not_before: '2026-11-29T12:22:00Z', cooldown_until: '2026-11-29T12:21:00Z'}),
         diagnostics({state: 'ready', quota_remaining: 3, dispatch_block_reason: 'upstream_rate_limited'}),
         diagnostics({state: 'quota_wait', quota_remaining: 3, quota_observation_code: 'upstream_timeout'}),
         diagnostics({state: 'ready', quota_remaining: 3, dispatch_block_reason: 'UNKNOWN_REMOTE_VALUE'}),
-        diagnostics({state: 'paused', quota_remaining: 3, dispatch_block_reason: 'generation_lease'})
+        diagnostics({state: 'paused', quota_remaining: 3}),
+        diagnostics({state: 'ready', quota_remaining: 3, dispatch_block_reason: 'image_poll_cooldown',
+            quota_checked_at: '2026-11-29T12:20:00Z', cooldown_until: '2026-11-29T12:21:00Z'}),
+        diagnostics({state: 'ready', quota_remaining: 3, dispatch_block_reason: 'image_poll_cooldown'}),
+        diagnostics({state: 'ready', quota_remaining: 3, dispatch_block_reason: 'image_poll_cooldown', cooldown_until: 'bad-date'}),
+        diagnostics({state: 'quota_wait', quota_remaining: 0, dispatch_block_reason: 'quota_zero'})
     ]);
     assert.match(occupied.textContent, /生成中.*上次余额 4.*额度最近核验.*20:20:00/);
-    assert.match(awaiting.textContent, /待核对额度.*最早可复核.*20:22:00.*排队时可能推后.*最近额度观察.*quota_exhausted/);
+    assert.match(awaiting.textContent, /待核对额度.*剩余额度 未知.*冷却至.*20:21:00.*最早可复核.*20:22:00.*排队时可能推后.*最近额度观察.*quota_exhausted/);
     assert.match(rateLimited.textContent, /上游限流.*上次余额 3/);
     assert.match(transient.textContent, /暂缓使用.*上次余额 3.*最近额度观察.*upstream_timeout/);
     assert.match(newerBlock.textContent, /状态待确认/);
     assert.doesNotMatch(newerBlock.textContent, /UNKNOWN_REMOTE_VALUE/);
     assert.match(paused.textContent, /已暂停/);
+    assert.doesNotMatch(paused.textContent, /冷却/);
+    assert.match(cooled.textContent, /生图冷却中.*最近核验余额 3.*额度最近核验.*20:20:00.*冷却至.*20:21:00/);
+    assert.match(undated.textContent, /生图冷却中.*冷却结束时间待确认/);
+    assert.match(malformed.textContent, /生图冷却中.*冷却结束时间待确认/);
+    assert.match(exhausted.textContent, /额度已用完.*剩余额度 0/);
     assert.equal(supply('BoundLabel').textContent, '已接入');
     assert.match(supply('Settings').textContent, /生图服务最近完整同步 · 尚未完成同步/);
     await showRows([]);

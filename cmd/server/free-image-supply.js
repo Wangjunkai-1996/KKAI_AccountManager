@@ -19,7 +19,8 @@
     };
     const quotaBlocks = {
         quota_zero: '额度已用完', quota_unknown: '额度未知', quota_stale: '额度待复核',
-        upstream_rate_limited: '上游限流', maintenance_lease: '额度复核中', generation_lease: '生成中'
+        upstream_rate_limited: '上游限流', maintenance_lease: '额度复核中', generation_lease: '生成中',
+        image_poll_cooldown: '生图冷却中'
     };
     const actionLabels = {enroll: '接入生图', retry: '重试', pause: '暂停供应', resume: '恢复供应', remove: '移出生图池', backfill: '手动接入'};
     const operationOutcomes = {
@@ -65,7 +66,7 @@
     const actionMessages = {
         enroll: '后台将使用已保存的登录资料授权这个账号。',
         retry: '将重新登记此账号的生图供应操作。',
-        pause: '暂停此账号的新生图任务。正在生成的任务可以收尾。',
+        pause: '暂停新派单，正在处理的任务可能中断。',
         resume: '后台将重新授权这个账号。验收通过后恢复供应。',
         remove: '这个账号将移出生图池并清除生图凭据。AUTH 主档仍可查阅。'
     };
@@ -440,9 +441,14 @@
                 children.push(detail('生图直登' + ((row.source_version ?? row.credential_version) === 0 ? ' · 尚未进行 Codex 登录' : '')));
             } else if (supply.enrollment_source === 'auth_free') children.push(detail('普通 Free 供应'));
             const quota = validNumber(supply.quota_remaining) ? String(supply.quota_remaining) : '未知';
-            const quotaLabel = !canDispatch && supply.quota_remaining > 0 ? '上次余额' : '剩余额度';
+            const cooldown = supply.dispatch_block_reason === 'image_poll_cooldown';
+            const quotaLabel = cooldown && supply.quota_remaining > 0 ? '最近核验余额'
+                : !canDispatch && supply.quota_remaining > 0 ? '上次余额' : '剩余额度';
             children.push(detail(quotaLabel + ' ' + quota + (supply.quota_reset_at ? ' · 预计重置 ' + format(supply.quota_reset_at) : '')));
             children.push(detail('额度最近核验 · ' + (diagnosticTime(supply.quota_checked_at) || '时间未知')));
+            const cooldownUntil = diagnosticTime(supply.cooldown_until);
+            if (cooldownUntil) children.push(detail('冷却至 · ' + cooldownUntil));
+            else if (cooldown) children.push(detail('冷却结束时间待确认'));
             const recheck = diagnosticTime(supply.quota_recheck_not_before);
             const planned = diagnosticTime(supply.next_check_at);
             if (recheck) children.push(detail('最早可复核 · ' + recheck + ' · 排队时可能推后'));

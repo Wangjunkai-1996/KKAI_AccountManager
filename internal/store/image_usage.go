@@ -11,6 +11,25 @@ const maxImageSafeInteger = 1<<53 - 1
 
 var imageDiagnosticID = regexp.MustCompile("^[0-9a-f]{32}$")
 
+func (row *ImageRemoteAccount) UnmarshalJSON(data []byte) error {
+	type fields ImageRemoteAccount
+	decoded := struct {
+		*fields
+		CooldownUntil json.RawMessage `json:"cooldown_until"`
+	}{fields: (*fields)(row)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	// Malformed optional timing cannot invalidate another row on the page.
+	row.CooldownUntil = nil
+	var until time.Time
+	if json.Unmarshal(decoded.CooldownUntil, &until) == nil && !until.IsZero() {
+		utc := until.UTC()
+		row.CooldownUntil = &utc
+	}
+	return nil
+}
+
 // The managed image service owns this bounded snapshot. The revision covers
 // both the attempt window and quota changes, including a new quota period.
 type ImageUsageSnapshot struct {
@@ -162,9 +181,21 @@ func (row *ImageRemoteAccount) mergeUsage(previous ImageRemoteAccount) {
 	row.DispatchBlockReason = imageDispatchBlockReason(row.DispatchBlockReason)
 	quotaUnavailable := row.quotaUnverified() || row.QuotaRemaining == nil &&
 		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
-	row.mergeUsageSnapshot(previous)
+	remaining, resetAt, checkedAt := row.QuotaRemaining, row.QuotaResetAt, row.QuotaCheckedAt
+	rejected := row.mergeUsageSnapshot(previous)
+	if rejected && previous.UsageRevision != nil && previous.OperationID == row.OperationID &&
+		previous.AcceptedRevision == row.AcceptedRevision && previous.ActiveRevision == row.ActiveRevision &&
+		previous.CredentialRevision == row.CredentialRevision {
+		row.CooldownUntil = previous.CooldownUntil
+		if previous.DispatchBlockReason != "" {
+			row.DispatchBlockReason = imageDispatchBlockReason(previous.DispatchBlockReason)
+		}
+	}
 	if quotaUnavailable {
 		row.QuotaRemaining = nil
+	} else if !rejected && remaining != nil && *remaining == 0 {
+		// Keep an explicit exhausted balance distinct from an older positive balance.
+		row.QuotaRemaining, row.QuotaResetAt, row.QuotaCheckedAt = remaining, resetAt, checkedAt
 	}
 }
 
@@ -172,7 +203,7 @@ func (row ImageRemoteAccount) quotaUnverified() bool {
 	return row.DispatchBlockReason == "quota_unknown" || row.DispatchBlockReason == "quota_stale"
 }
 
-func (row *ImageRemoteAccount) mergeUsageSnapshot(previous ImageRemoteAccount) {
+func (row *ImageRemoteAccount) mergeUsageSnapshot(previous ImageRemoteAccount) (rejected bool) {
 	if row.UsageRevision == nil {
 		// Older producers still report quota and lifecycle changes. Retain the
 		// recorded history, but never carry a total into an unconfirmed period.
@@ -181,14 +212,14 @@ func (row *ImageRemoteAccount) mergeUsageSnapshot(previous ImageRemoteAccount) {
 			row.QuotaTotal = nil
 			row.CycleSuccessRanges = nil
 		}
-		return
+		return false
 	}
 	if !row.ImageUsageSnapshot.normalize() || previous.UsageRevision != nil && *row.UsageRevision < *previous.UsageRevision {
 		row.ImageUsageSnapshot = previous.ImageUsageSnapshot
 		if previous.UsageRevision != nil {
 			row.retainQuota(previous)
 		}
-		return
+		return true
 	}
 	// Older producers only expose recent events. Count each new sequence
 	// once and keep this lower bound across window eviction and downgrades.
@@ -219,6 +250,7 @@ func (row *ImageRemoteAccount) mergeUsageSnapshot(previous ImageRemoteAccount) {
 	if row.QuotaResetAt == nil {
 		row.CycleSuccessRanges = nil
 	}
+	return false
 }
 
 func (row *ImageRemoteAccount) retainQuota(previous ImageRemoteAccount) {
