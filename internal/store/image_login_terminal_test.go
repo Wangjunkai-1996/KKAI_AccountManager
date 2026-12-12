@@ -8,7 +8,7 @@ import (
 )
 
 func TestImageLoginRejectionRetiresCurrentAccount(t *testing.T) {
-	for _, scenario := range []string{"automatic", "direct", "direct_bound", "new_success", "changed_input", "replaced_binding", "rate_limit", "retryable", "wrong_stage"} {
+	for _, scenario := range []string{"automatic", "direct", "direct_bound", "double_challenge", "new_success", "changed_input", "replaced_binding", "rate_limit", "retryable", "wrong_stage"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
 			var s *Store
@@ -22,7 +22,7 @@ func TestImageLoginRejectionRetiresCurrentAccount(t *testing.T) {
 					t.Fatal(err)
 				}
 				request := ImageLoginRequest{RequestKey: "image-login-745558f2-41b7-4fec-845e-87da4c46549a", Email: "direct-rejected@example.test", Password: "fixture-password"}
-				if scenario == "direct_bound" || scenario == "replaced_binding" {
+				if scenario == "direct_bound" || scenario == "double_challenge" || scenario == "replaced_binding" {
 					account, attempt, err := s.BeginAttempt(ctx, Credentials{Email: request.Email, Password: request.Password})
 					if err != nil {
 						t.Fatal(err)
@@ -52,6 +52,22 @@ func TestImageLoginRejectionRetiresCurrentAccount(t *testing.T) {
 			}
 			failure := Failure{Code: "totp_rejected", Stage: "mfa", HTTPStatus: 403}
 			switch scenario {
+			case "double_challenge":
+				failure = Failure{Code: "cloudflare_challenge", Stage: "challenge", HTTPStatus: 403, Retryable: true}
+				if err = s.RecordImageLoginFailure(ctx, *task, failure); err != nil {
+					t.Fatal(err)
+				}
+				if err = s.SettleImageTask(ctx, *task, "retry_wait", "challenge", nil); err != nil {
+					t.Fatal(err)
+				}
+				retry := directImageClaim(t, s, ctx, "login")
+				if retry.ID != task.ID || retry.Attempts != 1 {
+					t.Fatalf("expected the same operation for its second attempt: %+v", retry)
+				}
+				task = &retry
+				if err = s.MarkImageLoginStarted(ctx, *task); err != nil {
+					t.Fatal(err)
+				}
 			case "new_success":
 				_, err = s.db.Exec(`INSERT INTO login_attempts(account_id,status,started_at,finished_at) VALUES(?,'success',1,1)`, a.ID)
 			case "changed_input":
@@ -74,7 +90,7 @@ func TestImageLoginRejectionRetiresCurrentAccount(t *testing.T) {
 				t.Fatalf("failure result: %v", err)
 			}
 			account, err := s.GetAccountByID(ctx, a.ID)
-			retired := scenario == "automatic" || scenario == "direct" || scenario == "direct_bound" || scenario == "replaced_binding"
+			retired := scenario == "automatic" || scenario == "direct" || scenario == "direct_bound" || scenario == "double_challenge" || scenario == "replaced_binding"
 			if err != nil || account.IsTerminalUnavailable() != retired || account.IsOfficialUnavailable() {
 				t.Fatalf("retirement: status=%s policy=%s %v", account.Status, account.Sub2Policy, err)
 			}

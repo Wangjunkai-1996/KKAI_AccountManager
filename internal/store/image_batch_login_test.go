@@ -326,6 +326,59 @@ func TestImageBatchLoginExistingBindingControls(t *testing.T) {
 	}
 }
 
+func TestImageBatchLoginRetainsLateDeliveryAcceptance(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	first := admitDirectImage(t, s, ctx, directImageRequest(1))
+	login := directImageClaim(t, s, ctx, "login")
+	if err := s.SaveImageLoginResult(ctx, login, ImageCredentials{AccessToken: "fixture-at", RefreshToken: "fixture-rt", ExpectedEmail: *first.Email}); err != nil {
+		t.Fatal(err)
+	}
+	sent := directImageClaim(t, s, ctx, "control")
+	if err := s.MarkImageTaskSent(ctx, sent); err != nil {
+		t.Fatal(err)
+	}
+	pause, _, err := s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "pause-before-delivery-readback", AccountID: first.AccountID,
+		Action: "pause", ExpectedRevision: first.ControlRevision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.NextSupersededImageTask(ctx)
+	if err != nil || pending == nil || pending.OperationID != sent.OperationID {
+		t.Fatalf("superseded readback = %+v, %v", pending, err)
+	}
+	read := func() *ImageLoginReceipt {
+		t.Helper()
+		query, err := s.QueryImageLoginRequests(ctx, []string{first.RequestKey}, ImageLoginQueryOptions{TimelineRequestKey: first.RequestKey})
+		if err != nil || len(query.Items) != 1 || query.Items[0].Receipt == nil {
+			t.Fatalf("query = %+v, %v", query, err)
+		}
+		return query.Items[0].Receipt
+	}
+	if before := read(); before.Timeline.Steps["apply"].State == "done" {
+		t.Fatalf("local sent checkpoint proved delivery: %+v", before.Timeline)
+	}
+	remote := ImageRemoteAccount{SourceInstance: sent.SourceInstance, AccountID: sent.AccountID, OperationID: sent.OperationID,
+		DesiredState: "active", State: "pending_validation", AcceptedRevision: sent.ManagedRevision}
+	reconcile := func(remote ImageRemoteAccount) {
+		t.Helper()
+		if err := s.ReconcileSupersededImageTask(ctx, *pending, &remote, time.Now().Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile(remote)
+	got := read()
+	accepted := got.Timeline.Steps["apply"]
+	if accepted.State != "done" || accepted.ObservedAt == nil || got.Timeline.Steps["verify"].State != "unknown" ||
+		got.OperationOutcome != "unknown" || got.BindingOperationID != nil || got.AcceptedRevision != 0 || got.ActiveRevision != 0 ||
+		got.SupersededByOperationID == nil || *got.SupersededByOperationID != pause.OperationID {
+		t.Fatalf("late readback changed target binding or lost historical acceptance: %+v / %+v", got, got.Timeline)
+	}
+	reconcile(remote)
+	if repeated := read().Timeline.Steps["apply"].ObservedAt; repeated == nil || !repeated.Equal(*accepted.ObservedAt) {
+		t.Fatalf("repeated acceptance changed its observation time: %v → %v", accepted.ObservedAt, repeated)
+	}
+}
+
 func TestImageBatchLoginCredentialConflict(t *testing.T) {
 	s, ctx, _ := directImageStore(t)
 	req := directImageRequest(1)
@@ -558,6 +611,7 @@ func TestImageDirectMigrationAndLegacyTasks(t *testing.T) {
 		"ALTER TABLE image_tasks DROP COLUMN enrollment_source",
 		"ALTER TABLE image_tasks DROP COLUMN input_credential_revision",
 		"ALTER TABLE image_tasks DROP COLUMN breaker_trial",
+		"ALTER TABLE image_tasks DROP COLUMN login_progress_json",
 		"ALTER TABLE account_credential_repairs DROP COLUMN continuation_target",
 		"ALTER TABLE account_credential_repairs DROP COLUMN image_task_id",
 	} {
@@ -579,6 +633,10 @@ func TestImageDirectMigrationAndLegacyTasks(t *testing.T) {
 		if err = s.db.QueryRow("SELECT breaker_trial FROM image_tasks WHERE operation_id IS NOT NULL").Scan(&trial); err != nil || trial {
 			t.Fatalf("migration run %d implicit trial=%v err=%v", i, trial, err)
 		}
+		var progressAbsent bool
+		if err = s.db.QueryRow("SELECT login_progress_json IS NULL FROM image_tasks WHERE operation_id IS NOT NULL").Scan(&progressAbsent); err != nil || !progressAbsent {
+			t.Fatalf("migration run %d legacy progress absent=%v err=%v", i, progressAbsent, err)
+		}
 		if i == 0 {
 			s.Close()
 		}
@@ -596,6 +654,28 @@ func TestImageDirectMigrationAndLegacyTasks(t *testing.T) {
 	}
 	if _, err = s.db.Exec("UPDATE image_tasks SET breaker_trial=2 WHERE id=?", task.ID); err == nil {
 		t.Fatal("migration accepted invalid diagnostic flag")
+	}
+}
+
+func TestImageBatchLoginMalformedOptionalProgress(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	firstReq, secondReq := directImageRequest(1), directImageRequest(2)
+	secondReq.Email = "another@example.test"
+	first := admitDirectImage(t, s, ctx, firstReq)
+	second := admitDirectImage(t, s, ctx, secondReq)
+	if _, err := s.db.Exec("UPDATE image_tasks SET login_progress_json='{' WHERE operation_id=?", first.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	query, err := s.QueryImageLoginRequests(ctx, []string{firstReq.RequestKey, secondReq.RequestKey}, ImageLoginQueryOptions{TimelineRequestKey: firstReq.RequestKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := query.Items[0].Receipt
+	if got == nil || got.OperationID != first.OperationID || got.LoginProgress != nil || got.Timeline == nil || got.Timeline.Steps["admission"].State != "done" {
+		t.Fatalf("corrupt progress should preserve the original receipt and coarse timeline: %+v", got)
+	}
+	if got = query.Items[1].Receipt; got == nil || got.OperationID != second.OperationID || got.Timeline != nil {
+		t.Fatalf("corrupt progress affected another receipt: %+v", got)
 	}
 }
 

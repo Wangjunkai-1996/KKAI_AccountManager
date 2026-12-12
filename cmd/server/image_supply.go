@@ -25,8 +25,41 @@ type imageSupplyService struct {
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	storageFailed atomic.Bool
+	loginBrowser  atomic.Pointer[imageLoginBrowserTracker]
 	loginWake     chan struct{}
 	controlWake   chan struct{}
+}
+
+// Only the existing login worker publishes a tracker. A fresh tracker and
+// claim identity prevent callbacks from leaking across accounts or retries.
+type imageLoginBrowserTracker struct {
+	mu sync.Mutex
+	store.ImageLoginBrowserObservation
+}
+
+func (t *imageLoginBrowserTracker) record(update login.Progress) {
+	if !store.ValidImageLoginBrowserStage(update.Stage) || !t.mu.TryLock() {
+		return
+	}
+	defer t.mu.Unlock()
+	for _, step := range t.Steps {
+		if step.Stage == update.Stage {
+			return
+		}
+	}
+	observed := time.Now().UTC()
+	t.Steps = append(t.Steps, store.ImageLoginBrowserStep{Stage: update.Stage, ObservedAt: &observed})
+}
+
+func (t *imageLoginBrowserTracker) snapshot() store.ImageLoginBrowserObservation {
+	if t == nil {
+		return store.ImageLoginBrowserObservation{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := t.ImageLoginBrowserObservation
+	out.Steps = append([]store.ImageLoginBrowserStep(nil), out.Steps...)
+	return out
 }
 
 func newImageSupplyService(history *store.Store, service *login.Service) (*imageSupplyService, error) {
@@ -239,11 +272,17 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 		s.loginFailure(task, err, classifyRecoveryLoginError(err).Code, "")
 		return
 	}
-	if err = s.store.CheckImageTask(ctx, task); err != nil {
+	if err = s.store.BeginImageLoginBrowserAttempt(ctx, task); err != nil {
 		s.taskError(task, err)
 		return
 	}
-	result, loginErr := s.login(login.WithSingleAttempt(ctx), credentials.Email, credentials.Password, credentials.TOTPSecret, proxy, "")
+	browser := &imageLoginBrowserTracker{ImageLoginBrowserObservation: store.ImageLoginBrowserObservation{
+		TaskID: task.ID, OperationID: task.OperationID, ClaimGeneration: task.ClaimGeneration,
+	}}
+	s.loginBrowser.Store(browser)
+	defer s.loginBrowser.CompareAndSwap(browser, nil)
+	loginCtx := login.WithProgress(login.WithSingleAttempt(ctx), browser.record)
+	result, loginErr := s.login(loginCtx, credentials.Email, credentials.Password, credentials.TOTPSecret, proxy, "")
 	// Hold the account lease through persistence, release the shared browser slot now.
 	release()
 	release = func() {}
@@ -252,7 +291,7 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 		return
 	}
 	if loginErr != nil {
-		s.loginFailure(task, loginErr, login.DescribeError(loginErr).Code, credentials.Email)
+		s.loginFailure(task, loginErr, login.DescribeError(loginErr).Code, credentials.Email, browser.snapshot())
 		return
 	}
 	if result == nil || result.AccessToken == "" || result.RefreshToken == "" {
@@ -261,7 +300,7 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	}
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer finishCancel()
-	err = s.store.SaveImageLoginResult(finishCtx, task, store.ImageCredentials{AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ExpectedEmail: credentials.Email})
+	err = s.store.SaveImageLoginResult(finishCtx, task, store.ImageCredentials{AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ExpectedEmail: credentials.Email}, browser.snapshot())
 	if err != nil {
 		s.taskError(task, err)
 		return
@@ -272,10 +311,10 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	}
 }
 
-func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, code, submittedEmail string) {
+func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, code, submittedEmail string, evidence ...store.ImageLoginBrowserObservation) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	info := login.DescribeError(failure)
-	if err := s.store.RecordImageLoginFailure(ctx, task, store.Failure{Stage: info.Stage, Code: code, HTTPStatus: info.HTTPStatus, Retryable: info.Retryable}); err != nil {
+	if err := s.store.RecordImageLoginFailure(ctx, task, store.Failure{Stage: info.Stage, Code: code, HTTPStatus: info.HTTPStatus, Retryable: info.Retryable}, evidence...); err != nil {
 		cancel()
 		s.taskError(task, err)
 		return

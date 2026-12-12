@@ -130,7 +130,7 @@ func (s *imageSupplyService) handleLoginRequestsQuery(w http.ResponseWriter, r *
 		confirmationError(w, 405, "method_not_allowed", "仅支持 POST")
 		return
 	}
-	values, ok := imageFields(w, r, "request_keys")
+	values, ok := confirmationBody(w, r, "request_keys", "timeline_request_key")
 	if !ok {
 		return
 	}
@@ -147,11 +147,19 @@ func (s *imageSupplyService) handleLoginRequestsQuery(w http.ResponseWriter, r *
 		}
 		seen[key] = true
 	}
+	var opts store.ImageLoginQueryOptions
+	if _, detailed := values["timeline_request_key"]; detailed {
+		if !imageLoginString(values, "timeline_request_key", &opts.TimelineRequestKey) || !seen[opts.TimelineRequestKey] {
+			imageLoginError(w, store.ErrImageInvalid)
+			return
+		}
+	}
 	if s == nil || s.store == nil {
 		imageLoginError(w, nil)
 		return
 	}
-	result, err := s.store.QueryImageLoginRequests(r.Context(), keys)
+	opts.Browser = s.loginBrowser.Load().snapshot()
+	result, err := s.store.QueryImageLoginRequests(r.Context(), keys, opts)
 	if err != nil {
 		imageLoginError(w, err)
 		return

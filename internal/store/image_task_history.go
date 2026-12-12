@@ -215,6 +215,14 @@ func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask
 				}
 				result = imageResult(*row, outcome, nil, now)
 			} else if known && row.OperationID == task.OperationID {
+				// Exact acceptance can arrive after this task was superseded,
+				// before the target has a validation result to archive.
+				if task.DesiredState == "active" && (row.WebUserID == nil || strings.TrimSpace(*row.WebUserID) != "" &&
+					(b.WebUserID == "" || strings.TrimSpace(*row.WebUserID) == strings.TrimSpace(b.WebUserID))) {
+					if err = recordImageLoginAcceptanceTx(ctx, tx, task.ID, now); err != nil {
+						return err
+					}
+				}
 				result = imageReceiptResult(b, *row, created, now)
 			}
 		}

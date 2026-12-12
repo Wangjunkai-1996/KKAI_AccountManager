@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/accountstate"
 )
@@ -58,6 +59,14 @@ func (s *Store) RetireImageLoginAccount(ctx context.Context, task ImageTask, ema
 		if errors.Is(err, ErrAccountRecoveryVersionChanged) {
 			return ErrImageStale
 		}
+		return err
+	}
+	evidence, err := imageLoginEvidenceTx(ctx, tx, task)
+	if err != nil {
+		return err
+	}
+	evidence.Reason = imageTaskReason(diagnostic)
+	if err = recordImageLoginRetirementTx(ctx, tx, task, evidence, time.Now().UTC()); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -69,7 +69,7 @@ func checkBatchResponse(t *testing.T, w *httptest.ResponseRecorder, status int) 
 	if w.Code != status || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("response %d, want %d, body=%s", w.Code, status, w.Body.String())
 	}
-	for _, secret := range []string{"fixture-password", "fixture-web-access", "fixture-web-refresh", "request_hash", "payload_cipher"} {
+	for _, secret := range []string{"fixture-password", "fixture-web-access", "fixture-web-refresh", "fixture-raw-progress", "request_hash", "payload_cipher"} {
 		if strings.Contains(w.Body.String(), secret) {
 			t.Fatal("response exposed a private field")
 		}
@@ -92,6 +92,27 @@ func batchQueryReceipt(t *testing.T, h batchLoginHTTP, key string) store.ImageLo
 		t.Fatalf("invalid query result: %s", w.Body.String())
 	}
 	return *body.Items[0].Receipt
+}
+
+func batchQueryTimeline(t *testing.T, h batchLoginHTTP, key string) store.ImageLoginReceipt {
+	t.Helper()
+	// The missing key still owns its position, while only the selected key receives detail.
+	w := h.call(http.MethodPost, imageBatchURL+"/query", fmt.Sprintf(`{"request_keys":[%q,%q],"timeline_request_key":%q}`, imageTestKey2, key, key))
+	checkBatchResponse(t, w, 200)
+	var body struct {
+		ProgressVersion int `json:"progress_version"`
+		Items           []struct {
+			Key     string `json:"request_key"`
+			Found   bool
+			Receipt *store.ImageLoginReceipt
+		}
+	}
+	if json.Unmarshal(w.Body.Bytes(), &body) != nil || body.ProgressVersion != 1 || len(body.Items) != 2 ||
+		body.Items[0].Key != imageTestKey2 || body.Items[0].Found || body.Items[0].Receipt != nil ||
+		body.Items[1].Key != key || !body.Items[1].Found || body.Items[1].Receipt == nil || body.Items[1].Receipt.Timeline == nil {
+		t.Fatalf("invalid selected timeline result: %s", w.Body.String())
+	}
+	return *body.Items[1].Receipt
 }
 
 func batchAdmit(t *testing.T, h batchLoginHTTP) store.ImageLoginReceipt {
@@ -160,12 +181,22 @@ func TestImageDirectChallengeRetry(t *testing.T) {
 		delay   time.Duration
 	}{
 		{"default", login.ErrCloudflareChallenge, time.Minute},
+		{"ordinary_404", login.ErrCloudflareChallenge, time.Minute},
 		{"retry_after", imageChallengeWithRetryAfter{login.ErrCloudflareChallenge, 2*time.Minute + 500*time.Millisecond}, 2*time.Minute + 500*time.Millisecond},
 		{"classified_retry_after", &recoveryOperationError{Code: "challenge", RetryAfterSeconds: 90}, 90 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var accountID int64
+			var pointReads atomic.Int32
 			s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.name == "ordinary_404" {
+					if r.Method != http.MethodGet {
+						t.Error("a 404 on the point read must not issue a write")
+					}
+					pointReads.Add(1)
+					http.NotFound(w, r)
+					return
+				}
 				result := imageRemotePoint{Target: "image-test"}
 				if r.Method == http.MethodPut {
 					cmd := decodeBatchTargetCommand(t, r)
@@ -192,8 +223,11 @@ func TestImageDirectChallengeRetry(t *testing.T) {
 			if next, err := s.store.ClaimImageTask(s.ctx, "login"); next != nil || err != nil {
 				t.Fatalf("task ran before retry deadline: %+v %v", next, err)
 			}
-			if tc.name != "default" {
+			if tc.name != "default" && tc.name != "ordinary_404" {
 				return
+			}
+			if p := waiting.LoginProgress; p == nil || p.Outcome != "unknown" || p.ChallengeFailures == nil || *p.ChallengeFailures != 1 || p.Retirement != nil {
+				t.Fatalf("initial challenge must be non-terminal: %+v", p)
 			}
 			// Advance through the existing retry action without waiting for the deadline.
 			_, _, err := s.store.ApplyImageSupplyAction(s.ctx, store.ImageSupplyAction{
@@ -219,10 +253,55 @@ func TestImageDirectChallengeRetry(t *testing.T) {
 			if removal.AccountID != accountID || removal.DesiredState != "removed" || !removal.Permanent {
 				t.Fatalf("expected permanent pool removal, got %+v", removal)
 			}
+			assertPending := func() {
+				t.Helper()
+				r := batchQueryTimeline(t, h, imageTestKey)
+				p := r.LoginProgress
+				if p == nil || p.Outcome != "failed" || p.ChallengeFailures == nil || *p.ChallengeFailures != 2 || p.Retirement == nil ||
+					p.Retirement.RemovalState != "pending" || p.Retirement.RemovedAt != nil ||
+					r.Timeline.Steps["apply"].State != "skipped" || r.Timeline.Steps["verify"].State != "skipped" {
+					t.Fatalf("retired login must remain pending until the matching removal receipt: %+v / %+v", p, r.Timeline)
+				}
+			}
+			assertPending()
+			if tc.name == "ordinary_404" {
+				s.executeControl(removal)
+				if pointReads.Load() != 1 {
+					t.Fatal("removal did not reach the 404 point read")
+				}
+				assertPending()
+				return
+			}
+			if err := s.store.MarkImageTaskSent(s.ctx, removal); err != nil {
+				t.Fatal(err)
+			}
+			candidate := store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: accountID,
+				AcceptedRevision: removal.ManagedRevision, ActiveRevision: removal.ManagedRevision, DesiredState: "removed",
+				State: "removed", Permanent: true, TerminalBlocked: true}
+			for _, proof := range []struct {
+				operation string
+				revision  int64
+			}{
+				{accepted.OperationID, removal.ManagedRevision},
+				{removal.OperationID, removal.ManagedRevision + 1},
+				{removal.OperationID, removal.ManagedRevision - 1},
+			} {
+				candidate.OperationID = proof.operation
+				candidate.AcceptedRevision, candidate.ActiveRevision = proof.revision, proof.revision
+				if err := s.store.ReconcileImageAccount(s.ctx, "image-test", candidate); !errors.Is(err, store.ErrImageConflict) {
+					t.Fatalf("operation %s revision %d was accepted as removal proof: %v", proof.operation, proof.revision, err)
+				}
+				assertPending()
+			}
 			s.executeControl(removal)
 			result, err := s.store.GetImageOperationHistory(s.ctx, removal.OperationID)
 			if err != nil || result == nil || result.OperationOutcome != "removed" {
 				t.Fatalf("pool did not confirm removal: %+v %v", result, err)
+			}
+			confirmed := batchQueryTimeline(t, h, imageTestKey).LoginProgress
+			if confirmed == nil || confirmed.Outcome != "failed" || confirmed.Retirement == nil ||
+				confirmed.Retirement.RemovalState != "confirmed" || confirmed.Retirement.RemovedAt == nil {
+				t.Fatalf("original login lost the verified retirement: %+v", confirmed)
 			}
 			list, err := s.store.ListImageSupplyAccounts(s.ctx, store.ImageSupplyFilter{View: "bindings"})
 			if err != nil || list.Total != 0 {
@@ -280,14 +359,34 @@ func TestImageBatchLoginFreshAccountEndToEnd(t *testing.T) {
 	if accepted.EnrollmentSource != "direct_image" || accepted.OperationOutcome != "unknown" || accepted.TaskState != "queued" {
 		t.Fatalf("admission confused with completion: %+v", accepted)
 	}
-	var queryMethods = []func(store.ImageTask){s.executeLogin, s.executeControl}
-	for i, lane := range []string{"login", "control"} {
-		queryMethods[i](claimBatchWork(t, s, lane))
+	fixtureLogin := s.login
+	s.login = func(ctx context.Context, email, password, totp, proxy, upstream string) (*login.WebImageCredentials, error) {
+		login.ReportProgress(ctx, "browser", "fixture-raw-progress")
+		login.ReportProgress(ctx, "oauth", "fixture-raw-progress")
+		login.ReportProgress(ctx, "fixture-raw-progress", "fixture-raw-progress")
+		login.ReportProgress(ctx, "complete", "fixture-raw-progress")
+		r := batchQueryTimeline(t, h, imageTestKey)
+		if p := r.LoginProgress; p == nil || p.Outcome != "unknown" || p.BrowserAttempt == nil || *p.BrowserAttempt != 1 ||
+			r.Timeline.Steps["login"].State != "running" || len(r.Timeline.BrowserSteps) != 2 ||
+			r.Timeline.BrowserSteps[0].Stage != "browser" || r.Timeline.BrowserSteps[1].Stage != "oauth" {
+			t.Fatalf("browser completion must not produce success before persistence: %+v / %+v", p, r.Timeline)
+		}
+		return fixtureLogin(ctx, email, password, totp, proxy, upstream)
 	}
+	s.executeLogin(claimBatchWork(t, s, "login"))
+	loggedIn := batchQueryTimeline(t, h, imageTestKey)
+	if loggedIn.LoginProgress == nil || loggedIn.LoginProgress.Outcome != "succeeded" || loggedIn.OperationOutcome != "unknown" ||
+		loggedIn.Timeline.Steps["login"].State != "done" || loggedIn.Timeline.Steps["apply"].State == "done" {
+		t.Fatalf("persisted login and image delivery must remain distinct: %+v / %+v", loggedIn.LoginProgress, loggedIn.Timeline)
+	}
+	s.executeControl(claimBatchWork(t, s, "control"))
 	before := reads.Load()
 	pending := batchQueryReceipt(t, h, imageTestKey)
 	if reads.Load() != before || pending.OperationOutcome != "unknown" || pending.AcceptedRevision != accepted.ManagedRevision || pending.ActiveRevision != 0 {
 		t.Fatalf("query made a network request or marked pending as complete: %+v", pending)
+	}
+	if pending.Timeline != nil {
+		t.Fatal("default receipt query returned unsolicited step detail")
 	}
 	verified := *snapshot.Load()
 	user, workspace, plan, quota, now := "fixture-user", "fixture-personal-workspace", "free", 6, time.Now().UTC()
@@ -314,6 +413,30 @@ func TestImageBatchLoginFreshAccountEndToEnd(t *testing.T) {
 	}
 }
 
+func TestImageBatchLoginCompletedBrowserCannotPublishSupersededCredentials(t *testing.T) {
+	s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("no target request belongs to a superseded browser claim")
+	}))
+	accepted := batchAdmit(t, h)
+	fixtureLogin := s.login
+	s.login = func(ctx context.Context, email, password, totp, proxy, upstream string) (*login.WebImageCredentials, error) {
+		login.ReportProgress(ctx, "complete", "fixture-raw-progress")
+		_, _, err := s.store.ApplyImageSupplyAction(ctx, store.ImageSupplyAction{
+			RequestKey: "fixture-pause-during-login", Action: "pause", AccountID: accepted.AccountID,
+			ExpectedRevision: accepted.ControlRevision, ExpectedSourceVersion: 0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fixtureLogin(ctx, email, password, totp, proxy, upstream)
+	}
+	s.executeLogin(claimBatchWork(t, s, "login"))
+	r := batchQueryTimeline(t, h, imageTestKey)
+	if r.Relation != "superseded" || r.LoginProgress != nil && r.LoginProgress.Outcome == "succeeded" || r.Timeline.Steps["login"].State == "done" {
+		t.Fatalf("a superseded browser claim must not publish login success: relation=%s progress=%+v timeline=%+v", r.Relation, r.LoginProgress, r.Timeline)
+	}
+}
+
 func TestImageBatchLoginHTTPBoundary(t *testing.T) {
 	s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("HTTP boundary test must only use local storage")
@@ -335,6 +458,10 @@ func TestImageBatchLoginHTTPBoundary(t *testing.T) {
 	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, strings.Repeat(" ", 32<<10)+imageTestBody), 413)
 	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, imageTestBody, func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") }), 415)
 	for _, body := range []string{`{"request_keys":null}`, `{"request_keys":[]}`, `{"request_keys":[null]}`, imageTestQuery(imageTestKey, imageTestKey)} {
+		checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL+"/query", body), 400)
+	}
+	for _, selection := range []string{`null`, `"bad-key"`, fmt.Sprintf("%q", imageTestKey2)} {
+		body := fmt.Sprintf(`{"request_keys":[%q],"timeline_request_key":%s}`, imageTestKey, selection)
 		checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL+"/query", body), 400)
 	}
 	accepted := batchAdmit(t, h)
@@ -627,6 +754,8 @@ func TestImageDirectSupersededUnknownWrite(t *testing.T) {
 	}
 	if got := batchQueryReceipt(t, h, imageTestKey); got.OperationOutcome != "superseded_unconfirmed" || got.Relation != "superseded" || got.BindingState == nil || *got.BindingState != "paused" {
 		t.Fatalf("wrong historical/current split: %+v", got)
+	} else if got.LoginProgress == nil || got.LoginProgress.Outcome != "succeeded" || got.LoginProgress.Retirement != nil {
+		t.Fatalf("later control must not rewrite the original login outcome: %+v", got.LoginProgress)
 	}
 }
 

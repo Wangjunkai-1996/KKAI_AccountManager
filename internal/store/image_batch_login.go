@@ -41,39 +41,41 @@ type ImageLoginRequest struct {
 }
 
 type ImageLoginReceipt struct {
-	RequestKey              string     `json:"request_key"`
-	AccountID               int64      `json:"account_id"`
-	Email                   *string    `json:"email"`
-	OperationID             string     `json:"operation_id"`
-	Disposition             string     `json:"disposition"`
-	EnrollmentSource        string     `json:"enrollment_source"`
-	ManagedRevision         int64      `json:"managed_revision"`
-	TaskState               string     `json:"task_state"`
-	TaskPhase               *string    `json:"task_phase"`
-	TaskReason              *string    `json:"task_reason"`
-	OperationOutcome        string     `json:"operation_outcome"`
-	OperationReason         *string    `json:"operation_reason"`
-	OperationObservedAt     *time.Time `json:"operation_observed_at"`
-	Relation                string     `json:"relation"`
-	SupersededByOperationID *string    `json:"superseded_by_operation_id"`
-	ControlRevision         int64      `json:"control_revision"`
-	BindingOperationID      *string    `json:"binding_operation_id"`
-	BindingState            *string    `json:"binding_state"`
-	BindingManagedRevision  int64      `json:"binding_managed_revision"`
-	AcceptedRevision        int64      `json:"accepted_revision"`
-	ActiveRevision          int64      `json:"active_revision"`
-	CredentialRevision      int64      `json:"credential_revision"`
-	QuotaRemaining          *int       `json:"quota_remaining"`
-	QuotaResetAt            *time.Time `json:"quota_reset_at"`
-	CheckedAt               *time.Time `json:"checked_at"`
-	ObservationKind         *string    `json:"observation_kind"`
-	ObservationCode         *string    `json:"observation_code"`
-	RetryAllowed            bool       `json:"retry_allowed"`
-	ImageActions            []string   `json:"image_actions"`
-	RequiredAction          string     `json:"required_action"`
-	Stale                   bool       `json:"stale"`
-	NextRetryAt             *time.Time `json:"next_retry_at"`
-	NextCheckAt             *time.Time `json:"next_check_at"`
+	RequestKey              string              `json:"request_key"`
+	AccountID               int64               `json:"account_id"`
+	Email                   *string             `json:"email"`
+	OperationID             string              `json:"operation_id"`
+	Disposition             string              `json:"disposition"`
+	EnrollmentSource        string              `json:"enrollment_source"`
+	ManagedRevision         int64               `json:"managed_revision"`
+	TaskState               string              `json:"task_state"`
+	TaskPhase               *string             `json:"task_phase"`
+	TaskReason              *string             `json:"task_reason"`
+	OperationOutcome        string              `json:"operation_outcome"`
+	OperationReason         *string             `json:"operation_reason"`
+	OperationObservedAt     *time.Time          `json:"operation_observed_at"`
+	Relation                string              `json:"relation"`
+	SupersededByOperationID *string             `json:"superseded_by_operation_id"`
+	ControlRevision         int64               `json:"control_revision"`
+	BindingOperationID      *string             `json:"binding_operation_id"`
+	BindingState            *string             `json:"binding_state"`
+	BindingManagedRevision  int64               `json:"binding_managed_revision"`
+	AcceptedRevision        int64               `json:"accepted_revision"`
+	ActiveRevision          int64               `json:"active_revision"`
+	CredentialRevision      int64               `json:"credential_revision"`
+	QuotaRemaining          *int                `json:"quota_remaining"`
+	QuotaResetAt            *time.Time          `json:"quota_reset_at"`
+	CheckedAt               *time.Time          `json:"checked_at"`
+	ObservationKind         *string             `json:"observation_kind"`
+	ObservationCode         *string             `json:"observation_code"`
+	RetryAllowed            bool                `json:"retry_allowed"`
+	ImageActions            []string            `json:"image_actions"`
+	RequiredAction          string              `json:"required_action"`
+	Stale                   bool                `json:"stale"`
+	NextRetryAt             *time.Time          `json:"next_retry_at"`
+	NextCheckAt             *time.Time          `json:"next_check_at"`
+	LoginProgress           *ImageLoginProgress `json:"login_progress"`
+	Timeline                *ImageLoginTimeline `json:"timeline"`
 }
 
 type ImageLoginQueryItem struct {
@@ -83,9 +85,10 @@ type ImageLoginQueryItem struct {
 }
 
 type ImageLoginQuery struct {
-	Success bool                  `json:"success"`
-	AsOf    time.Time             `json:"as_of"`
-	Items   []ImageLoginQueryItem `json:"items"`
+	ProgressVersion int                   `json:"progress_version"`
+	Success         bool                  `json:"success"`
+	AsOf            time.Time             `json:"as_of"`
+	Items           []ImageLoginQueryItem `json:"items"`
 }
 
 func migrateImageBatchLogin(tx *sql.Tx) error {
@@ -243,18 +246,30 @@ func (s *Store) imageLoginRequestHash(cfg imageConfig, req ImageLoginRequest) st
 }
 
 type imageLoginOperation struct {
-	ID, ManagedRevision                             int64
-	OperationID, Source, State, Phase, DesiredState string
-	Automatic, Sent                                 bool
-	Reason                                          *string
-	Result                                          string
-	NextRetryAt                                     sql.NullInt64
+	ID, ManagedRevision                                      int64
+	OperationID, Source, State, Phase, DesiredState          string
+	Automatic, Sent                                          bool
+	Reason                                                   *string
+	Result                                                   string
+	NextRetryAt                                              sql.NullInt64
+	CreatedAt, ClaimGeneration, SourceVersion, InputRevision int64
+	Progress, RemovalResult                                  sql.NullString
 }
 
-const imageLoginOperationColumns = `id,managed_revision,operation_id,enrollment_source,state,phase,desired_state,automatic,sent,last_reason,result_json,next_retry_at`
+const imageLoginOperationColumns = `id,managed_revision,operation_id,enrollment_source,state,phase,desired_state,automatic,sent,last_reason,result_json,next_retry_at,created_at,claim_generation,source_auth_version,input_credential_revision,login_progress_json`
+
+// A primary-key lookup follows the exact removal link stored with the
+// originating login. Invalid or absent optional evidence yields NULL.
+const imageLoginRemovalResultSQL = `CASE WHEN json_valid(t.login_progress_json) THEN (SELECT m.result_json FROM image_tasks m
+ WHERE m.id=json_extract(t.login_progress_json,'$.removal.task_id')
+ AND m.binding_id=t.binding_id AND m.managed_revision>t.managed_revision
+ AND m.desired_state='removed' AND m.permanent=1 AND m.sent=1 AND m.phase IN ('apply','verify')
+ AND m.operation_id=json_extract(t.login_progress_json,'$.removal.operation_id')
+ AND m.managed_revision=json_extract(t.login_progress_json,'$.removal.managed_revision')) END`
 
 func (op *imageLoginOperation) scanValues() []any {
-	return []any{&op.ID, &op.ManagedRevision, &op.OperationID, &op.Source, &op.State, &op.Phase, &op.DesiredState, &op.Automatic, &op.Sent, &op.Reason, &op.Result, &op.NextRetryAt}
+	return []any{&op.ID, &op.ManagedRevision, &op.OperationID, &op.Source, &op.State, &op.Phase, &op.DesiredState, &op.Automatic, &op.Sent, &op.Reason, &op.Result, &op.NextRetryAt,
+		&op.CreatedAt, &op.ClaimGeneration, &op.SourceVersion, &op.InputRevision, &op.Progress, &op.RemovalResult}
 }
 
 func readImageLoginOperation(row scanner) (imageLoginOperation, error) {
@@ -267,7 +282,7 @@ func readImageLoginOperation(row scanner) (imageLoginOperation, error) {
 }
 
 func currentImageLoginOperation(ctx context.Context, tx *sql.Tx, b imageBinding) (imageLoginOperation, error) {
-	return readImageLoginOperation(tx.QueryRowContext(ctx, `SELECT `+imageLoginOperationColumns+` FROM image_tasks
+	return readImageLoginOperation(tx.QueryRowContext(ctx, `SELECT `+qualifiedImageColumns("t", imageLoginOperationColumns)+","+imageLoginRemovalResultSQL+` FROM image_tasks t
  WHERE binding_id=? AND managed_revision=? AND operation_id IS NOT NULL ORDER BY id DESC LIMIT 1`, b.ID, b.ManagedRevision))
 }
 
@@ -315,7 +330,7 @@ func retryImageLogin(cfg imageConfig, a imageSource, b imageBinding, op imageLog
 	return imageLoginRequired(op.Reason) == "none"
 }
 
-func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, op imageLoginOperation, key, disposition string, now time.Time) (ImageLoginReceipt, error) {
+func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, op imageLoginOperation, key, disposition string, now time.Time, opts ImageLoginQueryOptions) (ImageLoginReceipt, error) {
 	out := ImageLoginReceipt{RequestKey: key, AccountID: b.AccountID, OperationID: op.OperationID, EnrollmentSource: op.Source,
 		Disposition: disposition, ManagedRevision: op.ManagedRevision, TaskState: op.State, OperationOutcome: "unknown",
 		ControlRevision: b.ControlRevision, BindingManagedRevision: b.ManagedRevision, Relation: "current",
@@ -384,6 +399,7 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 			out.RequiredAction = "view_supply"
 		}
 	}
+	projectImageLoginProgress(&out, op, opts)
 	return out, nil
 }
 
@@ -452,18 +468,18 @@ func (s *Store) submitImageLoginRequest(ctx context.Context, req ImageLoginReque
 		return out, replayed, false, err
 	}
 	if replayed {
-		op, err := readImageLoginOperation(tx.QueryRowContext(ctx, `SELECT `+imageLoginOperationColumns+` FROM image_tasks WHERE id=? AND binding_id=?`, taskID, b.ID))
+		op, err := readImageLoginOperation(tx.QueryRowContext(ctx, `SELECT `+qualifiedImageColumns("t", imageLoginOperationColumns)+","+imageLoginRemovalResultSQL+` FROM image_tasks t WHERE id=? AND binding_id=?`, taskID, b.ID))
 		if err != nil {
 			return out, true, false, err
 		}
 		if op.ID == 0 {
 			return out, true, false, ErrImageUnavailable
 		}
-		out, err = imageLoginReceipt(cfg, a, b, current, op, req.RequestKey, disposition, now)
+		out, err = imageLoginReceipt(cfg, a, b, current, op, req.RequestKey, disposition, now, ImageLoginQueryOptions{})
 		return out, true, false, err
 	}
 	if current.ID != 0 {
-		out, err = imageLoginReceipt(cfg, a, b, current, current, req.RequestKey, "", now)
+		out, err = imageLoginReceipt(cfg, a, b, current, current, req.RequestKey, "", now, ImageLoginQueryOptions{})
 		if err != nil {
 			return out, false, false, err
 		}
@@ -569,15 +585,15 @@ func (s *Store) submitImageLoginRequest(ctx context.Context, req ImageLoginReque
 		b.ID, req.RequestKey, hash, taskID, disposition, current.Source, now.UnixMilli(), now.UnixMilli()); err != nil {
 		return out, false, false, err
 	}
-	out, err = imageLoginReceipt(cfg, a, b, current, current, req.RequestKey, disposition, now)
+	out, err = imageLoginReceipt(cfg, a, b, current, current, req.RequestKey, disposition, now, ImageLoginQueryOptions{})
 	if err != nil {
 		return out, false, false, err
 	}
 	return out, false, false, tx.Commit()
 }
 
-func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string) (ImageLoginQuery, error) {
-	query := ImageLoginQuery{Success: true, Items: make([]ImageLoginQueryItem, len(keys))}
+func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string, options ...ImageLoginQueryOptions) (ImageLoginQuery, error) {
+	query := ImageLoginQuery{Success: true, ProgressVersion: imageLoginProgressVersion, Items: make([]ImageLoginQueryItem, len(keys))}
 	if len(keys) < 1 || len(keys) > 100 {
 		return query, ErrImageInvalid
 	}
@@ -592,6 +608,13 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string) (Ima
 		args = append(args, key)
 		query.Items[i].RequestKey = key
 	}
+	var opts ImageLoginQueryOptions
+	if len(options) > 0 {
+		opts = options[0]
+		if _, found := index[opts.TimelineRequestKey]; opts.TimelineRequestKey != "" && !found {
+			return query, ErrImageInvalid
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return query, err
@@ -604,7 +627,7 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string) (Ima
 	query.AsOf = time.Now().UTC()
 	args = append(args, cfg.Source, cfg.Target)
 	rows, err := tx.QueryContext(ctx, imagePlanPrefix+`SELECT r.request_key,r.reason,
- `+qualifiedImageColumns("b", imageBindingColumns)+`,`+qualifiedImageColumns("t", imageLoginOperationColumns)+`,
+ `+qualifiedImageColumns("b", imageBindingColumns)+`,`+qualifiedImageColumns("t", imageLoginOperationColumns)+","+imageLoginRemovalResultSQL+`,
  COALESCE(current.id,0),COALESCE(current.operation_id,''),COALESCE(a.email,''),COALESCE(a.status,''),
  COALESCE(a.sub2_policy,''),COALESCE(p.plan,''),COALESCE(length(a.password_cipher)>0,0)
  FROM image_tasks r JOIN image_bindings b ON b.id=r.binding_id
@@ -631,7 +654,7 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string) (Ima
 		if err = json.Unmarshal([]byte(raw), &b.Remote); err != nil {
 			return query, err
 		}
-		out, err := imageLoginReceipt(cfg, a, b, current, op, key, disposition, query.AsOf)
+		out, err := imageLoginReceipt(cfg, a, b, current, op, key, disposition, query.AsOf, opts)
 		if err != nil {
 			return query, err
 		}

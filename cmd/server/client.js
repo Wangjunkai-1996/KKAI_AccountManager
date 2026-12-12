@@ -741,7 +741,7 @@ startBtn.addEventListener('click', async () => {
 });
 
 stopBtn.addEventListener('click', () => {
-    if (imageLoginSelected()) return window.ImageBatchLogin.stop();
+    if (imageLoginSelected()) return window.ImageBatchLogin.confirmStop();
     if (!loginBatchController || loginBatchController.signal.aborted) return;
     loginBatchController.abort();
     stopBtn.disabled = true;

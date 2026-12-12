@@ -111,6 +111,9 @@ CREATE INDEX IF NOT EXISTS image_tasks_due ON image_tasks(state,phase,next_retry
 	if err = migrateImageBatchLogin(tx); err != nil {
 		return err
 	}
+	if err = migrateImageLoginProgress(tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -229,7 +232,7 @@ func imageBreakerCode(reason string) bool {
 
 // Keep fixed failure evidence before reducing it to a retry classification.
 // Only integration failures contribute to the shared login breaker.
-func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, failure Failure) error {
+func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, failure Failure, observations ...ImageLoginBrowserObservation) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -258,14 +261,27 @@ func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, fai
 	request := "image-login:" + task.OperationID
 	loginAttempt := task.Phase == "login" && task.DesiredState == "active" && attempts > 0
 	rejected := !failure.Retryable && isDiscardedLoginFailure(code, stage, failure.HTTPStatus)
+	evidence, err := imageLoginEvidenceTx(ctx, tx, task)
+	if err != nil {
+		return err
+	}
+	failedAt := time.Now().UTC()
+	evidence.Outcome, evidence.Reason, evidence.ObservedAt = "unknown", imageTaskReason(code), &failedAt
+	if evidence.ClaimGeneration == task.ClaimGeneration && evidence.BrowserStartedAt != nil {
+		evidence.FailureAt = &failedAt
+		attachBrowserEvidence(evidence, task, observations, "failed")
+	}
 	var repeatedChallenge bool
-	if loginAttempt && task.EnrollmentSource == ImageSourceDirect && attempts >= 2 && stage == "challenge" && code == "cloudflare_challenge" {
-		// Count recorded failures for this operation. Claims and interrupted logins have no such event.
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*)>=2 FROM account_lifecycle_events
+	if loginAttempt && stage == "challenge" && code == "cloudflare_challenge" {
+		var count int
+		// Claims and interrupted logins have no recorded challenge event.
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_lifecycle_events
  WHERE account_id=? AND source='image_login_failure' AND status='challenge' AND code='cloudflare_challenge'
- AND dedupe_key GLOB ?`, task.AccountID, "image-login-failure:"+task.OperationID+":*").Scan(&repeatedChallenge); err != nil {
+ AND dedupe_key GLOB ?`, task.AccountID, "image-login-failure:"+task.OperationID+":*").Scan(&count); err != nil {
 			return err
 		}
+		evidence.ChallengeFailures = &count
+		repeatedChallenge = task.EnrollmentSource == ImageSourceDirect && attempts >= 2 && count >= 2
 	}
 	if loginAttempt && (rejected || repeatedChallenge) {
 		var currentVersion int64
@@ -295,7 +311,13 @@ func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, fai
 		if err = finalizeTerminalUnavailableTx(ctx, tx, task.AccountID, reason, 0, Sub2PolicyDiscarded); err != nil {
 			return err
 		}
+		if err = recordImageLoginRetirementTx(ctx, tx, task, evidence, failedAt); err != nil {
+			return err
+		}
 		return tx.Commit()
+	}
+	if err = saveImageLoginEvidenceTx(ctx, tx, task.ID, evidence); err != nil {
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM lifecycle_request_bindings WHERE request_key IN (?1,'quarantine:'||?1)`, request); err != nil {
 		return err
@@ -681,6 +703,7 @@ func (s *Store) reconcileImagePlanTx(ctx context.Context, tx *sql.Tx, accountID,
 	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET source_auth_version=?,
 	 state=CASE WHEN phase='review' THEN 'queued' WHEN state='running' OR sent=0 AND phase='apply' THEN 'queued' ELSE state END,
  phase=CASE WHEN sent=0 AND phase='apply' THEN 'login' ELSE phase END,
+ login_progress_json=CASE WHEN sent=0 THEN NULL ELSE login_progress_json END,
  claim_generation=claim_generation+1,
  payload_cipher=CASE WHEN sent=0 THEN NULL ELSE payload_cipher END,
  next_retry_at=CASE WHEN state='running' OR sent=0 AND phase IN ('apply','review') THEN NULL ELSE next_retry_at END,
@@ -1540,7 +1563,7 @@ func (s *Store) MarkImageLoginStarted(ctx context.Context, task ImageTask) error
 	return tx.Commit()
 }
 
-func (s *Store) SaveImageLoginResult(ctx context.Context, task ImageTask, credentials ImageCredentials) error {
+func (s *Store) SaveImageLoginResult(ctx context.Context, task ImageTask, credentials ImageCredentials, observations ...ImageLoginBrowserObservation) error {
 	if task.Phase != "login" || credentials.AccessToken == "" || credentials.RefreshToken == "" || credentials.ExpectedEmail == "" {
 		return ErrImageInvalid
 	}
@@ -1567,7 +1590,17 @@ func (s *Store) SaveImageLoginResult(ctx context.Context, task ImageTask, creden
 	if err != nil {
 		return err
 	}
-	now := time.Now().UnixMilli()
+	finishedAt := time.Now().UTC()
+	now := finishedAt.UnixMilli()
+	evidence, err := imageLoginEvidenceTx(ctx, tx, task)
+	if err != nil {
+		return err
+	}
+	evidence.Outcome, evidence.ObservedAt, evidence.FailureAt, evidence.Reason = "succeeded", &finishedAt, nil, nil
+	attachBrowserEvidence(evidence, task, observations, "done")
+	if err = saveImageLoginEvidenceTx(ctx, tx, task.ID, evidence); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET phase='apply',state='queued',last_reason=NULL,payload_cipher=?,updated_at=? WHERE id=?`, cipher, now, task.ID); err != nil {
 		return err
 	}
@@ -1628,6 +1661,18 @@ func (s *Store) SettleImageTask(ctx context.Context, task ImageTask, state, reas
 			return err
 		}
 		return ErrImageStale
+	}
+	if state == "review_required" && task.Phase == "login" {
+		evidence, err := imageLoginEvidenceTx(ctx, tx, task)
+		if err != nil {
+			return err
+		}
+		if evidence.FailureAt != nil && evidence.ClaimGeneration == task.ClaimGeneration {
+			evidence.Outcome = "failed"
+			if err = saveImageLoginEvidenceTx(ctx, tx, task.ID, evidence); err != nil {
+				return err
+			}
+		}
 	}
 	if state == "retry_wait" && task.Phase == "review" {
 		state = "review_required"
@@ -1782,7 +1827,10 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 			case "queued", "running", "retry_wait":
 				// Missing quota keeps this candidate pending without consuming its payload.
 				if quotaWait && b.DesiredState == "active" && !b.Permanent && row.ActiveRevision == b.ManagedRevision {
-					return nil
+					if err = recordImageLoginAcceptanceTx(ctx, tx, receiptID, time.Now().UTC()); err != nil {
+						return err
+					}
+					return tx.Commit()
 				}
 				return ErrImageConflict
 			case "done":
@@ -1811,6 +1859,9 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 			}
 		}
 		webUser = strings.TrimSpace(*row.WebUserID)
+	}
+	if err = recordImageLoginAcceptanceTx(ctx, tx, receiptID, time.Now().UTC()); err != nil {
+		return err
 	}
 	operationResult := imageReceiptResult(b, row, receiptCreated, time.Now().UTC())
 	if row.AcceptedRevision < b.ManagedRevision && operationResult.Outcome != "" {

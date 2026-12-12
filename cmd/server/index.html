@@ -1889,12 +1889,167 @@
         .login-target label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
         .login-target input { width: auto; }
         #panel-login [hidden], #panel-login .image-target-hidden { display: none !important; }
-        .image-batch-row { display: block; overflow-wrap: anywhere; }
-        .image-batch-row .status-actions { display: flex; flex-wrap: wrap; margin-top: 9px; gap: 6px; }
-        .image-batch-row .status-message { white-space: pre-line; line-height: 1.7; }
-        .login-workspace .stats:has(#imageLinkedStat:not([hidden])) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-        @media (max-width: 640px) {
-            .login-workspace .stats:has(#imageLinkedStat:not([hidden])) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        #panel-login[data-login-mode="image"] { padding: 24px 40px 32px; overflow: auto; background: #0d111a; }
+        #panel-login[data-login-mode="image"] > .tab-login-grid { display: none; }
+        .image-batch {
+            --ib-bg: #0d111a; --ib-surface: #131a27; --ib-raised: #182131; --ib-line: #283448;
+            --ib-text: #edf1fa; --ib-muted: #a9b6cb; --ib-quiet: #92a2bc; --ib-blue: #a8bbff;
+            --ib-green: #82e4bd; --ib-amber: #ffd38a; --ib-red: #ffacb5;
+            max-width: 1440px; margin: 0 auto; color: var(--ib-text); font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+            font-variant-numeric: tabular-nums;
+        }
+        .image-batch :is(h2,h3,h4,p,dl) { margin: 0; }
+        .image-batch h2 { font-size: 30px; line-height: 1.2; letter-spacing: -.028em; }
+        .image-batch h3 { font-size: 17px; line-height: 1.4; letter-spacing: -.012em; }
+        .image-batch h4 { font-size: 14px; }
+        .image-batch :focus-visible { outline: 2px solid var(--ib-blue); outline-offset: 2px; }
+        .image-batch ::selection { background: #3953a0; color: #fff; }
+        .ib-heading, .ib-batch-head, .ib-list-title, .ib-list-foot, .ib-detail-title, .ib-notice-row {
+            display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        }
+        .image-batch :is(.ib-heading,.ib-detail-head) { text-align: left; animation: none; }
+        .ib-heading { margin-bottom: 16px; gap: 16px; }
+        .ib-breadcrumb, .ib-updated, .ib-list-foot, #imageBatchDetailLine { color: var(--ib-muted); font-size: 12px; }
+        .ib-breadcrumb { margin-bottom: 4px; }
+        .ib-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .image-batch :is(.ib-control,.ib-actions .btn,.ib-actions .btn-secondary,.ib-row-actions button) {
+            width: auto; height: auto; min-height: 0; padding: 7px 12px; border-radius: 8px; border: 1px solid #3b4b65;
+            background: var(--ib-raised); color: var(--ib-text); font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; box-shadow: none;
+        }
+        .image-batch :is(.ib-control,.ib-actions .btn,.ib-actions .btn-secondary,.ib-row-actions button):hover:not(:disabled) { background: #24314a; transform: none; }
+        .image-batch button:disabled { cursor: default; opacity: .52; }
+        .image-batch #stopBtn { color: var(--ib-red); background: transparent; }
+        .image-batch :is(#startBtn,.ib-primary) { background: #b9c8ff; color: #111b36; border-color: transparent; }
+        .image-batch :is(#startBtn,.ib-primary):hover:not(:disabled) { background: #d0daff; }
+        .ib-batch, .ib-list, .ib-detail { min-width: 0; background: var(--ib-surface); border: 1px solid var(--ib-line); border-radius: 12px; }
+        .ib-batch { padding: 15px 19px 13px; margin-bottom: 18px; }
+        .ib-batch-name { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+        .ib-progress-number { display: flex; align-items: baseline; gap: 7px; margin: 6px 0; color: var(--ib-muted); font-size: 13px; }
+        .ib-progress-number strong { color: var(--ib-text); font-size: 24px; letter-spacing: -.025em; line-height: 1.2; }
+        .ib-progress { display: flex; height: 6px; border-radius: 4px; overflow: hidden; background: #2a3549; }
+        .ib-progress span { width: 0; min-width: 0; }
+        #imageBatchProgressSuccess { background: #7bd8b1; }
+        #imageBatchProgressFailed { background: #ed8f9f; }
+        #imageBatchProgressStopped { background: #a1acc1; }
+        .ib-legend { display: flex; flex-wrap: wrap; gap: 5px 17px; margin-top: 9px; color: var(--ib-muted); font-size: 12px; }
+        .ib-legend span, .ib-badge { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+        .ib-legend b { color: var(--ib-text); }
+        .ib-legend i, #imageBatchStatus::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ib-tone, var(--ib-muted)); flex: none; }
+        .ib-intake, .ib-technical { border-top: 1px solid var(--ib-line); margin-top: 10px; padding-top: 8px; color: var(--ib-muted); font-size: 12px; }
+        .ib-intake summary, .ib-technical summary { cursor: pointer; width: fit-content; max-width: 100%; }
+        .ib-intake summary { color: var(--ib-blue); }
+        .ib-intake #batchLoginFormBody { margin-top: 12px; }
+        .image-batch #imageBatchNotice { margin-bottom: 12px; }
+        .image-batch .login-target { max-width: 31rem; }
+        .image-batch #accountsInput { background: var(--ib-bg); }
+        .ib-workspace { display: grid; grid-template-columns: minmax(0,1fr) 382px; align-items: start; gap: 16px; }
+        .ib-list { overflow: hidden; }
+        .ib-list-head { padding: 15px 16px 0; }
+        .ib-list-title { margin-bottom: 11px; }
+        .ib-search { position: relative; display: block; width: 236px; max-width: 56%; margin: 0; color: var(--ib-quiet); }
+        .ib-search::before { content: ""; position: absolute; left: 12px; top: 10px; border: 1.5px solid currentColor; width: 9px; height: 9px; border-radius: 50%; pointer-events: none; }
+        .ib-search::after { content: ""; position: absolute; left: 22px; top: 20px; width: 5px; height: 1.5px; background: currentColor; transform: rotate(45deg); pointer-events: none; }
+        .ib-search input { width: 100%; border: 1px solid #3b4b65; border-radius: 8px; background: var(--ib-bg); color: var(--ib-text); padding: 7px 9px 7px 33px; font: inherit; }
+        .ib-search input::placeholder { color: var(--ib-quiet); }
+        .ib-filters { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 11px; }
+        .ib-filters button { background: transparent; border: 1px solid transparent; border-radius: 7px; color: var(--ib-muted); font: inherit; font-size: 12px; padding: 5px 8px; white-space: nowrap; cursor: pointer; }
+        .ib-filters button:hover { background: var(--ib-raised); color: var(--ib-text); }
+        .ib-filters button[aria-pressed="true"] { color: #d9e2ff; background: #263656; border-color: #3d527f; font-weight: 700; }
+        .ib-table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: left; }
+        .ib-table thead { background: #192232; color: var(--ib-muted); font-size: 12px; }
+        .ib-table th { font-weight: 550; padding: 8px; }
+        .ib-table :is(th,td):first-child { padding-left: 16px; }
+        .ib-table th:nth-child(1) { width: 9%; }
+        .ib-table th:nth-child(2) { width: 31%; }
+        .ib-table th:nth-child(3) { width: 24%; }
+        .ib-table th:nth-child(4) { width: 19%; }
+        .ib-table th:nth-child(5) { width: 17%; }
+        .ib-table td { padding: 8px; border-top: 1px solid #243044; color: var(--ib-quiet); overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+        .ib-table tr[data-line] { cursor: pointer; }
+        .ib-table tr[data-line]:hover { background: #1a2537; }
+        .ib-table tr[data-selected] { background: #1e2c48; }
+        .ib-table tr[data-selected]:hover { background: #253657; }
+        .ib-table .ib-row-number { font-size: 12px; }
+        .ib-account { border: 0; padding: 1px 0; background: transparent; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; text-align: left; color: var(--ib-text); font: inherit; font-weight: 650; cursor: pointer; }
+        .ib-account:hover { text-decoration: underline; text-underline-offset: 3px; }
+        .ib-account:focus-visible { outline-offset: -1px; }
+        .ib-table tr[data-selected] .ib-account { color: #d6e0ff; }
+        .ib-badge { border-radius: 5px; padding: 2px 7px; background: var(--ib-tone-bg,#242e40); color: var(--ib-tone,var(--ib-muted)); font-size: 12px; font-weight: 650; line-height: 1.6; white-space: normal; overflow-wrap: anywhere; }
+        .ib-badge.ib-subtle { padding: 0; background: transparent; }
+        .image-batch [data-tone="good"] { --ib-tone: var(--ib-green); --ib-tone-bg: #173831; }
+        .image-batch [data-tone="live"] { --ib-tone: var(--ib-blue); --ib-tone-bg: #243558; }
+        .image-batch [data-tone="warn"] { --ib-tone: var(--ib-amber); --ib-tone-bg: #42321f; }
+        .image-batch [data-tone="bad"] { --ib-tone: var(--ib-red); --ib-tone-bg: #402930; }
+        .ib-empty, .ib-table td.ib-empty { color: var(--ib-muted); padding: 30px 16px; text-align: center; }
+        .ib-list-foot { border-top: 1px solid var(--ib-line); padding: 8px 16px; }
+        .image-batch :is(.ib-list-foot .ib-control,.ib-back) { padding: 4px 8px; font-size: 12px; }
+        .ib-detail { position: sticky; top: 12px; scroll-margin-top: 10px; }
+        .ib-detail-head { margin: 0; padding: 15px 16px 12px; border-bottom: 1px solid var(--ib-line); }
+        .ib-detail-title { margin-bottom: 5px; }
+        .ib-detail-email { font-size: 16px; font-weight: 650; overflow-wrap: anywhere; letter-spacing: -.012em; }
+        .ib-detail-body { padding: 12px 16px 14px; }
+        .ib-notice { padding: 10px 11px; background: var(--ib-tone-bg,#1c273a); border-radius: 8px; color: var(--ib-tone,var(--ib-text)); }
+        .ib-notice p { font-size: 12px; }
+        .ib-notice p:not(:empty) { margin-top: 3px; }
+        #imageBatchCountdown { font-size: 20px; line-height: 1; letter-spacing: -.03em; font-weight: 720; }
+        .ib-detail-hint { color: var(--ib-muted); font-size: 12px; padding: 6px 0; }
+        .ib-detail-body .ib-results { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 11px 0 12px; padding-bottom: 10px; border-bottom: 1px solid var(--ib-line); }
+        .ib-results dt { font-size: 12px; color: var(--ib-muted); }
+        .ib-results dd { margin: 3px 0 0; font-size: 13px; font-weight: 650; color: var(--ib-tone,var(--ib-muted)); }
+        .ib-timeline, .ib-substeps { list-style: none; margin: 8px 0 0; padding: 0; }
+        .ib-timeline > li { display: grid; grid-template-columns: 19px minmax(0,1fr) auto; gap: 0 8px; position: relative; padding-bottom: 9px; }
+        .ib-timeline > li::before { content: ""; position: absolute; top: 16px; bottom: 0; left: 7.5px; width: 1px; background: #35425a; }
+        .ib-timeline > li:last-child { padding-bottom: 0; }
+        .ib-timeline > li:last-child::before { display: none; }
+        .ib-step-icon { width: 16px; height: 16px; margin-top: 2px; position: relative; border: 1px solid currentColor; border-radius: 50%; color: var(--ib-tone,var(--ib-quiet)); background: var(--ib-tone-bg,var(--ib-surface)); }
+        .ib-timeline > li[data-state="done"] .ib-step-icon::after { content: ""; position: absolute; left: 4px; top: 2px; width: 4px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(42deg); }
+        .ib-timeline > li:is([data-state="waiting"],[data-state="running"],[data-state="failed"]) .ib-step-icon::after { content: ""; position: absolute; width: 6px; height: 6px; background: currentColor; border-radius: 50%; top: 4px; left: 4px; }
+        .ib-step-name { font-weight: 650; font-size: 13px; }
+        .ib-step-note, .ib-step-state, .ib-substeps { color: var(--ib-muted); font-size: 12px; }
+        .ib-step-state, .ib-substeps [data-tone] { color: var(--ib-tone,var(--ib-muted)); }
+        .ib-substeps { margin: 5px 0 2px; padding: 0 0 0 9px; border-left: 1px solid #455571; }
+        .ib-substeps li { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+        .ib-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+        .ib-row-actions:not([hidden]) { margin-top: 10px; }
+        .image-batch .ib-row-actions button { padding: 4px 8px; font-size: 12px; }
+        .ib-technical p { margin-top: 5px; overflow-wrap: anywhere; white-space: pre-line; }
+        .image-batch .ib-back { display: none; }
+        .ib-stop-dialog { color: var(--ib-text); background: var(--ib-surface); border: 1px solid #3b4b65; border-radius: 12px; padding: 20px; max-width: min(420px,calc(100% - 32px)); margin: auto; }
+        .ib-stop-dialog::backdrop { background: #070b14bf; }
+        .ib-stop-dialog p { margin: 8px 0 15px; color: var(--ib-muted); }
+        .ib-stop-dialog .ib-actions { justify-content: flex-end; }
+        @media (max-width: 1100px) {
+            #panel-login[data-login-mode="image"] { padding-inline: 24px; }
+            .ib-workspace { grid-template-columns: minmax(0,1fr) 345px; gap: 12px; }
+            .ib-table th:nth-child(1) { width: 10%; }
+            .ib-table th:nth-child(2) { width: 30%; }
+            .ib-badge { padding-inline: 4px; }
+        }
+        @media (max-width: 880px) {
+            .ib-workspace { grid-template-columns: minmax(0,1fr); }
+            .ib-detail { position: static; }
+            .image-batch .ib-back { display: inline-flex; margin-top: 9px; }
+        }
+        @media (max-width: 580px) {
+            #panel-login[data-login-mode="image"] { padding: 16px 14px 32px; }
+            .ib-heading { display: block; }
+            .ib-heading .ib-actions { margin-top: 12px; }
+            .image-batch h2 { font-size: 25px; }
+            .ib-batch, .ib-list-head { padding-inline: 12px; }
+            .ib-batch-name { gap: 6px; }
+            .ib-updated { font-size: 11px; text-align: right; }
+            .ib-legend { gap: 5px 10px; }
+            .ib-table, .ib-table tbody { display: block; }
+            .ib-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+            .ib-table tr { display: grid; grid-template-columns: 38px minmax(0,1fr) minmax(0,1fr); border-top: 1px solid var(--ib-line); padding: 6px 11px; }
+            .ib-table td, .ib-table td:first-child { border: 0; padding: 3px 0; }
+            .ib-table td:nth-child(2) { grid-column: span 2; }
+            .ib-table td:nth-child(3) { grid-column: 2; }
+            .ib-table td:nth-child(5) { grid-column: 2 / -1; }
+            .ib-table td:nth-child(5)::before { content: "生图号池"; font-size: 11px; color: var(--ib-quiet); margin-right: 7px; }
+            .ib-table td.ib-empty { grid-column: 1 / -1; padding: 15px 0; }
+            .ib-filters button, .ib-account { min-height: 34px; }
+            .image-batch .ib-list-foot, .image-batch .ib-list-foot .ib-actions { gap: 4px; }
         }
         #historyMain[hidden], #freePanel[hidden], #freePanel [hidden] { display: none !important; }
         #panel-history:has(#freePanel:not([hidden])) { background: #111419; }
@@ -2056,20 +2211,20 @@
         <div id="panel-login" class="tab-panel active" data-tab="login" role="tabpanel" aria-labelledby="tab-login" tabindex="0">
             <div class="tab-login-grid">
         <div class="main-grid login-workspace">
-            <div class="card login-input">
+            <div class="card login-input" id="batchLoginInputCard">
                 <div class="card-header">
                     <h2 class="card-title">批量输入</h2>
                     <span class="badge" id="accountCount">0 个账号</span>
                 </div>
 
-                <div class="login-form-body" tabindex="0" role="region" aria-label="批量登录设置">
+                <div class="login-form-body" id="batchLoginFormBody" tabindex="0" role="region" aria-label="批量登录设置">
                 <fieldset id="loginTarget" class="login-target"><legend>登录目标</legend>
                     <label><input type="radio" name="login_target" id="loginTargetCodex" value="codex" checked> Codex / Sub2</label>
                     <label><input type="radio" name="login_target" id="loginTargetImage" value="image"> 生图项目</label>
                 </fieldset>
                 <p class="hint" id="imageBatchHint" hidden>后台逐个登录，完成后自动接入生图。TOTP 留空时沿用已保存资料。</p>
                 <p class="form-status" id="imageBatchNotice" role="status" aria-live="polite" hidden></p>
-                <div class="input-group">
+                <div class="input-group" id="batchAccountInput">
                     <div class="input-label-row">
                         <label for="accountsInput">账号列表</label>
                         <span class="login-format">每行一个 · 支持 --- 或 ---- 分隔</span>
@@ -2116,7 +2271,7 @@
                 </details>
                 </div>
 
-                <div class="login-submit">
+                <div class="login-submit" id="batchLoginSubmitActions">
                 <button class="btn btn-primary" id="startBtn">
                     <span>▶️</span>
                     <span>开始处理</span>
@@ -2128,7 +2283,7 @@
             <div class="card login-results">
                 <div class="card-header">
                     <h2 class="card-title">处理状态</h2>
-                    <div class="login-result-actions">
+                    <div class="login-result-actions" id="batchLoginResultActions">
                     <button class="btn-secondary" id="retryFailedBtn" disabled>
                         重试全部失败
                     </button>
@@ -2182,6 +2337,95 @@
                 </div>
             </div>
         </div>
+            </div>
+
+            <div class="image-batch" id="imageBatchWorkspace" hidden>
+                <header class="ib-heading">
+                    <div><div class="ib-breadcrumb">批量登录 / 生图项目</div><h2>生图批量登录</h2></div>
+                    <div class="ib-actions" id="imageBatchActions"></div>
+                </header>
+                <div id="imageBatchMessage"></div>
+                <section class="ib-batch" aria-labelledby="imageBatchProgressTitle">
+                    <div class="ib-batch-head">
+                        <div class="ib-batch-name">
+                            <h3 id="imageBatchProgressTitle">本批进度</h3>
+                            <span class="ib-badge" id="imageBatchStatus" role="status"></span>
+                        </div>
+                        <span class="ib-updated" id="imageBatchUpdated"></span>
+                    </div>
+                    <div class="ib-progress-number"><strong id="imageBatchProcessed">0</strong> 已结束 / <span id="imageBatchTotal">0</span> 个账号</div>
+                    <div class="ib-progress" id="imageBatchProgress" role="progressbar" aria-label="本批已结束的账号数">
+                        <span id="imageBatchProgressSuccess"></span><span id="imageBatchProgressFailed"></span><span id="imageBatchProgressStopped"></span>
+                    </div>
+                    <div class="ib-legend" id="imageBatchLegend" aria-label="本批状态统计"></div>
+                    <details class="ib-intake" id="imageBatchIntake" open>
+                        <summary id="imageBatchInputSummary">批量输入与登录目标</summary>
+                        <div id="imageBatchInputSlot"></div>
+                    </details>
+                </section>
+                <div class="ib-workspace">
+                    <section class="ib-list" aria-labelledby="imageBatchListTitle">
+                        <div class="ib-list-head">
+                            <div class="ib-list-title">
+                                <h3 id="imageBatchListTitle">账号列表</h3>
+                                <label class="ib-search">
+                                    <input type="search" id="imageBatchSearch" aria-label="搜索邮箱或行号" placeholder="搜索邮箱或行号">
+                                </label>
+                            </div>
+                            <div class="ib-filters" id="imageBatchFilters" role="group" aria-label="按当前状态筛选"></div>
+                        </div>
+                        <table class="ib-table" role="table" aria-label="本批账号">
+                            <thead><tr><th scope="col">行号</th><th scope="col">账号</th><th scope="col">当前步骤</th><th scope="col">本次登录</th><th scope="col">生图号池</th></tr></thead>
+                            <tbody id="imageBatchRows" role="rowgroup"></tbody>
+                        </table>
+                        <footer class="ib-list-foot">
+                            <span id="imageBatchRange" role="status"></span>
+                            <div class="ib-actions">
+                                <button type="button" class="ib-control" id="imageBatchPrev">上一页</button>
+                                <span id="imageBatchPage"></span>
+                                <button type="button" class="ib-control" id="imageBatchNext">下一页</button>
+                            </div>
+                        </footer>
+                    </section>
+                    <aside class="ib-detail" id="imageBatchDetail" aria-labelledby="imageBatchDetailTitle">
+                        <header class="ib-detail-head">
+                            <div class="ib-detail-title">
+                                <h3 id="imageBatchDetailTitle" tabindex="-1">账号详情</h3>
+                                <span id="imageBatchDetailLine"></span>
+                            </div>
+                            <p class="ib-detail-email" id="imageBatchDetailEmail"></p>
+                        </header>
+                        <p class="ib-empty" id="imageBatchDetailEmpty">选择一个账号查看登录进度。</p>
+                        <div class="ib-detail-body" id="imageBatchDetailBody" hidden>
+                            <p class="ib-detail-hint" id="imageBatchSelectionNotice" hidden>该账号不在当前列表中。</p>
+                            <div class="ib-notice" id="imageBatchDetailNotice">
+                                <div class="ib-notice-row"><strong id="imageBatchDetailState" aria-live="polite"></strong><span id="imageBatchCountdown" hidden></span></div>
+                                <p id="imageBatchDetailReason"></p>
+                                <p id="imageBatchRetryTime"></p>
+                            </div>
+                            <p class="ib-detail-hint" id="imageBatchDetailFreshness" hidden></p>
+                            <dl class="ib-results">
+                                <div><dt>本次登录</dt><dd id="imageBatchLoginResult"></dd></div>
+                                <div><dt>生图号池</dt><dd id="imageBatchPoolState"></dd></div>
+                            </dl>
+                            <h4>流程时间线</h4>
+                            <ol class="ib-timeline" id="imageBatchTimeline"></ol>
+                            <div class="ib-row-actions" id="imageBatchRowActions"></div>
+                            <details class="ib-technical">
+                                <summary>技术信息</summary>
+                                <p id="imageBatchTechnical"></p>
+                            </details>
+                            <button type="button" class="ib-control ib-back" id="imageBatchBack">返回账号列表</button>
+                        </div>
+                    </aside>
+                </div>
+                <dialog class="ib-stop-dialog" id="imageBatchStopDialog" aria-labelledby="imageBatchStopTitle">
+                    <form method="dialog">
+                        <h3 id="imageBatchStopTitle">停止继续提交？</h3>
+                        <p>尚未发出的账号停止提交。正在发送的请求会继续核对，已登记的任务会继续执行。</p>
+                        <div class="ib-actions"><button value="cancel" class="ib-control" autofocus>返回</button><button value="stop" class="ib-control ib-primary">停止继续提交</button></div>
+                    </form>
+                </dialog>
             </div>
         </div>
 

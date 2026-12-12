@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>生图批量登录 · KKAI 设计预览</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg:#0d111a; --panel:#131a27; --raised:#182131; --line:#283448;
+  --text:#edf1fa; --muted:#a9b6cb; --quiet:#92a2bc; --blue:#a8bbff;
+  --green:#82e4bd; --amber:#ffd38a; --red:#ffacb5; --grey:#bac5d6;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+}
+* {box-sizing:border-box}
+body {margin:0;background:var(--bg);color:var(--text);font-size:14px;line-height:1.55}
+button,input,summary {font:inherit}
+button,summary {cursor:pointer}
+button {color:inherit}
+button:disabled {cursor:default;opacity:.5}
+:focus-visible {outline:2px solid #a8bbff;outline-offset:3px}
+::selection {background:#3953a0;color:#fff}
+[hidden] {display:none!important}
+.mono, time, .progress-number, .row-number, .count {font-variant-numeric:tabular-nums}
+.topbar {border-bottom:1px solid var(--line);background:#111724}
+.top-inner {max-width:1520px;margin:auto;min-height:60px;padding:0 40px;display:flex;align-items:center;gap:34px}
+.brand {display:flex;align-items:center;gap:11px;font-weight:700;white-space:nowrap}
+.brand-mark {display:grid;place-items:center;background:#bdc9ff;color:#192952;width:31px;height:31px;border-radius:8px;font-size:18px;font-weight:850}
+.top-current {height:60px;display:flex;align-items:center;color:var(--blue);font-weight:650;border-bottom:2px solid #839bff;padding:0 4px}
+.demo {margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);white-space:nowrap}
+.demo strong {font-weight:600;color:var(--blue)}
+main {max-width:1520px;margin:auto;padding:24px 40px 32px}
+.heading {display:flex;justify-content:space-between;align-items:center;gap:16px;margin:0 0 16px}
+.breadcrumb {color:var(--quiet);font-size:12px;margin-bottom:4px}
+h1,h2,h3,p {margin:0}
+h1 {font-size:30px;line-height:1.2;letter-spacing:-.028em}
+h2 {font-size:17px;letter-spacing:-.012em;line-height:1.4}
+h3 {font-size:14px}
+.actions {display:flex;align-items:center;gap:8px}
+.btn, .icon-btn {border:1px solid #3b4b65;border-radius:8px;background:var(--raised);padding:8px 12px;font-weight:600;white-space:nowrap}
+.btn:hover:not(:disabled),.icon-btn:hover:not(:disabled) {background:#24314a}
+.btn.stop {color:var(--red);background:transparent}
+.btn.primary {background:#b9c8ff;color:#111b36;border-color:transparent}
+.btn.primary:hover {background:#d0daff}
+.batch {padding:15px 19px 13px;background:var(--panel);border:1px solid var(--line);border-radius:12px;margin-bottom:18px}
+.batch-top {display:flex;justify-content:space-between;align-items:center;gap:12px}
+.batch-name {display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.batch-name time,.batch-update {color:var(--muted);font-size:12px}
+.progress-number {display:flex;align-items:baseline;gap:7px;font-size:13px;color:var(--muted);margin:6px 0}
+.progress-number strong {color:var(--text);font-size:24px;line-height:1.2;letter-spacing:-.025em}
+.progress {height:6px;display:flex;border-radius:4px;overflow:hidden;background:#2a3549}
+.progress span {min-width:0}
+.progress .success {background:#7bd8b1}
+.progress .failed {background:#ed8f9f}
+.progress .stopped {background:#a1acc1}
+.legend {display:flex;gap:5px 17px;flex-wrap:wrap;margin-top:9px;color:var(--muted);font-size:12px}
+.legend > span {white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.legend b {color:var(--text)}
+.legend i,.indicator {width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.intake {border-top:1px solid var(--line);margin-top:10px;padding-top:8px;font-size:12px;color:var(--muted)}
+.intake summary {width:max-content;max-width:100%;color:var(--blue)}
+.intake p {margin-top:6px}
+.workspace {display:grid;grid-template-columns:minmax(0,1fr) 382px;align-items:start;gap:16px}
+.list,.detail {min-width:0;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.list-head {padding:15px 16px 0}
+.list-title {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:11px}
+.search {position:relative;display:block;width:236px;max-width:56%;color:var(--quiet)}
+.search::before {content:"";position:absolute;left:12px;top:10px;border:1.5px solid currentColor;width:9px;height:9px;border-radius:50%;pointer-events:none}
+.search::after {content:"";position:absolute;left:22px;top:20px;width:5px;height:1.5px;background:currentColor;transform:rotate(45deg);pointer-events:none}
+.search input {width:100%;border:1px solid #3b4b65;border-radius:8px;background:var(--bg);color:var(--text);padding:7px 9px 7px 33px}
+.search input::placeholder {color:var(--quiet)}
+.filters {display:flex;gap:4px 6px;flex-wrap:wrap;margin-bottom:11px}
+.filter {background:transparent;border:1px solid transparent;border-radius:7px;color:var(--muted);font-size:12px;padding:5px 8px;white-space:nowrap}
+.filter:hover {background:var(--raised);color:var(--text)}
+.filter[aria-pressed="true"] {color:#d9e2ff;background:#263656;border-color:#3d527f;font-weight:650}
+.filter .count {margin-left:3px;opacity:.92}
+table {width:100%;border-collapse:collapse;table-layout:fixed;text-align:left}
+thead {background:#192232;color:var(--muted);font-size:12px}
+th {font-weight:550;padding:8px}
+th:first-child,td:first-child {padding-left:16px}
+thead th:nth-child(1) {width:9%}
+thead th:nth-child(2) {width:31%}
+thead th:nth-child(3) {width:24%}
+thead th:nth-child(4) {width:19%}
+thead th:nth-child(5) {width:17%}
+td {padding:8px;border-top:1px solid #243044;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+tbody tr[data-line] {cursor:pointer}
+tr[data-line]:hover {background:#1a2537}
+tr[data-selected] {background:#1e2c48}
+tr[data-selected]:hover {background:#253657}
+td.row-number {color:var(--quiet);font-size:12px}
+.account-button {border:0;padding:1px 0;background:transparent;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;text-align:left;color:var(--text);font-weight:600}
+.account-button:hover {text-decoration:underline;text-underline-offset:3px}
+.account-button:focus-visible {outline-offset:1px}
+tr[data-selected] .account-button {color:#d6e0ff}
+.badge {display:inline-flex;align-items:center;gap:6px;border-radius:5px;padding:2px 7px;background:var(--tone-bg,#242e40);color:var(--tone,var(--grey));font-size:12px;font-weight:650;line-height:1.6;white-space:nowrap}
+.badge.subtle {background:transparent;padding:0;font-weight:550}
+.good {--tone:var(--green);--tone-bg:#173831;color:var(--green)}
+.live {--tone:var(--blue);--tone-bg:#243558;color:var(--blue)}
+.warn {--tone:var(--amber);--tone-bg:#42321f;color:var(--amber)}
+.bad {--tone:var(--red);--tone-bg:#402930;color:var(--red)}
+.neutral {color:var(--muted)}
+.cell-empty {color:var(--quiet)}
+.empty {padding:30px 16px;color:var(--muted);text-align:center;white-space:normal}
+.list-foot {border-top:1px solid var(--line);padding:8px 16px;color:var(--muted);font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:10px}
+.pager {display:flex;align-items:center;gap:8px}
+.icon-btn {padding:4px 8px;font-size:12px}
+.detail {position:sticky;top:12px;overflow:hidden;scroll-margin-top:10px}
+.detail-head {padding:15px 16px 12px;border-bottom:1px solid var(--line)}
+.detail-title {display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:5px}
+.detail-title .row-number {color:var(--muted);font-size:12px}
+.detail-email {font-size:16px;font-weight:650;overflow-wrap:anywhere;letter-spacing:-.012em}
+.detail-body {padding:12px 16px 14px}
+.notice {padding:10px 11px;background:var(--tone-bg,#1c273a);border-radius:8px;color:var(--tone,var(--grey))}
+.notice-row {display:flex;align-items:center;justify-content:space-between;gap:9px}
+.notice-row strong {font-size:14px}
+.notice p {font-size:12px;margin-top:3px}
+.notice .clock {font-size:20px;line-height:1;letter-spacing:-.03em;font-variant-numeric:tabular-nums;font-weight:720}
+.results {display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:11px 0 12px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.results dt {font-size:12px;color:var(--muted)}
+.results dd {margin:3px 0 0;font-weight:650;font-size:13px}
+.timeline {list-style:none;margin:8px 0 0;padding:0}
+.timeline li {display:grid;grid-template-columns:19px minmax(0,1fr) auto;column-gap:8px;position:relative;padding-bottom:9px}
+.timeline li::before {content:"";position:absolute;top:16px;bottom:0;left:7.5px;width:1px;background:#35425a}
+.timeline li:last-child {padding-bottom:0}
+.timeline li:last-child::before {display:none}
+.step-icon {width:16px;height:16px;margin-top:2px;position:relative;border:1px solid currentColor;border-radius:50%;color:var(--quiet)}
+.step-icon.done {color:var(--green);background:#173831}
+.step-icon.done::after {content:"";position:absolute;left:4px;top:2px;width:4px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(42deg)}
+.step-icon.wait {color:var(--amber);background:#42321f}
+.step-icon.now {color:var(--blue);background:#26385d}
+.step-icon.fault {color:var(--red);background:#402930}
+.step-icon.wait::after,.step-icon.now::after,.step-icon.fault::after {content:"";position:absolute;width:6px;height:6px;background:currentColor;border-radius:50%;top:4px;left:4px}
+.step-name {font-weight:650;font-size:13px}
+.substeps {list-style:none;margin:5px 0 2px;padding:0 0 0 9px;border-left:1px solid #455571;font-size:12px}
+.substep {display:flex;justify-content:space-between;gap:8px;padding:2px 0;color:var(--muted)}
+.substep b {font-weight:600;color:var(--blue)}
+.step-description {color:var(--muted);font-size:12px;margin-top:1px}
+.step-state {color:var(--muted);font-size:12px;white-space:nowrap;padding-top:1px}
+.step-state.done {color:var(--green)}
+.step-state.wait {color:var(--amber)}
+.step-state.now {color:var(--blue)}
+.step-state.fault {color:var(--red)}
+.detail details {margin-top:11px;padding-top:8px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.back-to-list {display:none}
+.detail details p {margin:5px 0;overflow-wrap:anywhere}
+dialog {color:var(--text);background:var(--panel);border:1px solid #3b4b65;border-radius:12px;padding:20px;max-width:min(420px,calc(100% - 32px))}
+dialog::backdrop {background:#070b14bf}
+dialog p {margin:8px 0 15px;color:var(--muted)}
+dialog .actions {justify-content:flex-end}
+@media(max-width:1100px) {
+  main,.top-inner {padding-left:24px;padding-right:24px}
+  .workspace {grid-template-columns:minmax(0,1fr) 345px;gap:12px}
+  thead th:nth-child(1) {width:10%}
+  thead th:nth-child(2) {width:30%}
+  .badge {padding-inline:4px}
+}
+@media(max-width:880px) {
+  .workspace {grid-template-columns:minmax(0,1fr)}
+  .detail {position:static}
+  .back-to-list {display:inline-flex;margin-top:9px}
+}
+@media(max-width:580px) {
+  .top-inner,main {padding-left:14px;padding-right:14px}
+  .top-inner {gap:14px;min-height:52px}
+  .top-current {height:52px;font-size:12px}
+  .brand {gap:7px;font-size:12px}
+  .brand-mark {width:26px;height:26px;font-size:15px}
+  .demo {font-size:11px}
+  main {padding-top:16px}
+  .heading {display:block}
+  .heading .actions {margin-top:12px}
+  h1 {font-size:25px}
+  .batch {padding:12px}
+  .batch-name {gap:6px}
+  .batch-update {font-size:11px}
+  .batch-update .zone {display:none}
+  .legend {gap:5px 10px}
+  .list-title {gap:8px}
+  .list-head {padding-inline:12px}
+  table,tbody {display:block}
+  thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  tbody tr {display:grid;grid-template-columns:38px minmax(0,1fr) minmax(0,1fr);border-top:1px solid var(--line);padding:6px 11px}
+  tbody td, tbody td:first-child {padding:3px 0;border:none}
+  tbody td:nth-child(2) {grid-column:span 2}
+  tbody td:nth-child(3) {grid-column:2}
+  tbody td:nth-child(5) {grid-column:2 / -1}
+  tbody td:nth-child(5)::before {content:"生图号池";font-size:11px;color:var(--quiet);margin-right:7px}
+  tbody td.empty {grid-column:1 / -1;padding:15px 0}
+  .icon-btn {min-height:34px}
+  .account-button {min-height:29px}
+  .filter {min-height:34px}
+}
+@media(prefers-reduced-motion:reduce) {* {scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="top-inner">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">K</span> KKAI 账号系统</div>
+    <span class="top-current" aria-current="page">批量登录</span>
+    <div class="demo"><strong>设计预览</strong><span>· 模拟数据</span></div>
+  </div>
+</header>
+<main>
+  <header class="heading">
+    <div><div class="breadcrumb">批量登录 / 生图项目</div><h1>生图批量登录</h1></div>
+    <div class="actions">
+      <button type="button" class="btn" id="export">导出结果</button>
+      <button type="button" class="btn stop" id="stop">停止继续提交</button>
+    </div>
+  </header>
+  <section class="batch" aria-labelledby="batch-title">
+    <div class="batch-top">
+      <div class="batch-name"><h2 id="batch-title">本批进度</h2><span class="badge live" id="batch-state"><i class="indicator" aria-hidden="true"></i>运行中</span></div>
+      <div class="batch-update">快照 <time datetime="2026-12-12T17:52:00+08:00">17:52:00</time><span class="zone"> · 北京时间</span></div>
+    </div>
+    <p class="progress-number"><strong id="processed"></strong> 已结束 / <span id="total"></span> 个账号</p>
+    <div class="progress" role="progressbar" aria-label="本批已结束的账号数" id="progress"></div>
+    <div class="legend" id="legend"></div>
+    <details class="intake"><summary>批量输入 · 820 行通过校验</summary><p>格式错误 0 行，重复 0 行。展开只显示校验摘要。</p></details>
+  </section>
+  <div class="workspace">
+    <section class="list" aria-labelledby="list-title">
+      <div class="list-head">
+        <div class="list-title">
+          <h2 id="list-title">账号列表</h2>
+          <label class="search"><input id="search" type="search" aria-label="搜索邮箱或行号" placeholder="搜索邮箱或行号"></label>
+        </div>
+        <div class="filters" role="group" aria-label="按当前状态筛选" id="filters"></div>
+      </div>
+      <table aria-label="本批账号">
+        <thead><tr><th scope="col">行号</th><th scope="col">账号</th><th scope="col">当前步骤</th><th scope="col">本次登录</th><th scope="col">生图号池</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="list-foot">
+        <span id="range" role="status"></span>
+        <div class="pager">
+          <button type="button" class="icon-btn" id="prev">上一页</button>
+          <span class="mono" id="page"></span>
+          <button type="button" class="icon-btn" id="next">下一页</button>
+        </div>
+      </div>
+    </section>
+    <aside class="detail" id="detail" aria-labelledby="detail-title"></aside>
+  </div>
+</main>
+<dialog id="stop-dialog" aria-labelledby="stop-title">
+  <form method="dialog">
+    <h2 id="stop-title">停止继续提交？</h2>
+    <p>只有尚未提交的账号会停止。本批已登记的任务会继续执行。</p>
+    <div class="actions"><button class="btn" value="cancel" autofocus>返回</button><button class="btn primary" value="stop">停止继续提交</button></div>
+  </form>
+</dialog>
+<script>
+'use strict';
+const get = id => document.getElementById(id);
+const samples = {
+  login: {group:'active', step:'网页登录中', tone:'live', result:'尚无结论', pool:'待核验', note:'正在进行第 1 次网页登录。', states:['done','now','later','later']},
+  retry: {group:'retry', step:'等待自动重试', tone:'warn', result:'尚无结论', pool:'待核验', note:'第 1 次遇到 Cloudflare 安全验证。<br>预计 17:52:38 自动重试。', states:['done','wait','later','later']},
+  verify: {group:'active', step:'生图验收中', tone:'live', result:'登录成功', pool:'验收中', note:'正在核对生图接入和可用额度。', states:['done','done','done','now']},
+  ready: {group:'success', step:'流程完成', tone:'good', result:'登录成功', pool:'可生图', poolTone:'good', note:'已通过生图验收，剩余 5 张。', states:['done','done','done','done']},
+  retired: {group:'failed', step:'已结束', tone:'bad', result:'登录失败', pool:'已废弃 · 已移出', poolTone:'bad', note:'同一任务两次遇到安全验证。账号凭据已清除，已移出生图号池。', states:['done','fault','skip','skip']},
+  quota: {group:'success', step:'流程完成', tone:'good', result:'登录成功', pool:'等待额度', poolTone:'warn', note:'已通过生图验收，剩余 0 张。预计次日 17:50 恢复额度。', states:['done','done','done','done']},
+  failed: {group:'failed', step:'流程中止', tone:'bad', result:'登录失败', pool:'待核验', note:'网页登录未成功。失败原因待核实。', states:['done','fault','skip','skip']},
+  checking: {group:'checking', step:'回执待核对', tone:'warn', result:'尚无结论', pool:'待核验', note:'原请求回执待确认，后台会继续查询。', states:['unknown','later','later','later']},
+  queued: {group:'queued', step:'等待提交', tone:'neutral', result:'尚无结论', pool:'—', note:'该账号尚未提交，等待登记。', states:['later','later','later','later']},
+  stopped: {group:'stopped', step:'已停止提交', tone:'neutral', result:'尚无结论', pool:'—', note:'本批已停止继续提交，该账号未登记。', states:['skip','skip','skip','skip']}
+};
+const groupLabels = {success:'接入完成',failed:'失败或废弃',stopped:'已停止',active:'进行中',retry:'等待重试',checking:'待核对',queued:'等待提交'};
+const groupColors = {success:'good',failed:'bad',stopped:'neutral',active:'live',retry:'warn',checking:'warn',queued:'neutral'};
+const lead = [
+  [37,'orchid.037','login'], [38,'lumen.038','retry'], [39,'maple.039','verify'],
+  [34,'cedar.034','ready'], [32,'moss.032','retired'], [35,'iris.035','quota'],
+  [33,'alder.033','failed'], [46,'willow.046','queued']
+];
+const reserved = new Set(lead.map(([line]) => line));
+const remaining = Array.from({length:820},(_,index) => index+1).filter(line => !reserved.has(line));
+const extras = Object.entries({retry:2,ready:68,quota:11,retired:5,failed:10,stopped:9,checking:1,queued:706})
+  .flatMap(([kind,count]) => Array(count).fill(kind));
+const records = lead.concat(remaining.map((line,index) => [line,'image.'+String(line).padStart(3,'0'),extras[index]]))
+  .map(([line,name,kind]) => ({line,email:name+'@example.com',kind}));
+let chosen = 38, filter = 'all', page = 0;
+const pageSize = 8;
+const countFormat = new Intl.NumberFormat('zh-CN');
+const steps = ['登记入队','网页登录','交付生图','生图验收'];
+const stageLabels = {done:'已完成',now:'进行中',wait:'等待重试',fault:'失败',unknown:'待确认',later:'待开始',skip:'未执行'};
+
+function badge(label,tone='neutral',subtle=false) {
+  return '<span class="badge '+tone+(subtle?' subtle':'')+'">'+label+'</span>';
+}
+
+function showDetail(record) {
+  const container = get('detail');
+  if (!record) {
+    container.innerHTML = '<div class="detail-head"><h2 id="detail-title">账号详情</h2></div><p class="empty">选择一个账号查看登录进度。</p>';
+    return;
+  }
+  const sample = samples[record.kind];
+  const {step,tone,result,pool,poolTone,note,states} = sample;
+  const retry = record.kind === 'retry';
+  const retired = record.kind === 'retired';
+  const status = retired ? '账号已废弃' : step;
+  const descriptions = [
+    states[0] === 'done' ? '请求已登记，等待调度已结束。' : '',
+    retry ? '17:51:38 · 安全验证中断第 1 次登录' : retired ? '17:49:12 · 第 1 次安全验证<br>17:50:19 · 第 2 次安全验证' :
+      states[1] === 'done' ? '网页登录已完成。' : states[1] === 'now' ? '第 1 次尝试' : '',
+    states[2] === 'done' ? '生图端已确认接收。' : '',
+    poolTone === 'good' ? '额度 5 张 · 当前可生图' : record.kind === 'quota' ? '额度 0 张 · 等待额度重置' : ''
+  ];
+  const stamps = retry ? ['17:51:23','','',''] : [];
+  const timeline = steps.map((name,index) => {
+    const state = states[index];
+    const description = descriptions[index];
+    const stamp = stamps[index];
+    const substeps = index === 1 && record.kind === 'login' ?
+      '<div class="substeps" aria-label="网页登录步骤">'+
+      '<div class="substep"><span>启动浏览器</span><span>已完成</span></div>'+
+      '<div class="substep"><span>提交登录资料</span><span>已完成</span></div>'+
+      '<div class="substep"><span>等待授权确认</span><b>进行中</b></div></div>' : '';
+    return '<li><span aria-hidden="true" class="step-icon '+state+'"></span><div><div class="step-name">'+name+'</div>'+
+      (stamp || description ? '<div class="step-description">'+(stamp ? '<time>'+stamp+'</time> · ' : '')+description+'</div>' : '')+substeps+
+      '</div><span class="step-state '+state+'">'+stageLabels[state]+'</span></li>';
+  }).join('');
+  container.innerHTML = '<div class="detail-head"><div class="detail-title"><h2 id="detail-title" tabindex="-1">账号详情</h2>'+
+    '<span class="row-number">第 '+record.line+' 行</span></div><p class="detail-email">'+record.email+'</p></div>'+
+    '<div class="detail-body"><div class="notice '+tone+'"><div class="notice-row"><strong>'+status+'</strong>'+
+    (retry ? '<span class="clock" aria-label="快照中距离重试还有 38 秒">00:38</span>' : '')+'</div><p>'+note+'</p></div>'+
+    '<dl class="results"><div><dt>本次登录</dt><dd class="'+(result==='登录成功'?'good':result==='登录失败'?'bad':'neutral')+'">'+result+
+    '</dd></div><div><dt>生图号池</dt><dd class="'+(poolTone||'neutral')+'">'+pool+'</dd></div></dl>'+
+    '<h3>流程时间线</h3><ol class="timeline">'+timeline+'</ol>'+
+    '<details><summary>技术信息</summary><p>演示任务 demo-image-'+String(record.line).padStart(3,'0')+'</p><p>快照时间 17:52:00（北京时间）</p></details>'+
+    '<button class="icon-btn back-to-list" type="button">返回账号列表</button></div>';
+}
+
+function groupCounts() {
+  const counts = {success:0,failed:0,stopped:0,active:0,retry:0,checking:0,queued:0};
+  for (const row of records) counts[samples[row.kind].group]++;
+  return counts;
+}
+
+function updateList() {
+  const query = get('search').value.trim().toLowerCase().replace(/^#/, '');
+  const matches = records.filter(row => (filter === 'all' || samples[row.kind].group === filter) &&
+    (!query || (/^\d+$/.test(query) ? String(row.line) === query : row.email.includes(query))));
+  const pages = Math.max(1,Math.ceil(matches.length/pageSize));
+  page = Math.min(page,pages-1);
+  const offset = page*pageSize;
+  get('rows').innerHTML = matches.slice(offset,offset+pageSize).map(row => {
+    const sample = samples[row.kind];
+    const resultTone = sample.result==='登录成功' ? 'good' : sample.result==='登录失败' ? 'bad' : 'neutral';
+    let stepTone = sample.tone;
+    if (['ready','quota'].includes(row.kind)) stepTone = 'neutral';
+    return '<tr data-line="'+row.line+'"'+(chosen===row.line?' data-selected':'')+'>'+
+      '<td class="row-number">#'+String(row.line).padStart(3,'0')+'</td>'+
+      '<td><button type="button" class="account-button" title="'+row.email+'" aria-pressed="'+(row.line===chosen)+'" aria-controls="detail">'+row.email+'</button></td>'+
+      '<td>'+badge(sample.step,stepTone)+'</td>'+
+      '<td>'+badge(sample.result,resultTone,true)+'</td>'+
+      '<td>'+badge(sample.pool,sample.poolTone || 'neutral',true)+'</td></tr>';
+  }).join('') || '<tr><td class="empty" colspan="5">没有符合条件的账号。可更换关键词或筛选。</td></tr>';
+  get('range').textContent = matches.length ? '显示 '+(offset+1)+'–'+Math.min(offset+pageSize,matches.length)+'，共 '+matches.length+' 个' : '0 个账号';
+  get('page').textContent = (page+1)+' / '+pages;
+  get('prev').disabled = page===0;
+  get('next').disabled = page===pages-1;
+}
+
+function updateSummary() {
+  const counts = groupCounts();
+  const finished = counts.success+counts.failed+counts.stopped;
+  get('processed').textContent = countFormat.format(finished);
+  get('total').textContent = countFormat.format(records.length);
+  const progress = get('progress');
+  progress.setAttribute('aria-valuenow',finished);
+  progress.setAttribute('aria-valuemin',0);
+  progress.setAttribute('aria-valuemax',records.length);
+  progress.setAttribute('aria-valuetext',finished+' 个已结束，共 '+records.length+' 个账号');
+  progress.innerHTML = ['success','failed','stopped'].map(group =>
+    '<span class="'+group+'" style="flex-basis:'+counts[group]*100/records.length+'%"></span>').join('');
+  get('legend').innerHTML = Object.entries(groupLabels).map(([group,label]) =>
+    '<span><i class="'+groupColors[group]+'" aria-hidden="true"></i>'+label+' <b class="count">'+counts[group]+'</b></span>').join('');
+  const filterLabels = {all:'全部',active:'进行中',retry:'等待重试',success:'接入完成',failed:'失败或废弃',checking:'待核对',queued:'等待提交',stopped:'已停止'};
+  get('filters').innerHTML = Object.entries(filterLabels).map(([group,label]) =>
+    '<button type="button" class="filter" data-filter="'+group+'" aria-pressed="'+(filter===group)+'">'+label+
+    ' <span class="count">'+(group==='all'?records.length:counts[group])+'</span></button>').join('');
+}
+
+get('filters').addEventListener('click',event => {
+  const button = event.target.closest('button[data-filter]');
+  if (!button) return;
+  filter = button.dataset.filter;
+  page = 0;
+  for (const item of get('filters').querySelectorAll('button')) item.setAttribute('aria-pressed',item===button);
+  updateList();
+});
+get('rows').addEventListener('click',event => {
+  const row = event.target.closest('tr[data-line]');
+  if (!row) return;
+  chosen = Number(row.dataset.line);
+  for (const item of get('rows').querySelectorAll('tr[data-line]')) {
+    item.toggleAttribute('data-selected',item===row);
+    item.querySelector('button').setAttribute('aria-pressed',item===row);
+  }
+  showDetail(records.find(record => record.line===chosen));
+  if (matchMedia('(max-width:880px)').matches) {
+    get('detail').scrollIntoView({block:'start'});
+    get('detail-title').focus({preventScroll:true});
+  }
+});
+get('detail').addEventListener('click',event => {
+  if (!event.target.closest('.back-to-list')) return;
+  const target = get('rows').querySelector('tr[data-selected] button') || get('search');
+  target.focus();
+  target.scrollIntoView({block:'center'});
+});
+get('search').addEventListener('input',() => {page=0;updateList()});
+get('prev').addEventListener('click',() => {page--;updateList()});
+get('next').addEventListener('click',() => {page++;updateList()});
+get('export').addEventListener('click',() => {
+  const lines = records.map(row => {
+    const {step,result,pool} = samples[row.kind];
+    return [row.line,row.email,step,result,pool].join(',');
+  });
+  const url = URL.createObjectURL(new Blob(['\uFEFF'+['行号,账号,当前步骤,本次登录,生图号池',...lines].join('\r\n')],{type:'text/csv;charset=utf-8'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = '生图批量登录-模拟结果.csv';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url),1000);
+});
+const dialog = get('stop-dialog');
+get('stop').addEventListener('click',() => dialog.showModal());
+dialog.addEventListener('close',() => {
+  if (dialog.returnValue!=='stop') return;
+  for (const row of records) if (row.kind==='queued') row.kind='stopped';
+  get('stop').disabled = true;
+  get('batch-state').textContent = '已停止继续提交';
+  get('batch-state').className = 'badge neutral';
+  updateSummary();
+  updateList();
+  showDetail(records.find(record => record.line===chosen));
+});
+updateSummary();
+updateList();
+showDetail(records.find(record => record.line===chosen));
+</script>
+</body>
+</html>
