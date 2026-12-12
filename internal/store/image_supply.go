@@ -256,7 +256,18 @@ func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, fai
 		return err
 	}
 	request := "image-login:" + task.OperationID
-	if task.Phase == "login" && task.DesiredState == "active" && attempts > 0 && !failure.Retryable && isDiscardedLoginFailure(code, stage, failure.HTTPStatus) {
+	loginAttempt := task.Phase == "login" && task.DesiredState == "active" && attempts > 0
+	rejected := !failure.Retryable && isDiscardedLoginFailure(code, stage, failure.HTTPStatus)
+	var repeatedChallenge bool
+	if loginAttempt && task.EnrollmentSource == ImageSourceDirect && attempts >= 2 && stage == "challenge" && code == "cloudflare_challenge" {
+		// Count recorded failures for this operation. Claims and interrupted logins have no such event.
+		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*)>=2 FROM account_lifecycle_events
+ WHERE account_id=? AND source='image_login_failure' AND status='challenge' AND code='cloudflare_challenge'
+ AND dedupe_key GLOB ?`, task.AccountID, "image-login-failure:"+task.OperationID+":*").Scan(&repeatedChallenge); err != nil {
+			return err
+		}
+	}
+	if loginAttempt && (rejected || repeatedChallenge) {
 		var currentVersion int64
 		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM login_attempts WHERE account_id=? AND status='success'`, task.AccountID).Scan(&currentVersion); err != nil {
 			return err
@@ -264,7 +275,10 @@ func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, fai
 		if currentVersion != task.SourceVersion {
 			return ErrImageStale
 		}
-		const reason = "网页登录验证失败，账号已废弃"
+		reason := "网页登录验证失败，账号已废弃"
+		if repeatedChallenge {
+			reason = "生图网页登录两次遇到安全验证，账号已废弃"
+		}
 		if err = recordLifecycleEventTx(ctx, tx, LifecycleEvent{AccountID: task.AccountID, Email: email,
 			Source: "login_discarded", Status: Sub2PolicyDiscarded, Code: code, HTTPStatus: failure.HTTPStatus,
 			Reason: reason, DedupeKey: request}); err != nil {
@@ -273,8 +287,10 @@ func (s *Store) RecordImageLoginFailure(ctx context.Context, task ImageTask, fai
 		if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET last_reason=? WHERE id=?`, code, task.ID); err != nil {
 			return err
 		}
-		if err = authorizeFrozenCleanupTx(ctx, tx, request); err != nil {
-			return err
+		if rejected {
+			if err = authorizeFrozenCleanupTx(ctx, tx, request); err != nil {
+				return err
+			}
 		}
 		if err = finalizeTerminalUnavailableTx(ctx, tx, task.AccountID, reason, 0, Sub2PolicyDiscarded); err != nil {
 			return err

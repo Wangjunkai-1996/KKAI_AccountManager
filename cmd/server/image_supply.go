@@ -296,12 +296,19 @@ func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, c
 	}
 	state, reason, next := confirmationFailure(failure, task.Attempts)
 	cancel()
-	if state == store.PlanRequiresAction || task.Attempts >= 2 {
+	directChallenge := task.EnrollmentSource == store.ImageSourceDirect && code == login.LoginErrorCloudflareChallenge && info.Stage == login.LoginStageChallenge
+	if state == store.PlanRequiresAction || task.Attempts >= 2 && !directChallenge {
 		s.settle(task, "review_required", reason, 0)
 		return
 	}
 	delay := time.Minute
-	if next != nil {
+	if task.EnrollmentSource == store.ImageSourceDirect && reason == "challenge" {
+		delay = max(delay, recoveryRetryAfterDuration(classifyRecoveryLoginError(failure).RetryAfterSeconds))
+		var upstream interface{ RetryAfterDuration() time.Duration }
+		if errors.As(failure, &upstream) {
+			delay = max(delay, upstream.RetryAfterDuration())
+		}
+	} else if next != nil {
 		delay = time.Until(*next)
 	}
 	s.settle(task, "retry_wait", reason, delay)

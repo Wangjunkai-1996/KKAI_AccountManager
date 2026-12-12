@@ -145,6 +145,93 @@ func claimBatchWork(t *testing.T, s *imageSupplyService, lane string) store.Imag
 	return *task
 }
 
+type imageChallengeWithRetryAfter struct {
+	error
+	delay time.Duration
+}
+
+func (e imageChallengeWithRetryAfter) Unwrap() error                     { return e.error }
+func (e imageChallengeWithRetryAfter) RetryAfterDuration() time.Duration { return e.delay }
+
+func TestImageDirectChallengeRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		delay   time.Duration
+	}{
+		{"default", login.ErrCloudflareChallenge, time.Minute},
+		{"retry_after", imageChallengeWithRetryAfter{login.ErrCloudflareChallenge, 2*time.Minute + 500*time.Millisecond}, 2*time.Minute + 500*time.Millisecond},
+		{"classified_retry_after", &recoveryOperationError{Code: "challenge", RetryAfterSeconds: 90}, 90 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var accountID int64
+			s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				result := imageRemotePoint{Target: "image-test"}
+				if r.Method == http.MethodPut {
+					cmd := decodeBatchTargetCommand(t, r)
+					result.Row = &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: accountID, OperationID: cmd.OperationID,
+						AcceptedRevision: cmd.Revision, ActiveRevision: cmd.Revision, DesiredState: cmd.Desired,
+						State: "removed", Permanent: true, TerminalBlocked: true}
+				}
+				_ = json.NewEncoder(w).Encode(result)
+			}))
+			accepted := batchAdmit(t, h)
+			accountID = accepted.AccountID
+			s.login = func(context.Context, string, string, string, string, string) (*login.WebImageCredentials, error) {
+				return nil, tc.failure
+			}
+			task := claimBatchWork(t, s, "login")
+			start := time.Now().Truncate(time.Millisecond)
+			s.executeLogin(task)
+			end := time.Now()
+			waiting := batchQueryReceipt(t, h, imageTestKey)
+			if waiting.TaskState != "retry_wait" || waiting.TaskReason == nil || *waiting.TaskReason != "challenge" ||
+				waiting.NextRetryAt == nil || waiting.NextRetryAt.Before(start.Add(tc.delay)) || waiting.NextRetryAt.After(end.Add(tc.delay)) {
+				t.Fatalf("want %s retry delay, got %+v", tc.delay, waiting)
+			}
+			if next, err := s.store.ClaimImageTask(s.ctx, "login"); next != nil || err != nil {
+				t.Fatalf("task ran before retry deadline: %+v %v", next, err)
+			}
+			if tc.name != "default" {
+				return
+			}
+			// Advance through the existing retry action without waiting for the deadline.
+			_, _, err := s.store.ApplyImageSupplyAction(s.ctx, store.ImageSupplyAction{
+				RequestKey: "fixture-early-retry", Action: "retry", AccountID: accountID,
+				ExpectedRevision: waiting.ControlRevision, ExpectedSourceVersion: 0,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := claimBatchWork(t, s, "login")
+			if retry.ID != task.ID || retry.Attempts != 1 {
+				t.Fatalf("want the same task after one attempt, got %+v", retry)
+			}
+			s.executeLogin(retry)
+			if result := batchQueryReceipt(t, h, imageTestKey); result.TaskState != "canceled" || result.NextRetryAt != nil {
+				t.Fatalf("second challenge should stop login retries, got %+v", result)
+			}
+			account, err := s.store.GetAccountByID(s.ctx, accountID)
+			if err != nil || account.Sub2Policy != store.Sub2PolicyDiscarded {
+				t.Fatalf("account should be discarded, got %+v %v", account, err)
+			}
+			removal := claimBatchWork(t, s, "control")
+			if removal.AccountID != accountID || removal.DesiredState != "removed" || !removal.Permanent {
+				t.Fatalf("expected permanent pool removal, got %+v", removal)
+			}
+			s.executeControl(removal)
+			result, err := s.store.GetImageOperationHistory(s.ctx, removal.OperationID)
+			if err != nil || result == nil || result.OperationOutcome != "removed" {
+				t.Fatalf("pool did not confirm removal: %+v %v", result, err)
+			}
+			list, err := s.store.ListImageSupplyAccounts(s.ctx, store.ImageSupplyFilter{View: "bindings"})
+			if err != nil || list.Total != 0 {
+				t.Fatalf("removed account is still in the pool: %+v %v", list, err)
+			}
+		})
+	}
+}
+
 type batchTargetCommand struct {
 	OperationID string            `json:"operation_id"`
 	Revision    int64             `json:"managed_revision"`
