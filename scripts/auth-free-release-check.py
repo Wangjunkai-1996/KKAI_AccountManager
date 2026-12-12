@@ -163,13 +163,19 @@ def check(port, hashes):
         denied = json.loads(fetch(port, path, False, payload={}))
         require(denied.get('code') == 'admin_auth_required', 'missing image login administrator boundary')
     request_key = 'image-login-' + str(uuid.uuid4())
-    queried = json.loads(fetch(port, query_path, payload={'request_keys': [request_key]}))
-    fields(queried, {'success', 'as_of', 'items'})
-    require(queried['success'] is True and isinstance(queried['as_of'], str) and
-            queried['items'] == [{'request_key': request_key, 'found': False, 'receipt': None}],
-            'invalid image login query result')
-    invalid = json.loads(fetch(port, query_path, payload={'request_keys': []}, expected=400))
-    require(invalid.get('code') == 'invalid_request', 'invalid image login query accepted')
+    plain = {'request_keys': [request_key]}
+    for payload in (plain, {**plain, 'timeline_request_key': request_key}):
+        queried = json.loads(fetch(port, query_path, payload=payload))
+        fields(queried, {'success', 'as_of', 'items', 'progress_version'})
+        require(type(queried['progress_version']) is int and queried['progress_version'] == 1,
+                'invalid image login progress version')
+        require(queried['success'] is True and isinstance(queried['as_of'], str) and
+                queried['items'] == [{'request_key': request_key, 'found': False, 'receipt': None}],
+                'invalid image login query result')
+    foreign_key = 'image-login-' + str(uuid.uuid4())
+    for payload in ({'request_keys': []}, {**plain, 'timeline_request_key': foreign_key}):
+        invalid = json.loads(fetch(port, query_path, payload=payload, expected=400))
+        require(invalid.get('code') == 'invalid_request', 'invalid image login query accepted')
     supply = json.loads(fetch(port, '/api/image-supply/accounts?view=bindings&page_size=1'))
     fields(supply, {'overview', 'rows', 'total', 'page', 'page_size', 'as_of'})
     overview = supply['overview']

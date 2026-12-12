@@ -49,6 +49,8 @@ class FreeReleaseCheckTests(unittest.TestCase):
         item = dict.fromkeys(check.ITEM)
         item.update(id=4, account_id=1, disposition='accepted', state='queued')
         requests = []
+        progress_version = 1
+        queries = []
 
         def mock_fetch(port, path, authenticated=True, *, payload=None, expected=None):
             self.assertEqual(port, 28082)
@@ -61,12 +63,16 @@ class FreeReleaseCheckTests(unittest.TestCase):
                 return path.encode()
             if path == check.IMAGE_LOGIN + '/query':
                 keys = payload['request_keys']
-                if keys:
+                detail = payload.get('timeline_request_key')
+                if keys and (detail is None or detail in keys):
                     self.assertIsNone(expected)
                     self.assertRegex(keys[0], r'^image-login-[0-9a-f-]{36}$')
-                    result = {'success': True, 'as_of': 'now', 'items': [dict(request_key=keys[0], found=False, receipt=None)]}
+                    queries.append('plain' if detail is None else 'detail')
+                    result = {'success': True, 'as_of': 'now', 'progress_version': progress_version,
+                              'items': [dict(request_key=keys[0], found=False, receipt=None)]}
                 else:
                     self.assertEqual(expected, 400)
+                    queries.append('empty' if not keys else 'foreign')
                     result = {'code': 'invalid_request'}
             elif path.startswith('/api/free-accounts?'):
                 result = self.page([] if 'view=candidates' in path else [row])
@@ -82,10 +88,15 @@ class FreeReleaseCheckTests(unittest.TestCase):
         hashes = {key: hashlib.sha256(key.encode()).hexdigest() for key in check.ASSETS}
         with patch.object(check, 'fetch', mock_fetch):
             result = check.check(28082, hashes)
+            self.assertEqual(queries, ['plain', 'detail', 'empty', 'foreign'])
             self.assertEqual(result['counts']['free']['available'], 1)
             self.assertEqual(result['image_pool']['free_covered_direct_image'], 1)
             self.assertNotIn('synthetic@example.test', json.dumps(result))
             self.assertNotIn(batch['id'], json.dumps(result))
+            for progress_version in (True, 2):
+                with self.assertRaisesRegex(check.CheckFailed, 'invalid image login progress version'):
+                    check.check(28082, hashes)
+            progress_version = 1
             with self.assertRaisesRegex(check.CheckFailed, 'static digest mismatch'):
                 check.check(28082, hashes | {'/': '0' * 64})
             event['diagnostic']['access_token'] = 'fixture'
