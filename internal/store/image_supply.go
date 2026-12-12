@@ -948,10 +948,11 @@ const successfulImagesSQL = `COALESCE(json_extract(remote_json,'$.successful_ima
  (SELECT COUNT(*) FROM json_each(remote_json,'$.recent_usage')
   WHERE json_extract(value,'$.seq')>0 AND json_extract(value,'$.outcome')='success'))`
 
-// Match Account.IsOfficialUnavailable after the image removal has completed.
-const retiredImageSupplySQL = `(state='removed' AND EXISTS (
+// Exclude completed permanent removals and older terminal records from the pool.
+const retiredImageSupplySQL = `(state='removed' AND (permanent=1 OR EXISTS (
  SELECT 1 FROM accounts WHERE id=auth_account_id
- AND (status IN ('deleted','deactivated','deleted_or_deactivated') OR sub2_policy='official_unavailable')))`
+ AND (status IN ('deleted','deactivated','deleted_or_deactivated','discarded')
+      OR sub2_policy IN ('official_unavailable','discarded')))))`
 
 func imageDispatchBlockReason(reason string) string {
 	switch reason {
@@ -984,7 +985,7 @@ func (b imageBinding) effectiveActiveRemote(source string, accountID int64) bool
 		r.CredentialRevision == b.CredentialRevision && !r.TerminalBlocked
 }
 
-// Pool counts exclude removed official terminal accounts. Lifetime generation totals
+// Pool counts exclude completed permanent removals. Lifetime generation totals
 // retain their history. Free coverage uses the Free account list's availability.
 func imageSupplyOverview(ctx context.Context, tx *sql.Tx, cfg imageConfig, asOf time.Time) (*ImageSupplyOverview, error) {
 	result := &ImageSupplyOverview{}

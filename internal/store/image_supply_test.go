@@ -760,13 +760,12 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 	exec("UPDATE login_attempts SET access_token_expires_at=?", time.Now().Add(time.Hour).Unix())
 	exec("UPDATE accounts SET password_cipher=X'' WHERE id=?", missing)
 	var retired []int64
-	for _, status := range []string{"deleted", "deactivated", "deleted_or_deactivated", "active"} {
-		a := imageSupplyOAuth(t, s, status+"@retired.test", "free", "fixture-at", "fixture-rt")
-		policy := "unknown"
-		if status == "active" {
-			policy = "official_unavailable"
-		}
-		exec("UPDATE accounts SET status=?,sub2_policy=? WHERE id=?", status, policy, a.ID)
+	for _, tc := range []struct{ status, policy string }{
+		{"deleted", "unknown"}, {"deactivated", "unknown"}, {"deleted_or_deactivated", "unknown"},
+		{"active", "official_unavailable"}, {"discarded", "unknown"}, {"active", "discarded"},
+	} {
+		a := imageSupplyOAuth(t, s, tc.status+"-"+tc.policy+"@retired.test", "free", "fixture-at", "fixture-rt")
+		exec("UPDATE accounts SET status=?,sub2_policy=? WHERE id=?", tc.status, tc.policy, a.ID)
 		retired = append(retired, a.ID)
 	}
 	if err := s.ConfigureImageSupply(ctx, "auth", "image"); err != nil {
@@ -789,7 +788,7 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 	exec(`UPDATE image_bindings SET remote_json=json_set(remote_json,'$.recent_usage',json('[{"seq":1,"outcome":"success"},{"seq":2,"outcome":"failure","charge":"used"}]')) WHERE auth_account_id=?`, waiting)
 	exec(`UPDATE image_bindings SET remote_json=json_set(remote_json,'$.last_used_at','2026-11-29T12:00:00Z','$.quota_total',35) WHERE auth_account_id=?`, outside)
 	exec(`UPDATE image_bindings SET remote_json=json_set(remote_json,'$.last_used_at','2026-11-29T12:00:00.1Z','$.quota_total',5) WHERE auth_account_id=?`, waiting)
-	// Officially unavailable accounts disappear only after removal completes.
+	// Terminal accounts disappear only after removal completes.
 	// Their lifetime output remains included, including legacy bindings without
 	// permanent/terminal flags and direct-image accounts.
 	for i, id := range retired {
@@ -802,7 +801,7 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
  VALUES('other','image',?,'ready','{"quota_remaining":1000,"successful_images_total":100}',1)`, ready)
 	want := ImageSupplyOverview{FreeAvailable: 7, FreeReady: 2, FreeReadyAuthFree: 2, FreeCovered: 3, FreeCoveredAuthFree: 3, BindingsAuthFree: 5, FreeBoundOther: 1, FreeUnbound: 4, Backfill: 1,
 		FirstFree: 1, Unknown: 1, NeedsCredentials: 1, Bindings: 5, Ready: 2, QuotaRemaining: 45, QuotaMax: 30,
-		QuotaTotal: 35, QuotaTotalUnknown: 1, GeneratedImages: 129}
+		QuotaTotal: 35, QuotaTotalUnknown: 1, GeneratedImages: 157}
 	for _, tc := range []struct {
 		sort   string
 		page   int
@@ -852,5 +851,11 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 		if err != nil || list.Total != 1 || len(list.Rows) != 1 || list.Overview.Bindings != want.Bindings+1 {
 			t.Fatalf("unfinished removal %q hidden: %+v, %v", state, list, err)
 		}
+	}
+	exec("UPDATE image_bindings SET permanent=1 WHERE auth_account_id=9999")
+	list, err := s.ListImageSupplyAccounts(ctx, ImageSupplyFilter{Q: "9999"})
+	if err != nil || list.Total != 0 || len(list.Rows) != 0 || list.Overview == nil ||
+		list.Overview.Bindings != want.Bindings || list.Overview.GeneratedImages != want.GeneratedImages {
+		t.Fatalf("permanent removal without account: %+v, %v", list, err)
 	}
 }
