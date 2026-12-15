@@ -463,6 +463,8 @@ func (s *imageSupplyService) reconcile() {
 		for _, row := range rows {
 			if err = s.store.ReconcileImageAccount(ctx, s.client.target, row); err != nil {
 				if errors.Is(err, store.ErrImageStale) || errors.Is(err, store.ErrImageConflict) {
+					reason := store.ImageReconcileConflictReason(err)
+					log.Printf("生图供应同步未完成 stage=account code=reconcile_conflict reason=%s", reason)
 					s.storageError(s.store.SetImageSupplyStatus(ctx, "reconcile_conflict", nil))
 				} else {
 					s.storageError(err)

@@ -369,8 +369,9 @@ func TestImageOperationHistoryRejectsContradictoryCurrentReceipt(t *testing.T) {
 	row := ImageRemoteAccount{SourceInstance: "auth", AccountID: account.ID, OperationID: control.OperationID,
 		DesiredState: "active", State: "ready", AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision,
 		CredentialRevision: 1, WebUserID: strptr("fixture-user"), WorkspaceID: strptr("fixture-workspace"), PlanType: strptr("team"), QuotaRemaining: &quota}
-	if err := s.ReconcileImageAccount(ctx, "image", row); !errors.Is(err, ErrImageConflict) {
-		t.Fatalf("paid ready receipt accepted: %v", err)
+	if err := s.ReconcileImageAccount(ctx, "image", row); !errors.Is(err, ErrImageConflict) ||
+		ImageReconcileConflictReason(err) != "installed_state_invalid" {
+		t.Fatalf("paid ready receipt accepted or misclassified: %v (%q)", err, ImageReconcileConflictReason(err))
 	}
 	row.PlanType = strptr("free")
 	quota = 0

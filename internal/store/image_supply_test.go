@@ -230,16 +230,28 @@ func TestImageSupplyRejectsStaleLoginAndRemoteRevision(t *testing.T) {
 	if history.QuotaTotal != nil || len(history.CycleSuccessRanges) != 0 || len(history.RecentUsage) != 2 || !history.LastUsedAt.Equal(used) {
 		t.Fatalf("legacy cycle changed attempt history: %+v", history)
 	}
+	if err = s2.ReconcileImageAccount(ctx2, "wrong-image", remote); !errors.Is(err, ErrImageConflict) ||
+		ImageReconcileConflictReason(err) != "configuration_mismatch" {
+		t.Fatalf("wrong target accepted or misclassified: %v (%q)", err, ImageReconcileConflictReason(err))
+	}
+	wrongUser := remote
+	wrongUser.WebUserID = strptr("wrong-user")
+	if err = s2.ReconcileImageAccount(ctx2, "image", wrongUser); !errors.Is(err, ErrImageConflict) ||
+		ImageReconcileConflictReason(err) != "web_user_mismatch" {
+		t.Fatalf("wrong user accepted or misclassified: %v (%q)", err, ImageReconcileConflictReason(err))
+	}
 	remote.CredentialRevision = 0
-	if err = s2.ReconcileImageAccount(ctx2, "image", remote); !errors.Is(err, ErrImageStale) {
-		t.Fatalf("old remote credential revision error=%v", err)
+	if err = s2.ReconcileImageAccount(ctx2, "image", remote); !errors.Is(err, ErrImageStale) ||
+		ImageReconcileConflictReason(err) != "revision_regressed" {
+		t.Fatalf("old revision accepted or misclassified: %v (%q)", err, ImageReconcileConflictReason(err))
 	}
 	remote.AcceptedRevision++
 	remote.ActiveRevision++
 	remote.CredentialRevision = 2
 	remote.OperationID = "00000000-0000-4000-8000-000000000001"
-	if err = s2.ReconcileImageAccount(ctx2, "image", remote); !errors.Is(err, ErrImageConflict) {
-		t.Fatalf("unowned higher remote revision error=%v", err)
+	if err = s2.ReconcileImageAccount(ctx2, "image", remote); !errors.Is(err, ErrImageConflict) ||
+		ImageReconcileConflictReason(err) != "receipt_missing" {
+		t.Fatalf("unowned revision accepted or misclassified: %v (%q)", err, ImageReconcileConflictReason(err))
 	}
 }
 

@@ -46,6 +46,7 @@
         upstream_401: '生图授权已失效', token_revoked: '生图授权已撤销', invalid_grant: '生图授权已失效',
         upstream_429: '上游请求限流', upstream_timeout: '上游请求超时', upstream_5xx: '上游服务暂不可用',
         invalid_client: '生图授权配置待检查', target_instance_mismatch: '生图服务实例待核对',
+        reconcile_conflict: '生图回执与本地记录不一致，自动接入已暂停',
         integration_error: '生图连接配置待检查', pending_validation: '等待生图服务确认',
         password_rejected: '请更新登录资料', totp_rejected: '请更新 TOTP 资料', credentials_rejected: '登录资料被拒绝',
         verification_code_rejected: '需要核对验证码', unknown_error: '原因待核实'
@@ -77,11 +78,13 @@
         ? new Date(value).toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short'}) : '暂无记录';
     const diagnosticClock = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23'});
     const refreshClock = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', timeStyle: 'medium', hourCycle: 'h23'});
+    const syncMaxAge = 180000;
     const diagnosticTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? diagnosticClock.format(new Date(value)) : '';
     let settings, settingsFresh = false, settingsSaving = false, settingsRead, listRead, listFresh = false;
     let opening = false, sending = false, page = 1, pages = 1, timer, countdownTimer, searchTimer, lastHash = location.hash;
     let pending = null;
     let overview = null, showUnbound = false, listSort = '';
+    let displayedRows = [], displayedUsageCurrent = false;
     let lastListRefresh = '', lastListAsOf = '', listEmpty = false, listSearch = '';
 
     function snapshot(row, action) {
@@ -181,6 +184,13 @@
         for (const button of document.querySelectorAll('[data-image-supply-action]')) button.disabled = !button.imageActionAvailable();
     }
 
+    function usageSnapshotCurrent() {
+        if ((!listFresh && !listRead) || !settingsFresh || !settings?.configured || settings.worker_paused || settings.sync_error ||
+            typeof settings.last_reconciled_at !== 'string') return false;
+        const syncedAt = Date.parse(settings.last_reconciled_at);
+        return Date.now() - syncedAt <= syncMaxAge && Date.parse(lastListAsOf) >= syncedAt;
+    }
+
     function showSettings() {
         const labels = [];
         if (!settings) labels.push('生图供应设置暂不可用');
@@ -189,13 +199,14 @@
             if (settings.paused_reason) labels.push((own(reasons, settings.paused_reason) && reasons[settings.paused_reason]) || '自动生图接入暂停，等待核对');
             const syncAt = diagnosticTime(settings.last_reconciled_at);
             labels.push('生图服务最近完整同步 · ' + (syncAt || '尚未完成同步'));
-            if (syncAt && Date.now() - Date.parse(settings.last_reconciled_at) > 180000) labels.push('供应状态可能过期');
+            if (syncAt && Date.now() - Date.parse(settings.last_reconciled_at) > syncMaxAge) labels.push('供应状态可能过期');
         }
         if (!settingsFresh && settings) labels.push('设置可能过期');
         ui.Settings.textContent = labels.join(' · ');
         if (listFresh) showListNotice();
         if (overview) drawOverview(overview);
-        controls();
+        if (displayedUsageCurrent !== usageSnapshotCurrent()) renderRows(displayedRows);
+        else controls();
     }
 
     function settingsValid(data) {
@@ -495,11 +506,16 @@
     }
 
     function renderRows(rows) {
+        displayedRows = rows;
+        displayedUsageCurrent = usageSnapshotCurrent();
         const previous = quota.capture(ui.Rows);
         const items = rows.map(row => {
             const status = statusLabel(row);
             const canDispatch = status === states.ready;
-            return quota.renderRow(row, {details: accountContent(row, formatDate, () => listFresh, status, canDispatch), status, canDispatch});
+            return quota.renderRow(row, {
+                details: accountContent(row, formatDate, () => listFresh, status, canDispatch),
+                status, canDispatch, usageStale: !displayedUsageCurrent || row.image_supply?.stale === true
+            });
         });
         ui.Rows.replaceChildren(...items);
         quota.restore(ui.Rows, previous);
@@ -512,7 +528,7 @@
             if (settings?.configured === false) empty = '生图服务尚未配置。';
             else empty = listSearch ? '没有符合条件的账号。' : '暂无供应账号。';
         }
-        ui.ListNotice.textContent = empty + '清单更新时间 ' + lastListAsOf;
+        ui.ListNotice.textContent = empty + '清单更新时间 ' + formatDate(lastListAsOf);
     }
 
     async function loadList() {
@@ -543,7 +559,7 @@
             }
             drawOverview(data.overview);
             lastListRefresh = refreshClock.format(new Date());
-            lastListAsOf = formatDate(data.as_of);
+            lastListAsOf = data.as_of;
             listEmpty = !data.rows.length;
             listSearch = query.get('q');
             listFresh = true;
@@ -554,14 +570,15 @@
             if (listRead === read && isOpen()) {
                 listFresh = false;
                 ui.ListNotice.textContent = '清单读取失败，请刷新后重试。' +
-                    (lastListAsOf ? '已显示清单可能过期 · 清单更新时间 ' + lastListAsOf : '');
+                    (lastListRefresh ? '已显示清单可能过期 · 清单更新时间 ' + formatDate(lastListAsOf) : '');
                 controls();
             }
         } finally {
             clearTimeout(deadline);
             if (listRead === read) {
                 listRead = null;
-                showRefreshStatus();
+                if (!listFresh && displayedUsageCurrent) renderRows(displayedRows);
+                else showRefreshStatus();
             }
         }
     }

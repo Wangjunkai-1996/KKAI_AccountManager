@@ -73,6 +73,19 @@ test('blocked rows show the prior balance while no unspent slot is presented as 
     }
 });
 
+test('recent usage keeps the recorded timestamp and marks the display when synchronization is pending', () => {
+    const lastUsedAt = '2026-11-29T12:05:00Z';
+    const recentUsage = (usageStale, last_used_at) => window.imageSupplyQuota.renderRow({
+        account_id: 5, image_supply: {last_used_at}
+    }, {usageStale, canDispatch: false}).byClass('qs-time')[0];
+    const cached = recentUsage(true, lastUsedAt);
+    assert.match(cached.text, /20:05.*待同步/);
+    assert.match(cached.title, /20:05:00/);
+    assert.doesNotMatch(recentUsage(false, lastUsedAt).text, /待同步/);
+    assert.match(recentUsage(true).text, /使用记录待同步/);
+    assert.match(recentUsage(false).text, /暂无使用记录/);
+});
+
 test('each confirmed quota unit keeps its position and the history of its own cycle', () => {
     const row = render({quota_total: 5, quota_remaining: 3, quota_reset_at: reset, recent_usage: recent, cycle_success_ranges: [[1, 1]]});
     const slots = row.byClass('qs-unit');

@@ -1770,6 +1770,23 @@ func imageAuthInvalid(ob *ImageObservation, webUser string) bool {
 	}
 }
 
+type imageReconcileError struct {
+	cause  error
+	reason string
+}
+
+func (e *imageReconcileError) Error() string { return e.cause.Error() }
+func (e *imageReconcileError) Unwrap() error { return e.cause }
+
+// ImageReconcileConflictReason reports a fixed diagnostic code without row data.
+func ImageReconcileConflictReason(err error) string {
+	var conflict *imageReconcileError
+	if errors.As(err, &conflict) {
+		return conflict.reason
+	}
+	return ""
+}
+
 func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row ImageRemoteAccount) error {
 	if row.AccountID <= 0 || row.ActiveRevision < 0 || row.ActiveRevision > row.AcceptedRevision || row.CredentialRevision < 0 {
 		return ErrImageInvalid
@@ -1784,14 +1801,14 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 		return err
 	}
 	if cfg.Target != target || cfg.Source != row.SourceInstance || !cfg.Configured {
-		return ErrImageConflict
+		return &imageReconcileError{ErrImageConflict, "configuration_mismatch"}
 	}
 	b, err := imageBindingFor(ctx, tx, cfg, row.AccountID)
 	if err != nil || b.ID == 0 {
 		return err
 	}
 	if row.AcceptedRevision < b.AcceptedRevision || row.ActiveRevision < b.ActiveRevision || row.CredentialRevision < b.CredentialRevision {
-		return ErrImageStale
+		return &imageReconcileError{ErrImageStale, "revision_regressed"}
 	}
 	var receiptID, receiptCreated int64
 	var receiptState, receiptResult string
@@ -1802,13 +1819,13 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 		return err
 	}
 	if receiptID == 0 {
-		return ErrImageConflict
+		return &imageReconcileError{ErrImageConflict, "receipt_missing"}
 	}
 	webUser := b.WebUserID
 	if row.WebUserID != nil {
 		observedUser := strings.TrimSpace(*row.WebUserID)
 		if observedUser == "" || webUser != "" && strings.TrimSpace(webUser) != observedUser {
-			return ErrImageConflict
+			return &imageReconcileError{ErrImageConflict, "web_user_mismatch"}
 		}
 	}
 	installed := !row.TerminalBlocked && row.DesiredState == "active" && row.ActiveRevision == row.AcceptedRevision &&
@@ -1821,7 +1838,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 			authInvalid := row.State == "reauth_required" && row.WebUserID != nil && activeObservation && imageAuthInvalid(ob, *row.WebUserID)
 			if b.EnrollmentSource != ImageSourceDirect || !quotaWait && !authInvalid || row.QuotaRemaining != nil && !row.quotaUnverified() ||
 				b.TerminalBlocked || !imageInstalledProfile(b, row) {
-				return ErrImageConflict
+				return &imageReconcileError{ErrImageConflict, "installed_state_invalid"}
 			}
 			switch receiptState {
 			case "queued", "running", "retry_wait":
@@ -1832,12 +1849,12 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 					}
 					return tx.Commit()
 				}
-				return ErrImageConflict
+				return &imageReconcileError{ErrImageConflict, "pending_receipt_mismatch"}
 			case "done":
 				if !b.effectiveActiveRemote(cfg.Source, row.AccountID) || b.Remote.OperationID != row.OperationID ||
 					b.WebUserID == "" || b.Remote.WebUserID == nil || strings.TrimSpace(*b.Remote.WebUserID) != strings.TrimSpace(b.WebUserID) ||
 					b.Remote.WorkspaceID == nil || b.Remote.PlanType == nil || !imageInstalledProfile(b, b.Remote) {
-					return ErrImageConflict
+					return &imageReconcileError{ErrImageConflict, "cached_profile_mismatch"}
 				}
 				var result imageOperationResult
 				if err := json.Unmarshal([]byte(receiptResult), &result); err != nil {
@@ -1845,17 +1862,17 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 				}
 				if result.Outcome != "installed" || result.AcceptedRevision != b.AcceptedRevision ||
 					result.ActiveRevision != b.ActiveRevision || result.CredentialRevision <= 0 || result.CredentialRevision > b.CredentialRevision {
-					return ErrImageConflict
+					return &imageReconcileError{ErrImageConflict, "saved_receipt_mismatch"}
 				}
 				if b.Permanent {
 					// Let permanent removal deliver after its point read without writing the old active receipt.
 					if b.DesiredState == "removed" && row.AcceptedRevision < b.ManagedRevision {
 						return nil
 					}
-					return ErrImageConflict
+					return &imageReconcileError{ErrImageConflict, "permanent_binding"}
 				}
 			default:
-				return ErrImageConflict
+				return &imageReconcileError{ErrImageConflict, "unexpected_receipt_state"}
 			}
 		}
 		webUser = strings.TrimSpace(*row.WebUserID)

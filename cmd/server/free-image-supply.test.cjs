@@ -73,9 +73,10 @@ document.getElementById('imageSupplySearch').value = '';
 // Exercise the page controller through its rendered actions. Slot rendering has its own tests.
 window.imageSupplyQuota = {
     capture() {}, restore() {}, updateCountdowns() {},
-    renderRow(row, {details}) {
+    renderRow(row, {details, usageStale}) {
         const item = document.createElement('section');
         item.dataset.imageSupplyId = String(row.account_id);
+        item.usageStale = usageStale;
         item.append(...details);
         return item;
     }
@@ -133,6 +134,7 @@ window.adminFetch = async (url, options = {}) => {
 
 const context = {
     document, window, location, AbortController, AbortSignal, URLSearchParams, Event: class { constructor(type) { this.type = type; } },
+    Date: class extends Date { static now() { return Date.parse('2026-11-29T12:32:00Z'); } },
     crypto: webcrypto, console, sessionStorage: {getItem: key => storage.get(key) || null,
         setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)},
     confirmAction: async () => true,
@@ -293,6 +295,52 @@ async function main() {
     assert.match(supply('Settings').textContent, /生图服务最近完整同步 · 尚未完成同步/);
     await showRows([]);
     assert.match(supply('ListNotice').textContent, /暂无供应账号.*清单更新时间/);
+
+    const originalSettings = settings;
+    const originalListAsOf = listAsOf;
+    const usageIsStale = () => supply('Rows').children[0].usageStale;
+    settings = {...settings, enabled: true, paused_reason: 'reconcile_conflict', last_reconciled_at: '2026-11-29T12:30:00Z'};
+    const [current, stale] = await showRows([row, {...diagnostics({stale: true}), account_id: 8}]);
+    assert.match(supply('Settings').textContent, /生图回执与本地记录不一致，自动接入已暂停/);
+    assert.equal(current.usageStale, false);
+    assert.equal(stale.usageStale, true);
+
+    settings = {...settings, worker_paused: true};
+    await showRows([row]);
+    assert.equal(usageIsStale(), true);
+    settings = {...settings, worker_paused: false, sync_error: 'deadline_exceeded'};
+    await showRows([row]);
+    assert.equal(usageIsStale(), true);
+
+    // When the list arrives before recovered settings, update the rows as soon as settings arrive.
+    let finishUsageSettings;
+    settings = {...settings, sync_error: ''};
+    settingsGate = new Promise(resolve => { finishUsageSettings = resolve; });
+    await showRows([row]);
+    assert.equal(usageIsStale(), true);
+    finishUsageSettings(); await tick();
+    assert.equal(usageIsStale(), false);
+    settingsGate = undefined;
+
+    failList = true;
+    await showRows([row]);
+    assert.equal(usageIsStale(), true);
+    failList = false;
+    await showRows([row]);
+    assert.equal(usageIsStale(), false);
+    failSettings = true;
+    await showRows([row]);
+    assert.equal(usageIsStale(), true);
+    failSettings = false;
+
+    listAsOf = '2026-11-29T12:29:59Z';
+    await showRows([row]);
+    assert.equal(usageIsStale(), true, 'the list predates the reported reconciliation');
+    settings = {...settings, last_reconciled_at: '2026-11-29T12:28:59Z'};
+    await showRows([row]);
+    assert.equal(usageIsStale(), true, 'the most recent successful reconciliation is over three minutes old');
+    settings = originalSettings;
+    listAsOf = originalListAsOf;
 
     listRows = Array.from({length: 101}, (_, index) => ({...row, account_id: index + 1}));
     await showRows(listRows);

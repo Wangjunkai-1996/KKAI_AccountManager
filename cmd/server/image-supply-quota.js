@@ -87,7 +87,7 @@
         return parts.join(' · ');
     }
 
-    function renderRow(row, {expanded = false, details = [], status = '', canDispatch = true} = {}) {
+    function renderRow(row, {expanded = false, details = [], status = '', canDispatch = true, usageStale = false} = {}) {
         const supply = row.image_supply || {};
         const total = validCount(supply.quota_total) ? supply.quota_total : null;
         const remaining = validCount(supply.quota_remaining) ? supply.quota_remaining : null;
@@ -166,9 +166,12 @@
         if (row.image_supply) meter.append(el('small', 'qs-gap', Number.isFinite(quotaAt) ? '额度核验 ' + fullDate.format(quotaAt) : '额度核验时间未知'));
         if (visibleUnits > 0 || total !== null) meter.append(rail);
 
-        const when = el('div', 'qs-time', Number.isFinite(usedAt) ? clock.format(usedAt) : '—');
-        when.append(el('small', '', Number.isFinite(usedAt) ? day.format(usedAt) : '暂无使用记录'));
-        if (Number.isFinite(usedAt)) when.title = '北京时间 ' + fullDate.format(usedAt);
+        const hasUsageTime = Number.isFinite(usedAt);
+        const when = el('div', 'qs-time', hasUsageTime ? clock.format(usedAt) : '—');
+        if (hasUsageTime) {
+            when.append(el('small', '', day.format(usedAt) + (usageStale ? ' · 待同步' : '')));
+            when.title = '北京时间 ' + fullDate.format(usedAt);
+        } else when.append(el('small', '', usageStale ? '使用记录待同步' : '暂无使用记录'));
         const detail = el('div', 'qs-detail');
         detail.id = 'quota-detail-' + row.account_id;
         detail.setAttribute('role', 'region');
