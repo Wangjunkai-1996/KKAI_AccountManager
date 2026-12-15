@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -245,6 +246,148 @@ func TestWrongKeyCannotOpenExistingDatabase(t *testing.T) {
 	}
 	if _, err := Open(dbPath, wrongKey); err == nil {
 		t.Fatal("database opened with a different encryption key")
+	}
+}
+
+func TestWrongKeyLeavesDatabaseUnchanged(t *testing.T) {
+	s, dir := testStore(t)
+	dbPath, keyPath := filepath.Join(dir, "accounts.db"), filepath.Join(dir, "secret.key")
+	if _, err := s.db.Exec(`DROP INDEX sub2_imports_state_updated;
+		INSERT INTO accounts(id,email,password_cipher,plan_type,last_success_at,created_at,updated_at)
+			VALUES(1,'legacy@example.test',X'01','plus',2,1,2);
+		INSERT INTO login_attempts(account_id,status,started_at,finished_at) VALUES(1,'success',1,2);
+		PRAGMA journal_mode=DELETE;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertState := func(db *sql.DB, wantMode string, wantIndex int, wantSource sql.NullString) {
+		t.Helper()
+		var mode string
+		var index int
+		var source sql.NullString
+		if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name='sub2_imports_state_updated'`).Scan(&index); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(`SELECT observation_source FROM login_attempts WHERE account_id=1`).Scan(&source); err != nil {
+			t.Fatal(err)
+		}
+		if mode != wantMode || index != wantIndex || source != wantSource {
+			t.Fatalf("journal mode=%q index count=%d observation source=%+v, want %q, %d, %+v", mode, index, source, wantMode, wantIndex, wantSource)
+		}
+	}
+	wrongKey := filepath.Join(dir, "wrong.key")
+	if err := os.WriteFile(wrongKey, []byte(strings.Repeat("x", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dbPath, wrongKey); err == nil || !strings.Contains(err.Error(), "key does not match") {
+		t.Fatalf("open with wrong key: %v", err)
+	}
+	probe, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = probe.Close() })
+	assertState(probe, "delete", 0, sql.NullString{})
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dbPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	assertState(reopened.db, "wal", 1, sql.NullString{String: "legacy_oauth_login", Valid: true})
+}
+
+func TestOpenWithMissingEncryptionMarker(t *testing.T) {
+	for _, tc := range []struct{ name, prepare string }{
+		{"new_database", ""},
+		{"no_table", `DROP TABLE store_meta`},
+		{"no_marker", `DELETE FROM store_meta WHERE key='encryption_check'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath, keyPath := filepath.Join(dir, "accounts.db"), filepath.Join(dir, "secret.key")
+			ctx := context.Background()
+			fixture := Credentials{Email: "legacy@example.test", Password: "fixture-legacy-password"}
+			if tc.prepare != "" {
+				s, err := Open(dbPath, keyPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = s.Close() })
+				if _, err := s.UpsertCredentials(ctx, fixture); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.db.Exec(tc.prepare); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				s, err := Open(dbPath, keyPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = s.Close() })
+				var sealed []byte
+				if err := s.db.QueryRow(`SELECT value_cipher FROM store_meta WHERE key='encryption_check'`).Scan(&sealed); err != nil {
+					t.Fatal(err)
+				}
+				if marker, err := s.open(sealed); err != nil || marker != encryptionCheckMarker {
+					t.Fatalf("could not decrypt the initialized key check: %v", err)
+				}
+				if tc.prepare != "" {
+					if got, err := s.GetCredentials(ctx, fixture.Email); err != nil || got.Password != fixture.Password {
+						t.Fatalf("could not read the legacy credential with the original key: %v", err)
+					}
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenRejectsUnreadableEncryptionMarker(t *testing.T) {
+	for _, tc := range []struct{ name, prepare, wantErr string }{
+		{"bad_ciphertext", `UPDATE store_meta SET value_cipher=X'00' WHERE key='encryption_check'`, "key does not match"},
+		{"bad_column", `ALTER TABLE store_meta RENAME COLUMN value_cipher TO damaged_cipher`, "read encryption key check"},
+		{"not_a_table", `DROP TABLE store_meta; CREATE VIEW store_meta AS SELECT '' AS key, X'' AS value_cipher`, "invalid encryption key check table"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := testStore(t)
+			if _, err := s.db.Exec(`DROP INDEX sub2_imports_state_updated; ` + tc.prepare); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			dbPath, keyPath := filepath.Join(dir, "accounts.db"), filepath.Join(dir, "secret.key")
+			if _, err := Open(dbPath, keyPath); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("could not verify rejection of unreadable key check: %v", err)
+			}
+			probe, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer probe.Close()
+			var indexCount int
+			if err := probe.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name='sub2_imports_state_updated'`).Scan(&indexCount); err != nil {
+				t.Fatal(err)
+			}
+			if indexCount != 0 {
+				t.Fatalf("startup changed indexes before rejecting the invalid key check")
+			}
+		})
 	}
 }
 

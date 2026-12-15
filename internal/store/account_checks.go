@@ -780,7 +780,12 @@ func (s *Store) ListAccountCheckSummaries(ctx context.Context, destinations ...s
 	if len(destinations) > 0 {
 		destination = strings.TrimSpace(destinations[0])
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.status,a.sub2_policy NOT IN ('free_local','official_unavailable','discarded') AND a.status NOT IN ('deleted','deactivated','deleted_or_deactivated','discarded') AND EXISTS(SELECT 1 FROM sub2_imports i WHERE i.account_id=a.id AND i.state='imported' AND i.sub2_account_id>0 AND (?='' OR i.destination_key=?)) FROM accounts a`, destination, destination)
+	rows, err := tx.QueryContext(ctx, `SELECT a.id, a.status,
+		a.sub2_policy NOT IN ('free_local','official_unavailable','discarded')
+		AND a.status NOT IN ('deleted','deactivated','deleted_or_deactivated','discarded')
+		AND a.id IN (SELECT i.account_id FROM sub2_imports i
+			WHERE i.state='imported' AND i.sub2_account_id>0 AND (?='' OR i.destination_key=?))
+		FROM accounts a`, destination, destination)
 	if err != nil {
 		return nil, err
 	}

@@ -251,10 +251,9 @@ let historyBatchStats = null;
 let historyBatchSummary = '';
 let batchImportProgress = null;
 let historyLoadError = '';
+let historyHasSnapshot = false;
 let historySub2Configured = true;
 let historyImportsAvailable = true;
-let historySub2Statuses = new Map();
-let historyLifecycleEvents = new Map();
 let historyChecks = new Map();
 let historyRecoveries = new Map();
 let historyDeliveries = new Map();
@@ -321,7 +320,7 @@ document.addEventListener('auth-tab-changed', event => {
     if (event.detail.name !== 'history') closeHistoryDetails();
     if (event.detail.name !== 'history') closeHistoryRecoveryPopover();
 });
-const historyImports = new Map();
+let historyImports = new Map();
 // Refresh tokens obtained from a history re-login live only for this page
 // session.  The history API intentionally remains redacted.
 const historyRefreshTokens = new Map();
@@ -776,7 +775,7 @@ function canRetryLogin(account) {
 }
 
 async function loadHistory() {
-    if (viewingFreeAccounts()) return;
+    if (adminSessionExpired || viewingFreeAccounts()) return;
     if (historyLoading) {
         historyRefreshRequested = true;
         return historyLoadPromise;
@@ -787,7 +786,7 @@ async function loadHistory() {
             do {
                 historyRefreshRequested = false;
                 await loadHistorySnapshot();
-            } while (historyRefreshRequested && !viewingFreeAccounts());
+            } while (historyRefreshRequested && !adminSessionExpired && !viewingFreeAccounts());
         } finally {
             historyLoading = false;
             historyLoadPromise = null;
@@ -801,48 +800,56 @@ async function loadHistory() {
 }
 
 async function loadHistorySnapshot() {
-    historyLoadError = '';
     historySearchInput.disabled = true;
     refreshHistoryBtn.disabled = true;
-    historyRefreshStatus.textContent = '正在加载…';
     renderHistory();
     try {
         const response = await adminFetch('/api/history', { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(15000) });
-        const payload = await response.json().catch(() => ({}));
-        if (viewingFreeAccounts()) return;
-        if (!response.ok) throw new Error(payload.message || `历史请求失败（HTTP ${response.status}）`);
+        const payload = await response.json().catch(() => null);
+        if (adminSessionExpired || viewingFreeAccounts()) return;
+        if (!response.ok) {
+            const message = typeof payload?.message === 'string' ? payload.message : '';
+            throw new Error(message || `历史请求失败（HTTP ${response.status}）`);
+        }
+        const importRows = payload?.imports ?? [];
+        if (payload?.success !== true || !Array.isArray(payload.data) ||
+            payload.data.some(row => !Number.isSafeInteger(row?.id) || row.id <= 0) ||
+            !Array.isArray(importRows) || importRows.some(item => !item || typeof item !== 'object')) {
+            throw new Error('账号历史响应格式无效');
+        }
+
+        const statuses = normalizeSub2Statuses(payload.sub2_statuses);
+        const lifecycleEvents = payload.lifecycle_events || {};
+        const rows = payload.data.map(row => normalizeHistoryAccount({
+            ...row, lifecycle_events: lifecycleEvents[row.id] || row.lifecycle_events
+        }, statuses.get(String(row.id))));
+        const imports = new Map();
+        for (const item of importRows) {
+            const accountID = String(item.account_id ?? item.accountId ?? '');
+            if (accountID) imports.set(accountID, item);
+        }
+        const checks = new Map(Object.entries(payload.checks || {}));
+        const recoveries = new Map(Object.entries(payload.recoveries || {}));
+        const deliveries = new Map(Object.entries(payload.deliveries || {}));
+        const rechecks = new Map(Object.entries(payload.rechecks || {}));
+        const repairs = new Map(Object.entries(payload.repairs || {}));
+
+        historyAccounts = rows;
+        historyImports = imports;
+        historyChecks = checks;
+        historyRecoveries = recoveries;
+        historyDeliveries = deliveries;
+        historyRechecks = rechecks;
+        historyRepairs = repairs;
+        oldestDueDeliveryMS = Number.isFinite(payload.oldest_due_delivery_wait_ms) ? payload.oldest_due_delivery_wait_ms : 0;
         historySub2Configured = payload.sub2_configured !== false;
+        historyImportsAvailable = payload.imports_available !== false;
+        historyHasSnapshot = true;
+        historyLoadError = '';
         if (typeof payload.sub2_configured === 'boolean') {
             autoDeliveryConfigured = payload.sub2_configured;
             renderAutoDeliverySetting();
         }
-        historyImportsAvailable = payload.imports_available !== false;
-        historySub2Statuses = normalizeSub2Statuses(payload.sub2_statuses ?? payload.sub2Statuses
-            ?? payload.data?.sub2_statuses ?? payload.data?.sub2Statuses);
-        historyLifecycleEvents = new Map(Object.entries(payload.lifecycle_events || payload.lifecycleEvents || {})
-            .map(([id, events]) => [String(id), normalizeLifecycleEvents(events)]));
-        historyChecks = new Map(Object.entries(payload.checks || {}));
-        historyRecoveries = new Map(Object.entries(payload.recoveries || {}));
-        historyDeliveries = new Map(Object.entries(payload.deliveries || {}));
-        oldestDueDeliveryMS = Number.isFinite(payload.oldest_due_delivery_wait_ms) ? payload.oldest_due_delivery_wait_ms : 0;
-        historyRechecks = new Map(Object.entries(payload.rechecks || {}));
-        historyRepairs = new Map(Object.entries(payload.repairs || {}));
-        const candidate = Array.isArray(payload) ? payload
-            : (Array.isArray(payload.accounts) ? payload.accounts
-                : (Array.isArray(payload.history) ? payload.history
-                    : (Array.isArray(payload.data) ? payload.data : (payload.data && Array.isArray(payload.data.accounts) ? payload.data.accounts : []))));
-        const rows = candidate;
-        historyImports.clear();
-        const importRows = Array.isArray(payload.imports) ? payload.imports
-            : (payload.data && Array.isArray(payload.data.imports) ? payload.data.imports : []);
-        importRows.forEach(item => {
-            const accountID = String(item.account_id ?? item.accountId ?? '');
-            if (accountID) historyImports.set(accountID, item);
-        });
-        historyAccounts = rows.map(row => {
-            const id = String(row?.id ?? row?.account_id ?? '');
-            return normalizeHistoryAccount({ ...row, lifecycle_events: historyLifecycleEvents.get(id) || row?.lifecycle_events }, historySub2Statuses.get(id));
-        }).filter(account => account.id !== '');
         for (const account of historyAccounts) {
             if (terminalHistoryAccount(account)) historyRefreshTokens.delete(account.id);
             account.refreshToken = historyRefreshTokens.get(account.id) || '';
@@ -866,10 +873,12 @@ async function loadHistorySnapshot() {
         });
         renderHistory();
         await syncLoginDeliveries();
-        document.dispatchEvent(new CustomEvent('auth-history-changed', { detail: { history: payload } }));
+        if (!adminSessionExpired && !viewingFreeAccounts()) {
+            document.dispatchEvent(new CustomEvent('auth-history-changed', { detail: { history: payload } }));
+        }
     } catch (error) {
+        if (adminSessionExpired || viewingFreeAccounts()) return;
         historyLoadError = error.message || '历史加载失败';
-        historyRefreshStatus.textContent = historyLoadError;
     }
 }
 
@@ -1815,7 +1824,7 @@ function scheduleHistoryRecoveryClose() {
 }
 
 function openHistoryRecoveryPopover(id, trigger) {
-    if (!historyRecoveryPopover) return;
+    if (!historyRecoveryPopover || historyLoadError) return;
     clearTimeout(historyRecoveryPopoverTimer);
     if (historyRecoveryPopoverID === String(id)) return;
     const account = historyAccounts.find(item => item.id === String(id));
@@ -1978,7 +1987,7 @@ function recentCostHasAmount(stats) {
 }
 
 async function loadHistoryCosts(pageAccounts) {
-    if (viewingFreeAccounts() || !historySub2Configured) return;
+    if (adminSessionExpired || viewingFreeAccounts() || !historySub2Configured) return;
     const requested = [], waiting = new Set();
     for (const account of pageAccounts.slice(0, 100)) {
         if (sub2AutomationBlock(account)) continue;
@@ -2000,6 +2009,7 @@ async function loadHistoryCosts(pageAccounts) {
                 if (!response.ok || payload.success !== true || !payload.stats || typeof payload.stats !== 'object') throw new Error('usage_unavailable');
                 stats = payload.stats;
             } catch (_) { /* Keep the last verified amount when a read fails. */ }
+            if (adminSessionExpired) return;
             for (const item of requested) {
                 const current = historyAccounts.find(account => account.id === item.id);
                 if (!current || historyRecentCostKey(current) !== item.key || historyRecentCostInflight.get(item.id)?.promise !== promise) continue;
@@ -2029,15 +2039,26 @@ function renderHistoryCost(account, detail = false) {
     const known = recentCostHasAmount(stats);
     const amount = !known ? '—' : stats.total_cost > 0 && stats.total_cost < 0.01 ? '<$0.01'
         : `$${stats.total_cost.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-    const state = !historySub2Configured ? 'Sub2 未配置' : sub2AutomationBlock(account) ? '关联不可用' : !stats ? '加载中' : !known ? '待核对' : stats.stale ? '上次数据' : '';
+    const loading = !detail || historyRecentCostInflight.get(account.id)?.key === historyRecentCostKey(account);
+    const state = !historySub2Configured ? 'Sub2 未配置' : sub2AutomationBlock(account) ? '关联不可用' : !stats ? (loading ? '加载中' : '待核对') : !known ? '待核对' : stats.stale ? '上次数据' : '';
     const note = 'Sub2 账号统计费用（USD），近 90 天；按 Sub2 保留的用量记录统计，不是官方账单';
     const time = stats?.checked_at ? `同步 ${formatHistoryTime(stats.checked_at)}` : '';
     if (detail) {
         const counts = known && Number.isSafeInteger(stats.total_requests) && Number.isSafeInteger(stats.total_tokens)
             ? `<br>${stats.total_requests.toLocaleString('en-US')} 次请求 · ${stats.total_tokens.toLocaleString('en-US')} Token` : '';
-        return `<div class="history-detail-stat">近90天账号费用<br><strong>${escapeHTML(amount)}${state ? ` · ${escapeHTML(state)}` : ''}</strong>${time ? `<br>${time}` : ''}${counts}<br><span class="hint">${escapeHTML(note)}</span></div>`;
+        return `近90天账号费用<br><strong>${escapeHTML(amount)}${state ? ` · ${escapeHTML(state)}` : ''}</strong>${time ? `<br>${time}` : ''}${counts}<br><span class="hint">${escapeHTML(note)}</span>`;
     }
     return `<span class="history-cost-summary${state ? ' is-pending' : ''}" title="${escapeHTML(note)}${time ? ` · ${time}` : ''}">近90天 ${escapeHTML(amount)}${state ? ` <span>${escapeHTML(state)}</span>` : ''}</span>`;
+}
+
+function syncOpenHistoryCost() {
+    if (adminSessionExpired || historyDetail.hidden || !historyDetailID) return;
+    const card = historyDetailBody.querySelector('[data-history-detail-cost]');
+    const account = historyAccounts.find(item => item.id === historyDetailID);
+    if (!card || !account) return;
+    // Update the current card from its binding-scoped cache. The rest of the dialog owns focus and revealed values.
+    const markup = renderHistoryCost(account, true);
+    if (card.innerHTML !== markup) card.innerHTML = markup;
 }
 
 function discardedHistoryAccount(account) {
@@ -2222,7 +2243,7 @@ async function resolveGroupConflict(task, action, trigger = null) {
         confirmLabel: '确认修正'
     })) return;
     const requestKey = String(diagnostic.taskID);
-    if (historyGroupActionRequests.has(requestKey)) return;
+    if (historyActionsLocked() || historyGroupActionRequests.has(requestKey)) return;
     historyGroupActionRequests.add(requestKey);
     if (trigger) trigger.disabled = true;
     renderHistory();
@@ -2799,7 +2820,7 @@ function historyImportStateName(state) {
 }
 
 function historyActionsLocked() {
-    return historyLoading || historyBatchRunning || processing || Boolean(historyLoadError);
+    return adminSessionExpired || historyLoading || historyBatchRunning || processing || Boolean(historyLoadError);
 }
 
 function updateHistoryControls(visibleAccounts, pageAccounts) {
@@ -2813,8 +2834,8 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
     const importCount = selected.filter(canImportToSub2).length;
     const checkCandidates = (selected.length ? selected : visibleAccounts).filter(canCheckHistoryAccount).length;
     const locked = historyActionsLocked();
-    historySelectAll.checked = !historyLoadError && pageAccounts.length > 0 && selectedOnPage === pageAccounts.length;
-    historySelectAll.indeterminate = !historyLoadError && selectedOnPage > 0 && selectedOnPage < pageAccounts.length;
+    historySelectAll.checked = pageAccounts.length > 0 && selectedOnPage === pageAccounts.length;
+    historySelectAll.indeterminate = selectedOnPage > 0 && selectedOnPage < pageAccounts.length;
     historySelectAll.disabled = locked || pageAccounts.length === 0;
     historyClearSelectionBtn.disabled = locked || selected.length === 0;
     historyBatchReloginBtn.disabled = locked || reloginCount === 0;
@@ -2863,6 +2884,7 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
 }
 
 function renderHistory() {
+    syncOpenHistoryCost();
     renderHistoryPlanFilter();
     renderHistoryAttention();
     const focused = document.activeElement;
@@ -2872,7 +2894,7 @@ function renderHistory() {
     const openDetails = Array.from(historyGrid.querySelectorAll?.('details[open][data-history-details]') || [], node => node.dataset.historyDetails);
     const visibleAccounts = getFilteredHistoryAccounts();
     const common = historyStatusFilter.value === 'common';
-    if (common && historySelectedIDs.size) {
+    if (!historyLoadError && common && historySelectedIDs.size) {
         for (const account of historyAccounts) {
             if (!commonHistoryAccount(account)) historySelectedIDs.delete(account.id);
         }
@@ -2887,17 +2909,17 @@ function renderHistory() {
     const pageAccounts = getHistoryPageAccounts(visibleAccounts);
     const query = historySearchInput.value.trim().toLowerCase();
     const filtered = query || historyStatusFilter.value !== 'all' || historyPlanFilter.value !== 'all';
-    historyRefreshStatus.textContent = historyLoadError
-        ? historyLoadError
-        : historyLoading ? '正在加载…' : (filtered
+    historyRefreshStatus.textContent = historyLoading ? '正在加载…' : historyLoadError
+        ? (historyHasSnapshot ? `${historyLoadError}（上次记录，待刷新）` : historyLoadError)
+        : (filtered
             ? `匹配 ${visibleAccounts.length} / 共 ${historyAccounts.length} 个账号`
             : `共 ${historyAccounts.length} 个账号`);
     if (!historyLoadError && !historyLoading && oldestDueDeliveryMS > 0) {
         historyRefreshStatus.textContent += ` · 到期交付最长等待 ${formatDuration(oldestDueDeliveryMS / 1000)}`;
     }
     updateHistoryControls(visibleAccounts, pageAccounts);
-    if (historyLoadError) {
-        closeHistoryRecoveryPopover();
+    if (historyLoadError) closeHistoryRecoveryPopover();
+    if (historyLoadError && !historyHasSnapshot) {
         historyGrid.innerHTML = `<div class="empty-state"><div class="empty-icon">⚠️</div><p>${escapeHTML(historyLoadError)}</p></div>`;
         return;
     }
@@ -2986,7 +3008,7 @@ function renderHistory() {
                 <div class="history-row-workflow"><span class="history-row-label">交付 / 恢复</span><span class="history-workflow-state">${escapeHTML(workflow)}</span>
                     ${delivery?.id ? `<p class="history-task-status">${escapeHTML(deliveryTimingText(delivery))}</p>` : ''}
                     ${primaryProblem || recoveryHTML || automationHTML ? `<details class="history-diagnostics ${primaryProblem ? 'is-alert' : ''}" data-history-details="diagnostics-${escapeHTML(account.id)}"><summary><span>${escapeHTML(primaryProblem || '查看进度与记录')}</span></summary><div class="history-diagnostics-body">${diagnostics.map(line => `<p class="history-error">${line}</p>`).join('')}${automationHTML}${recoveryHTML}<p class="history-task-status">登录尝试 ${Number.isFinite(account.attemptCount) ? account.attemptCount : 0} 次 · 最近尝试 ${formatHistoryTime(account.lastAttemptAt || account.updatedAt)}</p></div></details>` : ''}
-                    ${account.recoveryCount || account.recoveryAttemptCount ? `<button class="history-recovery-count" type="button" data-history-action="recovery-history" data-history-id="${escapeHTML(account.id)}" aria-expanded="false" aria-controls="historyRecoveryPopover" aria-haspopup="dialog" aria-label="${escapeHTML(historyAccountName(account))}，${escapeHTML(recoverySummary)}，查看复活记录" title="${account.recoveryAttemptCount} 次恢复尝试；悬停、聚焦或点击查看记录">↻ ${escapeHTML(recoverySummary)}</button>` : ''}
+                    ${account.recoveryCount || account.recoveryAttemptCount ? `<button class="history-recovery-count" type="button" data-history-action="recovery-history" data-history-id="${escapeHTML(account.id)}" aria-expanded="false" aria-controls="historyRecoveryPopover" aria-haspopup="dialog" aria-label="${escapeHTML(historyAccountName(account))}，${escapeHTML(recoverySummary)}，查看复活记录" title="${account.recoveryAttemptCount} 次恢复尝试；悬停、聚焦或点击查看记录" ${historyLoadError ? 'disabled' : ''}>↻ ${escapeHTML(recoverySummary)}</button>` : ''}
                 </div>
                 <div class="history-row-time"><span class="history-row-label">最近成功</span>${formatHistoryTime(account.lastSuccessAt)}</div>
                 <div class="history-row-actions history-actions">
@@ -3019,7 +3041,7 @@ function renderHistory() {
         const replacement = historyGrid.querySelector(`[data-history-action="${CSS.escape(focusAction)}"][data-history-id="${CSS.escape(focusID)}"]`);
         if (replacement && !replacement.disabled) replacement.focus({ preventScroll: true });
     }
-    void loadHistoryCosts(pageAccounts);
+    if (!historyLoadError) void loadHistoryCosts(pageAccounts);
 }
 
 async function checkHistoryNow() {
@@ -3131,7 +3153,7 @@ function closeHistoryDetails() {
 
 async function openHistoryDetails(id, trigger = null) {
     const account = historyAccounts.find(item => item.id === id);
-    if (!account) return;
+    if (adminSessionExpired || !account) return;
     if (historyDetailAbort) historyDetailAbort.abort();
     clearHistoryCredentials();
     historyDetailTrigger = trigger && typeof trigger.focus === 'function' ? trigger : null;
@@ -3144,7 +3166,9 @@ async function openHistoryDetails(id, trigger = null) {
     let timedOut = false;
     const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 15000);
     historyDetailAbort = controller;
-    const costPromise = loadHistoryCosts([account]);
+    const isCurrent = () => !adminSessionExpired && !historyDetail.hidden &&
+        historyDetailID === account.id && historyDetailAbort === controller;
+    void loadHistoryCosts([account]);
     try {
         const response = await adminFetch(`/api/history/${encodeURIComponent(id)}`, {
             headers: { 'Accept': 'application/json' },
@@ -3152,16 +3176,16 @@ async function openHistoryDetails(id, trigger = null) {
         });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.message || `详情加载失败（HTTP ${response.status}）`);
-        await costPromise;
-        if (historyDetailID !== String(id) || historyDetailAbort !== controller || controller.signal.aborted) return;
+        if (!isCurrent()) return;
+        if (timedOut) throw new Error('详情读取超时，请重试');
+        if (controller.signal.aborted) return;
         renderHistoryDetail(payload.account || account, Array.isArray(payload.attempts) ? payload.attempts : [],
             Array.isArray(payload.recovery_failures) ? payload.recovery_failures : [],
             payload.recovery_failures_available !== false, payload.recovery_failures_truncated === true,
             Array.isArray(payload.lifecycle_events) ? payload.lifecycle_events : account.lifecycleEvents,
             payload.lifecycle_events_available !== false, payload.credentials_meta);
     } catch (error) {
-        if (historyDetailID !== String(id)) return;
-        if (error.name === 'AbortError' && !timedOut) return;
+        if (!isCurrent() || (error.name === 'AbortError' && !timedOut)) return;
         const message = timedOut ? '详情读取超时，请重试' : (error.message || '详情加载失败');
         historyDetailBody.innerHTML = `<div class="empty-state"><div class="empty-icon">⚠️</div><p>${escapeHTML(message)}</p></div>`;
     } finally {
@@ -3312,7 +3336,7 @@ function renderHistoryDetail(account, attempts, recoveryFailures = [], recoveryF
             <div class="history-detail-stat">状态来源<br><strong>${renderAccountStatusSource(current)}</strong></div>
             <div class="history-detail-stat">Sub2 状态 / 调度<br><strong>${renderSub2Status(current)}</strong><br>${escapeHTML(pool.label)}</div>
             <div class="history-detail-stat">Sub2 状态读取时间<br><strong>${formatHistoryTime(sub2.checkedAt)}</strong></div>
-            ${renderHistoryCost(current, true)}
+            <div class="history-detail-stat" data-history-detail-cost>${renderHistoryCost(current, true)}</div>
             <div class="history-detail-stat">5 小时使用额度<br><strong>${escapeHTML(quotaFiveHour)}</strong></div>
             <div class="history-detail-stat">7 天使用额度<br><strong>${escapeHTML(quotaSevenDay)}</strong></div>
             <div class="history-detail-stat">7 天 Sonnet<br><strong>${escapeHTML(quotaSevenDaySonnet)}</strong></div>

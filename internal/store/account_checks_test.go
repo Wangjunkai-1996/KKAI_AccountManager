@@ -66,6 +66,70 @@ func checkTestErrorCode(t *testing.T, err error, code string) {
 	}
 }
 
+func TestAccountCheckSummaryEligibility(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	type binding struct {
+		destination string
+		state       string
+		remoteID    any
+	}
+	valid := binding{"alpha", "imported", 10}
+	other := binding{"beta", "imported", 11}
+	tests := []struct {
+		name, status, policy string
+		bindings             []binding
+		configured, any      string
+	}{
+		{name: "matching", bindings: []binding{valid}},
+		{name: "other_target", bindings: []binding{other}, configured: "not_imported"},
+		{name: "two_targets", bindings: []binding{valid, other}},
+		{name: "no_binding", configured: "not_imported", any: "not_imported"},
+		{name: "failed", bindings: []binding{{"alpha", "failed", 10}}, configured: "not_imported", any: "not_imported"},
+		{name: "invalid_remote", bindings: []binding{{"alpha", "imported", 0}, {"beta", "imported", nil}}, configured: "not_imported", any: "not_imported"},
+		{name: "running", status: "running", bindings: []binding{valid}, configured: "login_in_progress", any: "login_in_progress"},
+		{name: "terminal", status: "deactivated", bindings: []binding{valid}, configured: "not_imported", any: "not_imported"},
+		{name: "free_local", policy: Sub2PolicyFreeLocal, bindings: []binding{valid}, configured: "not_imported", any: "not_imported"},
+	}
+	for i, tc := range tests {
+		id := int64(i + 1)
+		status, policy := tc.status, tc.policy
+		if status == "" {
+			status = "active"
+		}
+		if policy == "" {
+			policy = Sub2PolicyUnknown
+		}
+		if _, err := s.db.Exec(`INSERT INTO accounts(id,email,password_cipher,status,sub2_policy,created_at,updated_at) VALUES(?,?,X'01',?,?,1,1)`, id, tc.name+"@example.test", status, policy); err != nil {
+			t.Fatal(err)
+		}
+		for _, binding := range tc.bindings {
+			key := tc.name + "-" + binding.destination
+			if _, err := s.db.Exec(`INSERT INTO sub2_imports(account_id,destination_key,operation_id,idempotency_key,payload_cipher,state,sub2_account_id,created_at,updated_at) VALUES(?,?,?,?,X'01',?,?,1,1)`,
+				id, binding.destination, key, key, binding.state, binding.remoteID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, destination := range []string{"alpha", " alpha ", ""} {
+		summaries, err := s.ListAccountCheckSummaries(ctx, destination)
+		if err != nil || len(summaries) != len(tests) {
+			t.Fatalf("destination %q summaries count=%d, err=%v", destination, len(summaries), err)
+		}
+		for i, tc := range tests {
+			reason := tc.configured
+			if destination == "" {
+				reason = tc.any
+			}
+			id := int64(i + 1)
+			summary := summaries[id]
+			if summary.AccountID != id || summary.Eligible != (reason == "") || summary.IneligibleReason != reason {
+				t.Fatalf("destination %q account %q summary=%+v, want reason %q", destination, tc.name, summary, reason)
+			}
+		}
+	}
+}
+
 func TestAccountCheckConcurrentLimit(t *testing.T) {
 	for _, concurrency := range []int{1, 2} {
 		t.Run(fmt.Sprint(concurrency), func(t *testing.T) {

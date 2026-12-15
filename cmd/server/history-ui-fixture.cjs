@@ -23,7 +23,7 @@ const sub2 = {
     208: { imported: true, exists: true, sub2_account_id: 16844, status: 'active', schedulable: true }
 };
 const history = {
-    accounts: rows, imports: rows.filter(row => row.id !== 205).map(row => ({ account_id: row.id, state: 'imported' })),
+    success: true, data: rows, imports: rows.filter(row => row.id !== 205).map(row => ({ account_id: row.id, state: 'imported' })),
     sub2_configured: true, imports_available: true, sub2_statuses: sub2, checks_available: true,
     checks: { 203: { eligible: true, last_result: { outcome: 'credential_revoked', http_status: 401, freshness: 'current', finished_at: at(.1) } } },
     recoveries: { 203: { id: 53, state: 'unknown', updated_at: at(.1), last_error: '账号绑定需要核对', requires_action: true, manual_action: '请核对账号绑定后继续恢复', resumable: true } },

@@ -6,13 +6,14 @@ import json
 import re
 import sys
 import uuid
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
 
 from auth_ops import open_local
 
 ASSETS = {'/': 'index.html', '/api/client.js': 'client.js',
-          '/api/account-checks.js': 'account-checks.js', '/api/free-accounts.js': 'free-accounts.js',
+          '/api/account-checks.js': 'account-checks.js',
           '/api/free-image-supply.js': 'free-image-supply.js', '/api/image-supply-quota.js': 'image-supply-quota.js',
           '/api/image-batch-login.js': 'image-batch-login.js'}
 IMAGE_LOGIN = '/api/image-supply/login-requests'
@@ -66,12 +67,13 @@ def validate_image(row):
     if supply is None:
         return
     metadata(supply, IMAGE, ('successful_images_total', 'next_check_at', 'current_task', 'quota_checked_at',
-                              'quota_recheck_not_before', 'dispatch_block_reason', 'quota_observation_code'),
+                              'quota_recheck_not_before', 'dispatch_block_reason', 'cooldown_until', 'quota_observation_code'),
              ('recent_usage', 'cycle_success_ranges', 'current_task'))
     require(supply['enrollment_source'] in ('auth_free', 'direct_image'), 'invalid image source')
     if 'dispatch_block_reason' in supply:
         require(supply['dispatch_block_reason'] in ('quota_zero', 'quota_unknown', 'quota_stale', 'upstream_rate_limited',
-                                                    'maintenance_lease', 'generation_lease', 'unknown'), 'invalid image quota blocker')
+                                                    'maintenance_lease', 'generation_lease', 'image_poll_cooldown',
+                                                    'unknown'), 'invalid image quota blocker')
     if 'quota_observation_code' in supply:
         require(supply['quota_observation_code'] in ('quota_unknown', 'quota_exhausted', 'upstream_429', 'upstream_timeout',
                                                    'upstream_5xx'), 'invalid image quota observation')
@@ -133,6 +135,40 @@ def list_counts(data, view):
     return counts
 
 
+def validate_image_supply_page(data):
+    fields(data, {'overview', 'rows', 'total', 'page', 'page_size', 'as_of'})
+    require(all(type(data[key]) is int and data[key] == 1 for key in ('page', 'page_size')),
+            'invalid image supply page')
+    total, rows = data['total'], data['rows']
+    require(type(total) is int and total >= 0, 'invalid image supply total')
+    require(isinstance(rows, list) and len(rows) == min(total, data['page_size']),
+            'image supply page count mismatch')
+    stamp = data['as_of']
+    require(isinstance(stamp, str) and re.fullmatch(
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z', stamp),
+        'invalid image supply timestamp')
+    try:
+        datetime.fromisoformat(stamp[:19])
+    except ValueError:
+        raise CheckFailed('invalid image supply timestamp') from None
+    for row in rows:
+        fields(row, {'account_id', 'email', 'source_version', 'image_supply', 'image_actions'})
+        require(type(row['account_id']) is int and row['account_id'] > 0
+                and (row['email'] is None or isinstance(row['email'], str))
+                and type(row['source_version']) is int and row['source_version'] >= 0,
+                'invalid image supply row')
+        validate_image(row)
+    overview = data['overview']
+    count_map(overview, IMAGE_OVERVIEW)
+    for count in ('free_ready', 'free_covered', 'bindings'):
+        require(overview[count] == overview[count + '_auth_free'] + overview[count + '_direct_image'],
+                'invalid image source totals')
+    require(overview['free_ready'] <= overview['free_covered'] <= overview['free_available'] and
+            overview['free_available'] == overview['free_ready'] + overview['free_bound_other'] + overview['free_unbound'] and
+            overview['free_covered'] <= overview['bindings'], 'invalid Free image coverage')
+    return overview
+
+
 def validate_batch(batch, detail=False):
     fields(batch, BATCH | ({'items'} if detail else set()))
     require(re.fullmatch('[0-9a-f]{32}', batch['id']) and batch['trigger'] in ('manual', 'workspace')
@@ -177,14 +213,7 @@ def check(port, hashes):
         invalid = json.loads(fetch(port, query_path, payload=payload, expected=400))
         require(invalid.get('code') == 'invalid_request', 'invalid image login query accepted')
     supply = json.loads(fetch(port, '/api/image-supply/accounts?view=bindings&page_size=1'))
-    fields(supply, {'overview', 'rows', 'total', 'page', 'page_size', 'as_of'})
-    overview = supply['overview']
-    count_map(overview, IMAGE_OVERVIEW)
-    for total in ('free_ready', 'free_covered', 'bindings'):
-        require(overview[total] == overview[total + '_auth_free'] + overview[total + '_direct_image'], 'invalid image source totals')
-    require(overview['free_ready'] <= overview['free_covered'] <= overview['free_available'] and
-            overview['free_available'] == overview['free_ready'] + overview['free_bound_other'] + overview['free_unbound'] and
-            overview['free_covered'] <= overview['bindings'], 'invalid Free image coverage')
+    overview = validate_image_supply_page(supply)
     views = {}
     for view in ('free', 'candidates'):
         data = json.loads(fetch(port, '/api/free-accounts?view=' + view + '&status=all&page_size=5'))

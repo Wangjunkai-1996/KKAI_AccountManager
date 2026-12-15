@@ -200,13 +200,23 @@ func Open(dbPath, keyPath string) (*Store, error) {
 	// A single writer connection avoids SQLITE_BUSY while login workers finish
 	// attempts. Browser work remains concurrent; only tiny metadata writes queue.
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;`); err != nil {
+	if _, err = db.Exec(`PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("configure sqlite: %w", err)
 	}
 	digest := hmac.New(sha256.New, key)
 	digest.Write([]byte("kkai-auth:image-login-request:v1"))
 	s := &Store{db: db, aead: aead, active: make(map[string]struct{}), imageRequestHMACKey: digest.Sum(nil)}
+	// A mismatched key must stop startup before persistent SQLite settings or migrations.
+	hasKeyCheck, err := s.checkExistingKey()
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err = db.Exec(`PRAGMA journal_mode = WAL;`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("configure sqlite journal mode: %w", err)
+	}
 	if err = s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -237,9 +247,11 @@ func Open(dbPath, keyPath string) (*Store, error) {
 			return nil, err
 		}
 	}
-	if err = s.verifyKey(); err != nil {
-		db.Close()
-		return nil, err
+	if !hasKeyCheck {
+		if err = s.saveKeyCheck(); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if err = s.retireLifecycleDeliveries(); err != nil {
 		db.Close()
@@ -517,26 +529,42 @@ CREATE INDEX IF NOT EXISTS sub2_imports_destination_remote ON sub2_imports(desti
 	return err
 }
 
-func (s *Store) verifyKey() error {
-	const marker = "openai-login-store-key-v1"
-	var encrypted []byte
-	err := s.db.QueryRow(`SELECT value_cipher FROM store_meta WHERE key='encryption_check'`).Scan(&encrypted)
+const encryptionCheckMarker = "openai-login-store-key-v1"
+
+func (s *Store) checkExistingKey() (bool, error) {
+	var objectType string
+	err := s.db.QueryRow(`SELECT type FROM main.sqlite_schema WHERE name='store_meta' COLLATE NOCASE AND type IN ('table','view')`).Scan(&objectType)
 	if errors.Is(err, sql.ErrNoRows) {
-		value, sealErr := s.seal(marker)
-		if sealErr != nil {
-			return sealErr
-		}
-		if _, err = s.db.Exec(`INSERT INTO store_meta(key,value_cipher) VALUES('encryption_check',?)`, value); err != nil {
-			return fmt.Errorf("save encryption key check: %w", err)
-		}
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("read encryption key check: %w", err)
+		return false, fmt.Errorf("inspect encryption key check table: %w", err)
+	}
+	if objectType != "table" {
+		return false, errors.New("invalid encryption key check table")
+	}
+	var encrypted []byte
+	err = s.db.QueryRow(`SELECT value_cipher FROM main.store_meta WHERE key='encryption_check'`).Scan(&encrypted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read encryption key check: %w", err)
 	}
 	value, err := s.open(encrypted)
-	if err != nil || value != marker {
-		return errors.New("database encryption key does not match the existing database")
+	if err != nil || value != encryptionCheckMarker {
+		return false, errors.New("database encryption key does not match the existing database")
+	}
+	return true, nil
+}
+
+func (s *Store) saveKeyCheck() error {
+	value, err := s.seal(encryptionCheckMarker)
+	if err != nil {
+		return err
+	}
+	if _, err = s.db.Exec(`INSERT INTO main.store_meta(key,value_cipher) VALUES('encryption_check',?)`, value); err != nil {
+		return fmt.Errorf("save encryption key check: %w", err)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,6 +18,63 @@ class FreeReleaseCheckTests(unittest.TestCase):
     def page(self, rows):
         return {'success': True, 'as_of': '2026-11-28T00:00:00Z', 'page': 1, 'page_size': 5,
                 'matched_total': len(rows), 'counts': self.counts(len(rows)), 'rows': rows}
+
+    def image_supply_page(self, total, rows):
+        # Mirror the Go JSON DTO independently of the validator's field set.
+        overview = dict(generated_images=0, free_available=total, free_ready=0, free_ready_auth_free=0,
+                        free_ready_direct_image=0, free_covered=total, free_covered_auth_free=0,
+                        free_covered_direct_image=total, free_bound_other=total, free_unbound=0, backfill=0,
+                        first_free=0, unknown=0, needs_credentials=0, unconfigured=0, bindings=total,
+                        bindings_auth_free=0, bindings_direct_image=total, ready=0, quota_remaining=0,
+                        quota_unknown=0, quota_total=0, quota_total_unknown=0, quota_max=0)
+        return dict(overview=overview, rows=rows, total=total, page=1, page_size=1, as_of='2026-11-30T08:00:00Z')
+
+    def image_supply_row(self):
+        return dict(account_id=981234567654321, email=None, source_version=0, image_supply=None, image_actions=[])
+
+    def test_image_supply_page_accepts_valid_responses(self):
+        empty = self.image_supply_page(0, [])
+        partial = self.image_supply_page(2, [self.image_supply_row()])
+        partial['as_of'] = '2026-11-30T08:00:00.123456789Z'
+        for page in (empty, partial):
+            with self.subTest(total=page['total']):
+                self.assertEqual(check.validate_image_supply_page(page), page['overview'])
+
+    def test_image_supply_page_rejects_invalid_pagination(self):
+        row = self.image_supply_row()
+        page = self.image_supply_page(1, [row])
+        for field, value in (('rows', []), ('rows', [row, row]), ('rows', None), ('page', 2), ('page', True),
+                             ('page_size', 2), ('page_size', True), ('total', True), ('total', -1), ('total', 1.0),
+                             ('as_of', '2026-02-30T08:00:00Z'), ('as_of', '2026-11-30T08:00:00+00:00'),
+                             ('as_of', 'malformed-timestamp'), ('as_of', None)):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(check.CheckFailed):
+                    check.validate_image_supply_page(page | {field: value})
+        del page['total']
+        with self.assertRaisesRegex(check.CheckFailed, 'metadata field mismatch'):
+            check.validate_image_supply_page(page)
+
+    def test_image_supply_page_rejects_invalid_row_metadata(self):
+        row = self.image_supply_row()
+        fixture_secret = 'sensitive-synthetic-marker'
+        invalid_rows = (
+            None,
+            {},
+            row | {'account_id': True},
+            row | {'account_id': 0},
+            row | {'email': 42},
+            row | {'source_version': True},
+            row | {'source_version': -1},
+            row | {'image_supply': {'access_token': fixture_secret}},
+            row | {'image_actions': None},
+            row | {'image_actions': ['unsupported']},
+            row | {'access_token': fixture_secret},
+        )
+        for invalid_row in invalid_rows:
+            with self.subTest(row=invalid_row):
+                with self.assertRaises(check.CheckFailed) as caught:
+                    check.validate_image_supply_page(self.image_supply_page(1, [invalid_row]))
+                self.assertNotIn(fixture_secret, str(caught.exception))
 
     def test_release_metadata_no_personal_output(self):
         row = dict.fromkeys(check.ROW)
@@ -37,11 +95,9 @@ class FreeReleaseCheckTests(unittest.TestCase):
                                         phase='login', state='retry_wait', automatic=False, reauthorization=False,
                                         blocked_by_settings=False, attempts=1, created_at='2026-11-30T07:00:00Z',
                                         updated_at='2026-11-30T08:00:00Z', next_retry_at='2026-11-30T08:05:00Z'))
-        overview = dict(generated_images=0, free_available=1, free_ready=0, free_ready_auth_free=0,
-                        free_ready_direct_image=0, free_covered=1, free_covered_auth_free=0, free_covered_direct_image=1,
-                        free_bound_other=1, free_unbound=0, backfill=0, first_free=0, unknown=0, needs_credentials=0,
-                        unconfigured=0, bindings=1, bindings_auth_free=0, bindings_direct_image=1, ready=0,
-                        quota_remaining=0, quota_unknown=0, quota_total=0, quota_total_unknown=0, quota_max=0)
+        binding = self.image_supply_row() | {'email': 'binding-fixture@example.test', 'source_version': 3,
+                                             'image_supply': supply, 'image_actions': ['pause']}
+        supply_page = self.image_supply_page(1, [binding])
         row['image_supply'] = supply
         batch = dict(id='1' * 32, state='active', trigger='manual', pause_reason=None, created_at='now',
                      finished_at=None, counts=dict.fromkeys(check.TOTALS, 0))
@@ -76,8 +132,8 @@ class FreeReleaseCheckTests(unittest.TestCase):
                     result = {'code': 'invalid_request'}
             elif path.startswith('/api/free-accounts?'):
                 result = self.page([] if 'view=candidates' in path else [row])
-            elif path.startswith('/api/image-supply/accounts?'):
-                result = dict(overview=overview, rows=[], total=1, page=1, page_size=1, as_of='now')
+            elif path == '/api/image-supply/accounts?view=bindings&page_size=1':
+                result = supply_page
             elif path.endswith('?state=active'):
                 result = {'success': True, 'batches': [batch]}
             else:
@@ -92,7 +148,13 @@ class FreeReleaseCheckTests(unittest.TestCase):
             self.assertEqual(result['counts']['free']['available'], 1)
             self.assertEqual(result['image_pool']['free_covered_direct_image'], 1)
             self.assertNotIn('synthetic@example.test', json.dumps(result))
+            self.assertNotIn(binding['email'], json.dumps(result))
+            self.assertNotIn(str(binding['account_id']), json.dumps(result))
             self.assertNotIn(batch['id'], json.dumps(result))
+            supply_page['rows'] = []
+            with self.assertRaisesRegex(check.CheckFailed, '^image supply page count mismatch$'):
+                check.check(28082, hashes)
+            supply_page['rows'] = [binding]
             for progress_version in (True, 2):
                 with self.assertRaisesRegex(check.CheckFailed, 'invalid image login progress version'):
                     check.check(28082, hashes)
@@ -120,6 +182,14 @@ class FreeReleaseCheckTests(unittest.TestCase):
                 check.validate_image(row)
             supply['dispatch_block_reason'] = 'unknown'
             check.validate_image(row)
+            supply['dispatch_block_reason'] = 'image_poll_cooldown'
+            check.validate_image(row)
+            supply['cooldown_until'] = '2026-11-30T08:05:00Z'
+            check.validate_image(row)
+            supply['cooldown_until'] = {'access_token': 'fixture-secret'}
+            with self.assertRaisesRegex(check.CheckFailed, 'unexpected nested account data'):
+                check.validate_image(row)
+            del supply['cooldown_until']
             supply['current_task']['password'] = 'fixture-secret'
             with self.assertRaisesRegex(check.CheckFailed, 'metadata field mismatch'):
                 check.validate_image(row)
@@ -134,8 +204,12 @@ class FreeReleaseCheckTests(unittest.TestCase):
     def test_static_manifest_matches_registered_scripts(self):
         root = Path(__file__).resolve().parents[1] / 'cmd/server'
         server = (root / 'main.go').read_text()
-        import re
+        index = (root / 'index.html').read_text()
         scripts = set(re.findall(r'mux\.HandleFunc\("(/api/[^"]+\.js)"', server))
+        page_scripts = set(re.findall(r'<script\b[^>]*\bsrc=["\'](/[^"\']+\.js)["\']', index))
+        self.assertEqual(scripts, page_scripts)
+        self.assertNotIn('/api/free-accounts.js', scripts)
+        self.assertEqual(check.ASSETS.get('/'), 'index.html')
         self.assertEqual(set(check.ASSETS), {'/'} | scripts)
         for name in check.ASSETS.values():
             self.assertIn('//go:embed ' + name + '\n', server)

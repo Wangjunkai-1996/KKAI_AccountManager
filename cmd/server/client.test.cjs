@@ -73,6 +73,17 @@ el('historyClearSelectionBtn').parentElement = el('historyActionBar');
 for (const id of ['historyBatchReloginBtn', 'historyBatchImportBtn', 'historyBatchDeleteBtn']) el(id).parentElement = el('historyActionBar');
 for (const id of ['actionConfirmCancel', 'actionConfirmAccept']) el(id).parentElement = el('actionConfirmDialog');
 el('historyDetail').hidden = true;
+const detailBody = el('historyDetailBody');
+const costCardMarkup = /(<div class="history-detail-stat" data-history-detail-cost>)([\s\S]*?)(<\/div>)/;
+const costCard = new Element();
+Object.defineProperty(costCard, 'innerHTML', {
+    get: () => detailBody.innerHTML.match(costCardMarkup)?.[2],
+    set: value => { detailBody.innerHTML = detailBody.innerHTML.replace(costCardMarkup, (_, start, old, end) => start + value + end); }
+});
+const queryDetailBody = detailBody.querySelector;
+detailBody.querySelector = selector => selector === '[data-history-detail-cost]'
+    ? (costCardMarkup.test(detailBody.innerHTML) ? costCard : null)
+    : queryDetailBody.call(detailBody, selector);
 for (const [id, value] of Object.entries({ historyStatusFilter: 'common', historySort: 'email_asc', historyPageSize: '20', modeSelect: 'sequential', concurrency: '1' })) el(id).value = value;
 const document = new Element();
 document.getElementById = el;
@@ -92,7 +103,7 @@ let deliveries = {}, rechecks = {}, repairs = {}, sub2Configured = true, loginSt
 let importSettings = { defaults: { fingerprint_mode: 'device', group_ids: [], priority: 1, concurrency: 3 }, groups: [{id: 7, name: '稳定池'}, {id: 8, name: '<img unsafe>测试池'}], groups_available: true };
 let settingsReadFailure = false, settingsReadGate = null, importSettingsSaveFailure = false, credentialsFailure = false;
 const intervals = [];
-let imports = [], lifecycleEvents = {}, historyFailure = false, historyGate = null, deleteGate = null;
+let imports = [], lifecycleEvents = {}, historyFailure = true, historyReply = null, historyGate = null, deleteGate = null;
 const costFixture = amount => ({ days: 90, total_cost: amount, total_standard_cost: amount * 2, total_requests: 18, total_tokens: 2400, checked_at: '2026-10-05T10:00:00Z' });
 let costStats = { 1: costFixture(12.34), 2: costFixture(0), 4: costFixture(8.2), 21: costFixture(44), 1000: costFixture(56.78) };
 let costsFailure = false, costsGate = null;
@@ -151,7 +162,8 @@ const context = vm.createContext({ document, window, location, console, Event, C
         if (url === '/api/history') {
             if (historyGate) { const gate = historyGate; historyGate = null; await gate.promise; }
             if (historyFailure) return response({ message: 'fixture refresh unavailable' }, 503);
-            return response({ data: rows, imports, lifecycle_events: lifecycleEvents, lifecycle_events_available: true, sub2_configured: sub2Configured, imports_available: true, sub2_statuses: sub2Statuses, checks, recoveries, deliveries, rechecks, repairs, checks_available: true });
+            if (historyReply) return historyReply;
+            return response({ success: true, data: rows, imports, lifecycle_events: lifecycleEvents, lifecycle_events_available: true, sub2_configured: sub2Configured, imports_available: true, sub2_statuses: sub2Statuses, checks, recoveries, deliveries, rechecks, repairs, checks_available: true });
         }
         if (/^\/api\/account-deliveries\/\d+$/.test(url) && !options.method) {
             const delivery = exactDeliveries.get(Number(url.split('/').pop()));
@@ -209,8 +221,9 @@ const context = vm.createContext({ document, window, location, console, Event, C
             return costsFailure ? response({ message: 'usage unavailable' }, 503) : response({ success: true, sub2_configured: sub2Configured, stats });
         }
         if (url.startsWith('/api/history/') && !options.method) {
+            const failure = detailFailure;
             if (detailGate) { const gate = detailGate; detailGate = null; await gate.promise; }
-            if (detailFailure) return response({ message: 'fixture detail unavailable' }, 503);
+            if (failure) return response({ message: 'fixture detail unavailable' }, 503);
             const id = Number(url.split('/').pop());
             const account = rows.find(row => row.id === id);
             return response({ account, attempts: [], credentials_meta: credentialsMeta, recovery_history: recoveryHistory, recovery_history_available: recoveryHistoryAvailable, recovery_history_truncated: recoveryHistoryTruncated, recovery_failures: recoveryFailures, recovery_failures_available: true, lifecycle_events: lifecycleEvents[id] || [], lifecycle_events_available: true });
@@ -250,6 +263,13 @@ const gate = () => { let release; const promise = new Promise(resolve => { relea
 const deletes = () => requests.filter(item => item.options.method === 'DELETE');
 (async () => {
     await flush();
+    assert.equal(run('historyHasSnapshot'), false);
+    assert.match(el('historyGrid').innerHTML, /fixture refresh unavailable/);
+    assert.doesNotMatch(el('historyRefreshStatus').textContent, /上次记录/);
+    assert.equal(el('refreshHistoryBtn').disabled, false);
+    assert.equal(historyEvents.includes('auth-history-changed'), false);
+    historyFailure = false;
+    await click('refreshHistoryBtn');
     assert.equal(el('panel-login').hidden, false);
     assert.equal(el('panel-checks').hidden, true);
     assert.match(indexHTML, /id="tab-checks"[^>]*hidden/, 'account checks tab is hidden');
@@ -812,6 +832,51 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await run("deleteHistoryAccounts(['4'])"); assert.equal(deletes().length, beforeBusy);
     activeRefresh.release(); await refresh;
     await click('historyClearSelectionBtn');
+    // Malformed successes and HTTP failures must not erase a working snapshot or unlock writes.
+    await change('historySearchInput', 'account');
+    run("historySelectedIDs.add('4'); historySelectedIDs.add('25'); historyPage = 2; renderHistory()");
+    await run("openHistoryDetails('4')");
+    const beforeMalformed = historyEvents.filter(name => name === 'auth-history-changed').length;
+    const stalePage = run('historyPage');
+    assert.equal(stalePage, 2);
+    assert.match(costRow(25), /checked/);
+    const snapshot = () => Array.from(run('[historyAccounts, historyImports, historyChecks, historyRecoveries, historyDeliveries, historyRechecks, historyRepairs]'));
+    const staleSnapshot = snapshot();
+    const staleDetail = detailBody.innerHTML;
+    for (const invalid of [
+        { ...response(null), json: async () => { throw new SyntaxError('invalid JSON'); } },
+        response({ success: false, data: [] }),
+        response({ success: true }),
+        response({ success: true, data: null }),
+        response({ success: true, data: { accounts: [] } }),
+        response({ success: true, data: [{ email: 'missing-id@example.test' }] }),
+        response({ success: true, data: [{ id: 9 }], imports: [null] })
+    ]) {
+        historyReply = invalid;
+        await run('loadHistory()');
+        snapshot().forEach((part, index) => assert.equal(part, staleSnapshot[index]));
+        assert.equal(run('historyPage'), stalePage);
+        assert.deepEqual(selected(), ['4', '25']);
+        assert.equal(el('historySearchInput').value, 'account');
+        assert.match(costRow(25), /checked disabled/);
+        assert.equal(detailBody.innerHTML, staleDetail);
+        assert.match(el('historyRefreshStatus').textContent, /账号历史响应格式无效（上次记录，待刷新）/);
+        assert.equal(el('historyBatchDeleteBtn').disabled, true);
+        assert.equal(historyEvents.filter(name => name === 'auth-history-changed').length, beforeMalformed);
+    }
+    historyReply = response({ success: true, data: [] });
+    await run('loadHistory()');
+    assert.match(el('historyGrid').innerHTML, /暂无账号历史/);
+    assert.equal(run('historyHasSnapshot'), true);
+    assert.deepEqual(selected(), []);
+    assert.equal(el('historyDetail').hidden, true);
+    assert.equal(historyEvents.filter(name => name === 'auth-history-changed').length, beforeMalformed + 1);
+    historyReply = response({ success: false });
+    await run('loadHistory()');
+    assert.match(el('historyGrid').innerHTML, /暂无账号历史/, 'a previously accepted empty snapshot remains visible');
+    assert.match(el('historyRefreshStatus').textContent, /上次记录，待刷新/);
+    historyReply = null;
+    await change('historySearchInput', '');
     // Import accepts eligible IDs only and preserves both skipped and unaccepted IDs.
     rows = [{ id: 101, email: 'a@example.test', status: 'active', credential_version: 501 }, { id: 102, email: 'b@example.test', status: 'active' }, { id: 103, email: 'c@example.test', status: 'error' }];
     imports = []; await click('refreshHistoryBtn'); await change('historySelectAll', true);
@@ -934,10 +999,16 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     const detailCosts = gate(); costsGate = detailCosts;
     run("historyRecentCosts.delete('1000')");
     const openingCostDetail = run("openHistoryDetails('1000', historyBatchDeleteBtn)");
-    await flush();
-    assert.match(el('historyDetailBody').innerHTML, /正在加载详情/, 'details wait for the pending usage read');
-    detailCosts.release();
     await openingCostDetail;
+    assert.match(detailBody.innerHTML, /Sub2 检测失败证据/, 'main details render while the optional cost read is pending');
+    assert.match(costCard.innerHTML, /加载中/);
+    const initialDetailMarkup = detailBody.innerHTML.replace(costCardMarkup, '');
+    el('historyDetailClose').focus();
+    detailCosts.release();
+    await flush();
+    assert.equal(detailBody.innerHTML.replace(costCardMarkup, ''), initialDetailMarkup, 'cost updates only its card');
+    assert.equal(document.activeElement, el('historyDetailClose'), 'cost preserves focus inside details');
+    el('historyDetail').focus();
     assert.equal(el('historyDetail').hidden, false);
     assert.match(el('historyDetailBody').innerHTML, /Sub2 检测失败证据/);
     assert.match(el('historyDetailBody').innerHTML, /任务 #224/);
@@ -977,7 +1048,52 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await document.emit('keydown', document, { key: 'Escape', preventDefault() {} });
     assert.equal(el('historyDetail').hidden, true);
     assert.equal(document.activeElement, el('historyBatchDeleteBtn'), 'closing details restores opener focus');
+    const priorDetail = gate(); detailGate = priorDetail; detailFailure = true;
+    const priorOpen = run("openHistoryDetails('1000')");
+    await flush();
+    run('closeHistoryDetails()');
+    detailFailure = false;
     await run("openHistoryDetails('1000', historyBatchDeleteBtn)");
+    priorDetail.release();
+    await priorOpen;
+    assert.match(detailBody.innerHTML, /Sub2 检测失败证据/, 'a superseded failure for the same ID cannot replace newer details');
+    assert.doesNotMatch(detailBody.innerHTML, /fixture detail unavailable/);
+
+    const oldBindingCost = gate(); costsGate = oldBindingCost; costStats[1000] = costFixture(61);
+    run("historyRecentCosts.delete('1000'); renderHistory()");
+    await flush();
+    const newBindingCost = gate(); costsGate = newBindingCost; costStats[1000] = costFixture(72);
+    imports = [{ account_id: 1000, state: 'imported', sub2_account_id: 2000, operation_id: 'replacement-binding' }];
+    await run('loadHistory()');
+    oldBindingCost.release();
+    await flush();
+    assert.doesNotMatch(costCard.innerHTML, /\$61\.00/, 'a previous binding cannot fill the current card');
+    newBindingCost.release();
+    await flush();
+    assert.match(costCard.innerHTML, /\$72\.00/);
+
+    const detailFixtureFetch = context.fetch, detailFixtureTimeout = context.setTimeout;
+    const detailBodyRead = gate();
+    let expireDetail;
+    context.fetch = async (url, options) => {
+        const result = await detailFixtureFetch(url, options);
+        if (url !== '/api/history/1000') return result;
+        return { ...result, json: async () => { await detailBodyRead.promise; return result.json(); } };
+    };
+    context.setTimeout = (callback, delay) => {
+        if (delay === 15000) expireDetail = callback;
+        return detailFixtureTimeout(callback, delay);
+    };
+    const slowDetail = run("openHistoryDetails('1000')");
+    await flush();
+    expireDetail();
+    detailBodyRead.release();
+    await slowDetail;
+    context.fetch = detailFixtureFetch;
+    context.setTimeout = detailFixtureTimeout;
+    assert.match(detailBody.innerHTML, /详情读取超时/);
+    assert.equal(costCard.innerHTML, undefined, 'a ready fee must not replace a main detail error');
+
     run("historyAccounts = historyAccounts.filter(account => account.id !== '1000'); closeHistoryDetails()");
     assert.equal(document.activeElement, el('historySelectAll'), 'removed opener falls back to history selection');
     // Navigation uses the two visible tabs and redirects old checks links to the table.
@@ -2111,6 +2227,19 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal(secretButton('password', 'show').textContent, '隐藏');
     assert.equal(revealRequests().at(-1).url, '/api/history/9301/credentials/reveal');
     assert.deepEqual(JSON.parse(revealRequests().at(-1).options.body), { field: 'password' });
+    costStats[9301] = costFixture(40);
+    const delayedRevealedCost = gate(); costsGate = delayedRevealedCost;
+    run("historyRecentCosts.get('9301').expiresAt = 0; renderHistory()");
+    await flush();
+    const revealedNode = secretValue('password');
+    const revealButton = secretButton('password', 'show');
+    revealButton.focus();
+    delayedRevealedCost.release(); await flush();
+    assert.match(costCard.innerHTML, /\$40\.00/);
+    assert.equal(secretValue('password'), revealedNode);
+    assert.equal(revealedNode.textContent, 'fixture-revealed-password');
+    assert.equal(document.activeElement, revealButton);
+    assert.equal(revealRequests().length, 1);
     assert.doesNotMatch(el('historyDetailBody').innerHTML + el('historyGrid').innerHTML + run('JSON.stringify(historyAccounts)'), /fixture-revealed/, 'secrets only enter field text nodes');
     await run('loadHistory()');
     assert.equal(secretValue('password').textContent, 'fixture-revealed-password', 'list polling leaves an explicitly revealed detail untouched');
@@ -2180,9 +2309,26 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal(JSON.parse(await exportedBlob.text()).accounts[0].extra.codex_fingerprint_mode, 'off', 'export retains each account mode after defaults change');
     const realFetch = context.fetch;
     let expiredCalls = 0;
-    context.fetch = async () => { expiredCalls++; return { status: 401, clone: () => ({ json: async () => ({ code: 'admin_auth_required' }) }) }; };
+    const historyBeforeExpiry = run('historyAccounts');
+    const eventsBeforeExpiry = historyEvents.filter(name => name === 'auth-history-changed').length;
+    const delayedHistoryExpiry = gate();
+    context.fetch = async (url, options) => {
+        if (url === '/api/history') {
+            await delayedHistoryExpiry.promise;
+            return response({ success: true, data: [] });
+        }
+        if (url !== '/api/login/stream') return realFetch(url, options);
+        expiredCalls++;
+        return { status: 401, clone: () => ({ json: async () => ({ code: 'admin_auth_required' }) }) };
+    };
+    const refreshingAtExpiry = run('loadHistory()');
+    await flush();
     run('loginBatchController = new AbortController()');
     await run("adminFetch('/api/login/stream', { method: 'POST' })");
+    delayedHistoryExpiry.release();
+    await refreshingAtExpiry;
+    assert.equal(run('historyAccounts'), historyBeforeExpiry);
+    assert.equal(historyEvents.filter(name => name === 'auth-history-changed').length, eventsBeforeExpiry);
     assert.equal(run('loginBatchController.signal.aborted'), true);
     assert.equal(el('adminSessionExpired').hidden, false);
     await assert.rejects(run("adminFetch('/api/sub2/import', { method: 'POST' })"), /登录已过期/);
