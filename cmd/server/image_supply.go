@@ -25,6 +25,7 @@ type imageSupplyService struct {
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	storageFailed atomic.Bool
+	syncError     atomic.Value // last incomplete pass, fixed code only
 	loginBrowser  atomic.Pointer[imageLoginBrowserTracker]
 	loginWake     chan struct{}
 	controlWake   chan struct{}
@@ -454,19 +455,33 @@ func (s *imageSupplyService) reconcile() {
 	for {
 		rows, next, err := s.client.list(ctx, after)
 		if err != nil {
+			code := "invalid_response"
 			var failure *imageManagementError
-			if errors.As(err, &failure) && (failure.code == "integration_auth" || failure.code == "target_instance_mismatch") {
-				s.storageError(s.store.SetImageSupplyStatus(ctx, failure.code, nil))
+			if errors.As(err, &failure) {
+				code = failure.code
+				if code == "integration_auth" || code == "target_instance_mismatch" {
+					s.storageError(s.store.SetImageSupplyStatus(ctx, code, nil))
+				}
 			}
+			if ctx.Err() != nil && (code == "transport" || code == "invalid_response") {
+				code = storageErrorCode(ctx.Err())
+			}
+			s.syncError.Store(code)
 			return
 		}
 		for _, row := range rows {
 			if err = s.store.ReconcileImageAccount(ctx, s.client.target, row); err != nil {
 				if errors.Is(err, store.ErrImageStale) || errors.Is(err, store.ErrImageConflict) {
+					s.syncError.Store("reconcile_conflict")
 					reason := store.ImageReconcileConflictReason(err)
 					log.Printf("生图供应同步未完成 stage=account code=reconcile_conflict reason=%s", reason)
 					s.storageError(s.store.SetImageSupplyStatus(ctx, "reconcile_conflict", nil))
 				} else {
+					code := storageErrorCode(err)
+					if errors.Is(err, store.ErrImageInvalid) {
+						code = "invalid_response"
+					}
+					s.syncError.Store(code)
 					s.storageError(err)
 				}
 				return
@@ -478,7 +493,12 @@ func (s *imageSupplyService) reconcile() {
 		after = *next
 	}
 	now := time.Now().UTC()
-	s.storageError(s.store.SetImageSupplyStatus(ctx, "", &now))
+	if err := s.store.SetImageSupplyStatus(ctx, "", &now); err != nil {
+		s.syncError.Store(storageErrorCode(err))
+		s.storageError(err)
+		return
+	}
+	s.syncError.Store("")
 }
 
 func imageAPIError(w http.ResponseWriter, err error) {
@@ -511,14 +531,11 @@ func imageFields(w http.ResponseWriter, r *http.Request, fields ...string) (map[
 	return values, true
 }
 func (s *imageSupplyService) handleSettings(w http.ResponseWriter, r *http.Request) {
+	var result store.ImageSupplySettings
+	var err error
 	switch r.Method {
 	case http.MethodGet:
-		result, err := s.store.ImageSupplySettings(r.Context())
-		if err != nil {
-			imageAPIError(w, err)
-			return
-		}
-		confirmationJSON(w, 200, result)
+		result, err = s.store.ImageSupplySettings(r.Context())
 	case http.MethodPut:
 		values, ok := imageFields(w, r, "enabled", "expected_revision")
 		if !ok {
@@ -530,15 +547,21 @@ func (s *imageSupplyService) handleSettings(w http.ResponseWriter, r *http.Reque
 			imageAPIError(w, store.ErrImageInvalid)
 			return
 		}
-		result, err := s.store.SetImageSupplyEnabled(r.Context(), enabled, revision)
-		if err != nil {
-			imageAPIError(w, err)
-			return
-		}
-		confirmationJSON(w, 200, result)
+		result, err = s.store.SetImageSupplyEnabled(r.Context(), enabled, revision)
 	default:
 		confirmationError(w, 405, "method_not_allowed", "仅支持 GET 或 PUT")
+		return
 	}
+	if err != nil {
+		imageAPIError(w, err)
+		return
+	}
+	code, _ := s.syncError.Load().(string)
+	confirmationJSON(w, 200, struct {
+		store.ImageSupplySettings
+		WorkerPaused bool   `json:"worker_paused"`
+		SyncError    string `json:"sync_error"`
+	}{result, s.storageFailed.Load(), code})
 }
 func (s *imageSupplyService) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {

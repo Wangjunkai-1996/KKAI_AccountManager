@@ -2079,7 +2079,8 @@
         #imageSupplyToggle input { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
         #imageSupplyToggle:has(:disabled) { cursor: default; }
         .qs-dot { width: 7px; height: 7px; border-radius: 50%; margin-right: 2px; background: var(--quiet); }
-        #imageSupplyToggle:has(:checked) .qs-dot { background: var(--mint); }
+        #imageSupplyToggle:has(:checked[data-running="true"]) .qs-dot { background: var(--mint); }
+        #imageSupplyTotal[data-stale="true"] strong { color: var(--sub); }
         #imageSupplySettings, .qs-meta, #imageSupplyListNotice, .qs-zone { color: var(--sub); font-size: 12px; }
         .qs-hero { padding-block: 24px; background: radial-gradient(ellipse at 90% 0%,#28383555,transparent 65%),linear-gradient(110deg,#20242b,#191c22 75%); }
         #freePanel #freeTitle { font-weight: 650; letter-spacing: -.045em; font-size: clamp(25px,3vw,36px); line-height: 1.12; margin: 0 0 8px; }
@@ -2536,7 +2537,7 @@
                         <span class="qs-brand"><span class="qs-emblem" aria-hidden="true"><i></i><i></i><i></i></span>KKAI 账号系统</span>
                         <div class="qs-setting" id="imageSupplyCardSetting">
                             <label id="imageSupplyToggle">
-                                <input id="imageSupplyEnabled" type="checkbox" aria-label="自动供应 Free 到生图" disabled>
+                                <input id="imageSupplyEnabled" type="checkbox" aria-label="自动供应 Free 到生图" aria-describedby="imageSupplyEnabledState imageSupplySettings" disabled>
                                 <span class="qs-dot" aria-hidden="true"></span>自动供应<span id="imageSupplyEnabledState">待核对</span>
                             </label>
                             <span id="imageSupplySettings" role="status"></span>
@@ -2555,7 +2556,7 @@
                         </div>
                         <div class="qs-metrics">
                             <div class="qs-total">
-                                <div class="qs-meta">已生成图片 · 有记录以来</div>
+                                <div class="qs-meta" id="imageSupplyGeneratedLabel">已生成图片 · 有记录以来</div>
                                 <strong id="imageSupplyGenerated">—</strong>
                             </div>
                             <div id="imageSupplyTotal" class="qs-total">

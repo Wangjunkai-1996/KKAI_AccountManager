@@ -2,7 +2,7 @@
     'use strict';
 
     const names = ['Enabled', 'Settings', 'Notice', 'Retry', 'Progress', 'Search', 'ListNotice', 'Rows',
-        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'FreeCoverage', 'RefreshStatus', 'Generated', 'DirectoryTabs', 'EnabledState',
+        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'FreeCoverage', 'RefreshStatus', 'Generated', 'GeneratedLabel', 'DirectoryTabs', 'EnabledState',
         'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'TotalLimit',
         'Pending', 'ListBody', 'Sort', 'GeneratedSort', 'RecentSort'];
     const ui = Object.fromEntries(names.map(name => [name, document.getElementById('imageSupply' + name)]));
@@ -166,7 +166,7 @@
             else if (busy) message = '刷新中…';
             else if (!listFresh && !settingsFresh) message = '账号清单和供应设置刷新失败，请重试。';
             else if (!listFresh) message = '账号清单刷新失败，请重试。';
-            else message = '清单已刷新 ' + lastListRefresh + (settingsFresh ? '' : ' · 供应设置刷新失败，请重试。');
+            else message = '清单读取于 ' + lastListRefresh + (settingsFresh ? '' : ' · 供应设置刷新失败，请重试。');
         }
         if (ui.RefreshStatus.textContent !== message) ui.RefreshStatus.textContent = message;
     }
@@ -175,7 +175,11 @@
         showRefreshStatus();
         ui.Enabled.checked = settings?.enabled === true;
         ui.Enabled.disabled = settingsSaving || !settingsFresh || !settings || (!settings.configured && !settings.enabled);
-        ui.EnabledState.textContent = settings ? (settings.enabled ? (settings.paused_reason ? '已暂停' : '已开启') : '已关闭') : '待核对';
+        const paused = settings?.worker_paused || settings?.paused_reason;
+        const running = settings?.enabled === true && !paused && syncCurrent();
+        ui.Enabled.dataset.running = String(running);
+        ui.EnabledState.textContent = !settingsFresh ? '待核对' : !settings.enabled ? '已关闭'
+            : paused ? '已暂停' : running ? '已开启' : '待同步';
         ui.Retry.hidden = !pending;
         ui.Retry.disabled = sending;
         ui.Retry.textContent = pending?.uncertain ? '重试原提交' : '继续提交剩余账号';
@@ -184,11 +188,17 @@
         for (const button of document.querySelectorAll('[data-image-supply-action]')) button.disabled = !button.imageActionAvailable();
     }
 
+    function syncCurrent() {
+        return settingsFresh && settings?.configured === true && !settings.worker_paused && !settings.sync_error &&
+            typeof settings.last_reconciled_at === 'string' && Date.now() - Date.parse(settings.last_reconciled_at) <= syncMaxAge;
+    }
+
+    function listPredatesSync(asOf) {
+        return Date.parse(asOf) < Date.parse(settings.last_reconciled_at);
+    }
+
     function usageSnapshotCurrent() {
-        if ((!listFresh && !listRead) || !settingsFresh || !settings?.configured || settings.worker_paused || settings.sync_error ||
-            typeof settings.last_reconciled_at !== 'string') return false;
-        const syncedAt = Date.parse(settings.last_reconciled_at);
-        return Date.now() - syncedAt <= syncMaxAge && Date.parse(lastListAsOf) >= syncedAt;
+        return Boolean((listFresh || listRead) && lastListAsOf && syncCurrent() && !listPredatesSync(lastListAsOf));
     }
 
     function showSettings() {
@@ -199,7 +209,9 @@
             if (settings.paused_reason) labels.push((own(reasons, settings.paused_reason) && reasons[settings.paused_reason]) || '自动生图接入暂停，等待核对');
             const syncAt = diagnosticTime(settings.last_reconciled_at);
             labels.push('生图服务最近完整同步 · ' + (syncAt || '尚未完成同步'));
-            if (syncAt && Date.now() - Date.parse(settings.last_reconciled_at) > syncMaxAge) labels.push('供应状态可能过期');
+            if (settings.worker_paused) labels.push('后台同步已暂停');
+            else if (settings.sync_error) labels.push(settings.sync_error === 'deadline_exceeded' ? '同步超时，将自动重试' : '同步未完成，将自动重试');
+            else if (syncAt && Date.now() - Date.parse(settings.last_reconciled_at) > syncMaxAge) labels.push('供应状态可能过期');
         }
         if (!settingsFresh && settings) labels.push('设置可能过期');
         ui.Settings.textContent = labels.join(' · ');
@@ -323,11 +335,12 @@
 
     function drawOverview(data) {
         overview = data || null;
+        const current = usageSnapshotCurrent();
         let pool = data ? '生图池全部账号 ' + data.bindings + ' 个' : '正在读取供应账号';
         if (validNumber(data?.bindings_auth_free) && validNumber(data?.bindings_direct_image)) {
             pool += `（普通 Free 供应 ${data.bindings_auth_free} 个，生图直登 ${data.bindings_direct_image} 个）`;
         }
-        ui.OverviewCount.textContent = data ? pool + ' · 可生图 ' + data.ready + ' 个' : pool;
+        ui.OverviewCount.textContent = data && current ? pool + ' · 可生图 ' + data.ready + ' 个' : pool;
         ui.FreeCoverage.textContent = '';
         if (validNumber(data?.free_available) && validNumber(data?.free_covered) && validNumber(data?.free_covered_auth_free) && validNumber(data?.free_covered_direct_image)) {
             ui.FreeCoverage.textContent = `普通 Free 候选 ${data.free_available} 个，已接入生图 ${data.free_covered} 个（其中普通供应接入 ${data.free_covered_auth_free} 个，直登接入 ${data.free_covered_direct_image} 个）`;
@@ -336,11 +349,14 @@
         ui.BoundLabel.textContent = '已接入';
         ui.UnboundCount.textContent = data?.free_unbound ?? '—';
         ui.Generated.textContent = validNumber(data?.generated_images) ? data.generated_images + ' 张' : '—';
-        ui.TotalValue.textContent = !data ? '—' : data.quota_unknown
+        if (ui.GeneratedLabel) ui.GeneratedLabel.textContent = current || !data ? '已生成图片 · 有记录以来'
+            : !listFresh ? '累计出图 · 上次清单' : '累计出图 · 已记录';
+        ui.Total.dataset.stale = String(!current);
+        ui.TotalValue.textContent = !data ? '—' : !current ? '待同步' : data.quota_unknown
             ? (data.ready === data.quota_unknown ? '未知' : data.quota_remaining + '（已知）') : data.quota_remaining;
-        ui.TotalLimit.textContent = validNumber(data?.quota_total) && data.quota_total_unknown === 0
+        ui.TotalLimit.textContent = current && validNumber(data?.quota_total) && data.quota_total_unknown === 0
             ? '/ ' + data.quota_total : '';
-        ui.Total.title = data ? '快照中当前可派单账号的剩余额度合计' : '';
+        ui.Total.title = data && current ? '快照中当前可派单账号的剩余额度合计' : '';
         ui.DirectoryTabs.hidden = !(data?.free_unbound > 0);
         if (ui.DirectoryTabs.hidden && showUnbound) {
             showDirectory(false);
@@ -361,7 +377,7 @@
         } else if (!settings.enabled) {
             enrollmentLabel = '等待开启自动供应';
             enrollmentDescription = '开启自动供应后，后台会自动接入这些当前可用的 Free 账号。';
-        } else if (settings.paused_reason) {
+        } else if (settings.paused_reason || settings.worker_paused) {
             enrollmentLabel = '自动接入已暂停';
             enrollmentDescription = '请处理自动供应设置中显示的原因，恢复后后台会继续接入。';
         }
@@ -528,10 +544,12 @@
             if (settings?.configured === false) empty = '生图服务尚未配置。';
             else empty = listSearch ? '没有符合条件的账号。' : '暂无供应账号。';
         }
-        ui.ListNotice.textContent = empty + '清单更新时间 ' + formatDate(lastListAsOf);
+        const older = syncCurrent() && listPredatesSync(lastListAsOf);
+        ui.ListNotice.textContent = empty + '清单更新时间 ' + formatDate(lastListAsOf) +
+            (older ? ' · 早于最近完整同步，等待刷新' : '');
     }
 
-    async function loadList() {
+    async function loadList({settingsReady, retryOlder = false} = {}) {
         clearTimeout(searchTimer);
         searchTimer = null;
         listRead?.abort();
@@ -547,22 +565,25 @@
             const response = await fetchJSON('accounts?' + query, {signal: read.signal});
             if (!response.ok) throw Error();
             const data = await response.json();
+            if (settingsReady) await settingsReady;
             if (listRead !== read || !isOpen()) return;
             if (read.signal.aborted) throw read.signal.reason;
             if (!validNumber(data?.total) || !validNumber(data.overview?.bindings) || !validNumber(data.overview?.ready) ||
+                typeof data.as_of !== 'string' || !Number.isFinite(Date.parse(data.as_of)) ||
                 !Array.isArray(data.rows) ||
                 !data.rows.every(row => validNumber(row?.account_id) && row.account_id > 0)) throw Error();
             pages = Math.max(1, Math.ceil(data.total / Number(ui.PageSize.value)));
             if (page > pages) {
                 page = pages;
-                return loadList();
+                return loadList({settingsReady, retryOlder});
             }
-            drawOverview(data.overview);
+            if (retryOlder && syncCurrent() && listPredatesSync(data.as_of)) return loadList();
             lastListRefresh = refreshClock.format(new Date());
             lastListAsOf = data.as_of;
             listEmpty = !data.rows.length;
             listSearch = query.get('q');
             listFresh = true;
+            drawOverview(data.overview);
             ui.PageInfo.textContent = `第 ${page} / ${pages} 页 · ${data.total} 个账号`;
             showListNotice();
             renderRows(data.rows);
@@ -577,7 +598,11 @@
             clearTimeout(deadline);
             if (listRead === read) {
                 listRead = null;
-                if (!listFresh && displayedUsageCurrent) renderRows(displayedRows);
+                if (!listFresh && isOpen()) {
+                    if (overview) drawOverview(overview);
+                    if (displayedUsageCurrent) renderRows(displayedRows);
+                    else controls();
+                }
                 else showRefreshStatus();
             }
         }
@@ -670,10 +695,10 @@
             controls();
             return;
         }
-        void loadSettings();
+        const settingsReady = loadSettings();
         quota.updateCountdowns(ui.Rows);
         countdownTimer = setInterval(() => quota.updateCountdowns(ui.Rows), 1000);
-        void loadList();
+        void loadList({settingsReady, retryOlder: true});
         timer = setTimeout(refresh, 60000);
     }
 

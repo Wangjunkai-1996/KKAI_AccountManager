@@ -61,7 +61,7 @@ const window = new Element('window', document);
 const location = { hash: '#free-accounts' };
 const ids = ['openFreeAccounts', 'freeBack', 'freeRefresh', 'freeTitle',
     ...['Enabled', 'Settings', 'Notice', 'Retry', 'Progress', 'Search', 'ListNotice', 'Rows',
-        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'FreeCoverage', 'RefreshStatus', 'Generated', 'DirectoryTabs', 'EnabledState',
+        'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'FreeCoverage', 'RefreshStatus', 'Generated', 'GeneratedLabel', 'DirectoryTabs', 'EnabledState',
         'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'TotalLimit',
         'Pending', 'ListBody', 'Sort', 'GeneratedSort', 'RecentSort'].map(name => 'imageSupply' + name)];
 document.nodes = new Map(ids.map(id => [id, new Element('div', document)]));
@@ -165,6 +165,11 @@ async function main() {
         await document.getElementById('freeRefresh').emit('click'); await tick();
         return supply('Rows').children;
     }
+    assert.match(supply('Settings').textContent, /生图服务最近完整同步 · 尚未完成同步/);
+    assert.equal(supply('TotalValue').textContent, '待同步');
+    assert.equal(supply('TotalLimit').textContent, '');
+    assert.doesNotMatch(supply('OverviewCount').textContent, /可生图/);
+    settings = {...settings, last_reconciled_at: '2026-11-29T12:30:00Z'};
     const [host] = await showRows([row]);
     assert.match(host.textContent, /剩余额度 0/);
     assert.ok(!host.textContent.includes('<redacted>'));
@@ -292,7 +297,7 @@ async function main() {
     assert.match(malformed.textContent, /生图冷却中.*冷却结束时间待确认/);
     assert.match(exhausted.textContent, /额度已用完.*剩余额度 0/);
     assert.equal(supply('BoundLabel').textContent, '已接入');
-    assert.match(supply('Settings').textContent, /生图服务最近完整同步 · 尚未完成同步/);
+    assert.match(supply('Settings').textContent, /生图服务最近完整同步.*20:30:00/);
     await showRows([]);
     assert.match(supply('ListNotice').textContent, /暂无供应账号.*清单更新时间/);
 
@@ -308,9 +313,18 @@ async function main() {
     settings = {...settings, worker_paused: true};
     await showRows([row]);
     assert.equal(usageIsStale(), true);
+    assert.equal(supply('Enabled').checked, true);
+    assert.equal(supply('Enabled').dataset.running, 'false');
+    assert.equal(supply('EnabledState').textContent, '已暂停');
+    assert.match(supply('Settings').textContent, /后台同步已暂停/);
+    assert.equal(supply('Generated').textContent, '432 张');
+    assert.equal(supply('GeneratedLabel').textContent, '累计出图 · 已记录');
+    assert.equal(supply('Total').dataset.stale, 'true');
+    assert.equal(supply('TotalValue').textContent, '待同步');
     settings = {...settings, worker_paused: false, sync_error: 'deadline_exceeded'};
     await showRows([row]);
     assert.equal(usageIsStale(), true);
+    assert.match(supply('Settings').textContent, /同步超时，将自动重试/);
 
     // When the list arrives before recovered settings, update the rows as soon as settings arrive.
     let finishUsageSettings;
@@ -320,22 +334,42 @@ async function main() {
     assert.equal(usageIsStale(), true);
     finishUsageSettings(); await tick();
     assert.equal(usageIsStale(), false);
+    assert.equal(supply('Total').dataset.stale, 'false');
+    assert.equal(supply('TotalValue').textContent, '133');
     settingsGate = undefined;
 
     failList = true;
     await showRows([row]);
     assert.equal(usageIsStale(), true);
+    assert.equal(supply('GeneratedLabel').textContent, '累计出图 · 上次清单');
     failList = false;
     await showRows([row]);
     assert.equal(usageIsStale(), false);
     failSettings = true;
     await showRows([row]);
     assert.equal(usageIsStale(), true);
+    assert.equal(supply('EnabledState').textContent, '待核对');
     failSettings = false;
 
+    const listRequestCount = () => requests.filter(({url}) => url.startsWith('/api/image-supply/accounts?')).length;
+    settingsGate = new Promise(resolve => { finishUsageSettings = resolve; });
     listAsOf = '2026-11-29T12:29:59Z';
+    let initialReadCount = listRequestCount();
     await showRows([row]);
+    assert.equal(listRequestCount() - initialReadCount, 1);
+    assert.equal(usageIsStale(), true);
+    listAsOf = '2026-11-29T12:31:00Z';
+    finishUsageSettings(); await tick();
+    assert.equal(listRequestCount() - initialReadCount, 2);
+    assert.equal(usageIsStale(), false, 'one new request should recover a list that predates settings');
+    settingsGate = undefined;
+
+    listAsOf = '2026-11-29T12:29:59Z';
+    initialReadCount = listRequestCount();
+    await showRows([row]);
+    assert.equal(listRequestCount() - initialReadCount, 2);
     assert.equal(usageIsStale(), true, 'the list predates the reported reconciliation');
+    assert.match(supply('ListNotice').textContent, /早于最近完整同步，等待刷新/);
     settings = {...settings, last_reconciled_at: '2026-11-29T12:28:59Z'};
     await showRows([row]);
     assert.equal(usageIsStale(), true, 'the most recent successful reconciliation is over three minutes old');
@@ -380,6 +414,7 @@ async function main() {
     await supply('Enabled').emit('change'); await tick();
     assert.match(supply('Pending').textContent, /待自动接入/);
     assert.doesNotMatch(supply('Pending').textContent, /等待开启自动供应/);
+    assert.equal(supply('Enabled').dataset.running, 'true');
 
     settings = {...settings, paused_reason: 'invalid_client'};
     await document.getElementById('freeRefresh').emit('click'); await tick();
@@ -389,7 +424,7 @@ async function main() {
     failSettings = true;
     await document.getElementById('freeRefresh').emit('click'); await tick();
     assert.match(supply('Pending').textContent, /接入设置待确认/);
-    assert.match(supply('RefreshStatus').textContent, /^清单已刷新 \d{2}:\d{2}:\d{2} · 供应设置刷新失败，请重试。$/);
+    assert.match(supply('RefreshStatus').textContent, /^清单读取于 \d{2}:\d{2}:\d{2} · 供应设置刷新失败，请重试。$/);
     failList = true;
     await document.getElementById('freeRefresh').emit('click'); await tick();
     assert.equal(supply('RefreshStatus').textContent, '账号清单和供应设置刷新失败，请重试。');
@@ -412,7 +447,7 @@ async function main() {
     assert.equal(status.textContent, '刷新中…');
     finishSettings(); await tick();
     assert.equal(refresh.disabled, false);
-    assert.match(status.textContent, /^清单已刷新 \d{2}:\d{2}:\d{2}$/);
+    assert.match(status.textContent, /^清单读取于 \d{2}:\d{2}:\d{2}$/);
     settingsGate = listGate = undefined;
 
     settingsGate = new Promise(resolve => { finishSettings = resolve; });
