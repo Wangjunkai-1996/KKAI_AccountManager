@@ -93,7 +93,7 @@ func (r imageRecoveryRow) matches(remote ImageRemoteAccount) bool {
 	}
 	switch remote.DesiredState {
 	case "active":
-		return !remote.Permanent && (remote.State == "ready" || remote.State == "quota_wait") && b.WebUserID != "" && imageInstalledProfile(b, remote)
+		return !remote.Permanent && (remote.State == "ready" || remote.State == "quota_wait" || remote.State == "review_required") && b.WebUserID != "" && imageInstalledProfile(b, remote)
 	case "removed":
 		return remote.State == "removed" && (!remote.Permanent || remote.TerminalBlocked)
 	case "paused":

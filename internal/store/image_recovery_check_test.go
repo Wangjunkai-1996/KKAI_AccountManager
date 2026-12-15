@@ -9,7 +9,7 @@ import (
 func TestImageRecoveryCheckFences(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
 		{"exact", ""}, {"different_set", "evidence_incomplete"}, {"different_operation", "evidence_incomplete"}, {"identity", "evidence_incomplete"},
-		{"pending", "pending_write"}, {"changed", "snapshot_changed"}, {"conflict", ""}, {"later_scan", "evidence_incomplete"},
+		{"review_required", ""}, {"pending", "pending_write"}, {"changed", "snapshot_changed"}, {"conflict", ""}, {"later_scan", "evidence_incomplete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, ctx, _ := directImageStore(t)
@@ -19,6 +19,12 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			}
 			if tc.name == "pending" {
 				if _, err := s.db.ExecContext(ctx, "UPDATE image_tasks SET state='retry_wait' WHERE operation_id=?", r.OperationID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "review_required" {
+				r.State = "review_required"
+				if _, err := s.db.ExecContext(ctx, "UPDATE image_bindings SET state='review_required'"); err != nil {
 					t.Fatal(err)
 				}
 			}
