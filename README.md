@@ -1,5 +1,11 @@
 # OpenAI 自动登录工具
 
+## 项目定位
+
+KKAI_AUTH 是我的个人编程学习与技术研究项目，仅用于非商业学习。我希望以这个项目为长期练习，在 AI 的协助下持续理解和改进代码，积累软件设计、调试、测试和维护经验。
+
+学习中会用到 Go、Web 开发、OAuth、凭据保护和错误处理。涉及第三方服务时，遵守服务规则和授权范围。AI 协作方式见 [AGENTS.md](AGENTS.md)。
+
 ## 当前线上：指纹、首次 Free 重登与管理员登录（2026-11-20）
 
 sys1 已发布 `20261120T151449Z-admin-first-free`，访问 `https://auth.kkrich.ltd` 使用单管理员原生登录页。指纹默认“仅设备”且可选；仅新账号首次成功为 Free 时最多额外重登 3 次。管理员为 `admin`，账密保存在本机受保护且 Git 忽略的 `data/sys1-admin-login-20261120.txt`，没有退出或密码重置功能。生产 `OPENAI_LOGIN_ADMIN_CONFIG=/var/lib/openai-login/data/admin.json`，后续发布使用 `--auth-mode session`。

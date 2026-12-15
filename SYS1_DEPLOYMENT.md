@@ -699,9 +699,9 @@ ssh sys1 'curl -fsS http://127.0.0.1:18082/health'
 1. 在 Mac 构建 Linux amd64 二进制和匹配源码的浏览器 smoke 测试二进制，准备匹配的 Playwright driver、Node 和 Chrome。
 2. 每次使用新的目录 `/opt/openai-login/releases/<release-id>`。root 复制可执行程序后明确设置 `node` 和 `openai-login-web` 为 `0755`；driver 目录及文件必须允许服务用户遍历、读取。hash 相同不代表权限正确，不能用 root 执行成功替代服务身份验证。
 3. 切换前，以 `openai-login.service` 实际 `User`，对候选与回滚 release **分别**运行 `verify-runtime.sh <release-absolute-path> <smoke-binary-absolute-path>`。必须保留服务实际 DISPLAY/XAUTHORITY/Chrome 配置；`PrivateTmp=yes` 时需进入其挂载命名空间才能访问 Xauthority。脚本强制验证 Node、driver、原生 Chrome 及 Playwright 有头/无头浏览器，测试空白页面不提交账号；任一项失败禁止切换。脚本只验收，不自动修改文件或发布。
-4. 隔离候选数据库、关闭自动恢复且不配置 Sub2，清除副本内显式交付/资料任务。验证 health、ready、静态资源、数据库完整性和回滚兼容；切换前完成已授权单账号真实登录验收，凭据只保存在隔离数据库。
+4. 隔离候选数据库、关闭自动恢复且不配置 Sub2，清除副本内显式交付/资料任务。验证 health、ready、静态资源、数据库完整性和回滚兼容。真实账号 OAuth 不属于默认发布门槛；仅在用户明确要求时执行，并使用用户指定的已授权账号，凭据只保存在隔离数据库。
 5. 保留现有 release；确认在途任务归零，停服后复查，并创建 SQLite 一致性备份。原子切换 `current`，启动服务，检查实际二进制、health、ready、有效路由、socket、公网认证与后台巡检。
-6. 切换后再次以新服务实际环境运行浏览器 smoke 和已授权单账号 OAuth，并在至少一轮巡检后延迟复核。登录失败、`browser_runtime_permission`、panic、数据库与存储错误必须进入日志聚合；仅统计 OAuth HTTP 401/403/5xx 会漏掉浏览器初始化故障。
+6. 切换后以新服务实际环境运行浏览器 smoke，并在至少一轮巡检后延迟复核。真实账号 OAuth 仅在用户明确要求时执行；不因跳过 OAuth 而跳过服务健康、认证边界、有效路由、巡检进度、数据库完整性、回滚准备或错误日志检查。`browser_runtime_permission`、panic、数据库与存储错误必须进入日志聚合；仅统计 OAuth HTTP 401/403/5xx 会漏掉浏览器初始化故障。
 7. 用户已要求禁止自动回滚。验收失败时保留新版本和证据，诊断并修复；只有获得用户明确回滚指示后才原子切回已验证的 release。切回前重新确认无在途单次任务，回滚只切版本，不覆盖业务数据库；单一运行环境权限错误可保留证据后原地修复并完成相同验收。
 8. 不把账号凭据、代理密码、token 或浏览器任意错误正文写入发布记录。只保留固定错误分类与脱敏指标。
 
