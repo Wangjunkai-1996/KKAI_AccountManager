@@ -150,6 +150,12 @@ func (s *Store) FinishImageRecoveryCheck(ctx context.Context, check *ImageRecove
 			block = "pending_write"
 		}
 	}
+	if block == "" {
+		cfg.PausedReason = ""
+		cfg.PausedAt = nil
+		cfg.ConflictReason = ""
+		cfg.ConflictCount = 0
+	}
 	cfg.RecoveryBlockReason = block
 	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
 		return err

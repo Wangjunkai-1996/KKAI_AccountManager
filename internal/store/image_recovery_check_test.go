@@ -75,7 +75,13 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg, err := s.ImageSupplySettings(ctx)
-			if err != nil || cfg.ConflictCount != count || cfg.RecoveryBlockReason != tc.want || !cfg.LastReconciledAt.Equal(now) || cfg.PausedAt == nil {
+			cleared := tc.name == "exact" || tc.name == "review_required"
+			wantCount := count
+			if cleared {
+				wantCount = 0
+			}
+			if err != nil || (cfg.PausedReason == "") != cleared || (cfg.PausedAt == nil) != cleared ||
+				cfg.ConflictCount != wantCount || cfg.RecoveryBlockReason != tc.want || !cfg.LastReconciledAt.Equal(now) {
 				t.Fatalf("unexpected diagnostics %+v %v", cfg, err)
 			}
 			if tc.name == "later_scan" || tc.name == "conflict" {
