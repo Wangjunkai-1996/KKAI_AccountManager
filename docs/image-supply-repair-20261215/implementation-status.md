@@ -4,12 +4,16 @@
 
 以下补充更新原记录中的 C3/C4 边界。独立核查成功后，现已在同一事务内清除完整性暂停及其诊断，并把恢复时间、原暂停时间与固定原因码、冲突代次/次数、核对回执数量加密保存到现有 `store_meta`。每代只写一条独立审计记录；审计写失败时整笔恢复回滚，不新增表或迁移。
 
-已结算且身份、操作和全部修订匹配的安装回执，允许 `ready` 与 `quota_wait` 双向变化。额度只影响当前可调度性，不再阻断全局恢复；`review_required` 仍须精确相等。恢复核查不修改绑定或任务回执，不重开已停止任务。永久/终态标记、缺行、未决写入、过期快照和并发代次检查仍生效。
+已结算且身份、操作和全部修订匹配的回执，按持久 `installed` 结果证明过去的安装：结果的接受/生效修订须匹配，凭据修订须为正且不超过当前版本。后续 `ready`、`quota_wait`、`reauth_required`、`review_required` 是当前健康状态，变化不再否定已经完成的同一安装。未知状态、未完成验证、身份/修订矛盾继续阻止恢复。
 
-本轮新增状态矩阵、额度切换叠加身份/修订错误、审计失败回滚、重复完成不重复审计和持久回执不变检查。定向验证命令如下；发布结果另由当次 release 的验收证据记录，以下历史实施表不代表本次线上状态。
+没有历史结果的旧任务保留原精确状态匹配及 `ready`/`quota_wait` 兼容；不补造历史，不借此允许重新授权或审核状态变化。明确矛盾的历史结果不能回落到兼容分支。恢复核查不修改绑定、历史或任务，不授予可调度性，也不放宽首次安装及自动重登的证据要求。
+
+完整性暂停期间继续保存失效观察，但暂不创建增加管理修订的自动重授权任务，避免新意图阻止核查、核查又阻止任务执行。恢复后的普通扫描再按原可信失效证据与去重规则入队。缺少观察身份的失效账号仍不可调度、不自动重登。永久/终态标记、缺行、未决写入、过期快照和并发代次检查仍生效。
+
+本轮新增状态矩阵、旧回执兼容、历史结果与修订反例、暂停恢复至重新授权的完整生命周期、身份/修订保护、审计失败回滚、重复完成不重复审计和持久回执不变检查。定向验证命令如下；发布结果另由当次 release 的验收证据记录，以下历史实施表不代表本次线上状态。
 
 ```sh
-env GOTOOLCHAIN=local GOPROXY=off go test -race ./internal/store -run '^Test(ImageRecoveryCheck|ImageSupplyDiagnostics|ImageOperationHistory)' -count=1 -timeout=90s
+env GOTOOLCHAIN=local GOPROXY=off go test -race ./internal/store -run '^Test(ImageRecovery|ImageSupply|ImageOperationHistory|ImageDirectReauthorization|ImageBatchLoginQuotaUnknownRuntime)' -count=1 -timeout=90s
 env GOTOOLCHAIN=local GOPROXY=off go test -race ./cmd/server -run '^Test(ImageRecoverySnapshot|ImageSupplySync)' -count=1 -timeout=90s
 git diff --check
 ```

@@ -2179,7 +2179,9 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 			return err
 		}
 	}
-	if confirmedInvalid && !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && row.State == "reauth_required" &&
+	// Retain the installed revision for the independent integrity check. Once
+	// recovered, the next scan can enqueue reauthorization through this same path.
+	if !integrityPause(cfg.PausedReason) && confirmedInvalid && !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && row.State == "reauth_required" &&
 		b.ManagedRevision == row.ActiveRevision && row.AcceptedRevision == row.ActiveRevision {
 		a, err := imageSourceFor(ctx, tx, row.AccountID)
 		if err != nil {

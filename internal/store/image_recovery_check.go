@@ -36,12 +36,14 @@ type ImageRecoveryCheck struct {
 type imageRecoveryRow struct {
 	binding       imageBinding
 	operation     string
+	result        imageOperationResult
 	sent, pending bool
+	legacy        bool
 }
 
 func readImageRecoveryRows(ctx context.Context, tx *sql.Tx, cfg imageConfig) (map[int64]imageRecoveryRow, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT `+qualifiedImageColumns("b", imageBindingColumns)+`,
- coalesce(t.operation_id,''),coalesce(t.sent=1 AND t.state='done' AND t.desired_state=b.desired_state
+ coalesce(t.operation_id,''),coalesce(t.result_json,'{}'),coalesce(t.sent=1 AND t.state='done' AND t.desired_state=b.desired_state
  AND t.permanent=b.permanent AND t.enrollment_source=b.enrollment_source AND t.phase IN ('apply','verify'),0),
  EXISTS(SELECT 1 FROM image_tasks p WHERE p.binding_id=b.id AND p.sent=1
  AND p.state NOT IN ('done','superseded'))
@@ -54,13 +56,17 @@ func readImageRecoveryRows(ctx context.Context, tx *sql.Tx, cfg imageConfig) (ma
 	result := make(map[int64]imageRecoveryRow)
 	for rows.Next() {
 		var r imageRecoveryRow
-		var raw string
-		if err = rows.Scan(append(r.binding.scanValues(&raw), &r.operation, &r.sent, &r.pending)...); err != nil {
+		var raw, resultJSON string
+		if err = rows.Scan(append(r.binding.scanValues(&raw), &r.operation, &resultJSON, &r.sent, &r.pending)...); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(raw), &r.binding.Remote); err != nil {
 			return nil, err
 		}
+		if err = json.Unmarshal([]byte(resultJSON), &r.result); err != nil {
+			return nil, err
+		}
+		r.legacy = resultJSON == "{}" // The schema's original history default.
 		result[r.binding.AccountID] = r
 	}
 	return result, rows.Err()
@@ -85,23 +91,32 @@ func (s *Store) BeginImageRecoveryCheck(ctx context.Context, at time.Time) (*Ima
 
 func (r imageRecoveryRow) matches(remote ImageRemoteAccount) bool {
 	b := r.binding
-	// Quota changes affect dispatch availability, not the installed receipt.
-	sameState := b.State == remote.State || remote.DesiredState == "active" &&
-		(b.State == "ready" || b.State == "quota_wait") && (remote.State == "ready" || remote.State == "quota_wait")
 	if !r.sent || r.operation == "" || r.operation != remote.OperationID || b.Remote.OperationID != r.operation ||
 		b.SourceInstance != remote.SourceInstance || b.AccountID != remote.AccountID || b.ManagedRevision != b.AcceptedRevision ||
-		b.AcceptedRevision != remote.AcceptedRevision || b.ActiveRevision != remote.ActiveRevision || b.ActiveRevision != b.AcceptedRevision ||
-		b.CredentialRevision != remote.CredentialRevision || b.DesiredState != remote.DesiredState || !sameState ||
+		b.AcceptedRevision <= 0 || b.AcceptedRevision != remote.AcceptedRevision || b.ActiveRevision != remote.ActiveRevision || b.ActiveRevision != b.AcceptedRevision ||
+		b.CredentialRevision != remote.CredentialRevision || b.DesiredState != remote.DesiredState ||
 		b.TerminalBlocked != remote.TerminalBlocked || b.Permanent != remote.Permanent {
 		return false
 	}
 	switch remote.DesiredState {
 	case "active":
-		return !remote.Permanent && (remote.State == "ready" || remote.State == "quota_wait" || remote.State == "review_required") && b.WebUserID != "" && imageInstalledProfile(b, remote)
+		// Prove the installed operation from its durable result. Later health
+		// observations do not grant dispatch or permission to reauthorize.
+		installed := r.result.Outcome == "installed" && r.result.AcceptedRevision == b.AcceptedRevision &&
+			r.result.ActiveRevision == b.ActiveRevision && r.result.CredentialRevision > 0 && r.result.CredentialRevision <= b.CredentialRevision
+		// Preserve legacy matching without inventing operation history. Only a
+		// recorded installation can explain reauth or review state transitions.
+		if r.legacy {
+			installed = b.State == remote.State && remote.State != "reauth_required" ||
+				(b.State == "ready" || b.State == "quota_wait") && (remote.State == "ready" || remote.State == "quota_wait")
+		}
+		return installed &&
+			!remote.Permanent && (remote.State == "ready" || remote.State == "quota_wait" || remote.State == "reauth_required" || remote.State == "review_required") &&
+			b.WebUserID != "" && imageInstalledProfile(b, remote)
 	case "removed":
-		return remote.State == "removed" && (!remote.Permanent || remote.TerminalBlocked)
+		return b.State == remote.State && remote.State == "removed" && (!remote.Permanent || remote.TerminalBlocked)
 	case "paused":
-		return remote.State == "paused" && !remote.Permanent && !remote.TerminalBlocked
+		return b.State == remote.State && remote.State == "paused" && !remote.Permanent && !remote.TerminalBlocked
 	}
 	return false
 }

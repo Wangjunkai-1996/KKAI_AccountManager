@@ -13,8 +13,13 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 		{"exact", ""}, {"different_set", "evidence_incomplete"}, {"different_operation", "evidence_incomplete"}, {"identity", "evidence_incomplete"},
 		{"review_required", ""}, {"pending", "pending_write"}, {"changed", "snapshot_changed"}, {"conflict", ""}, {"later_scan", "evidence_incomplete"},
 		{"ready_to_quota_wait", ""}, {"quota_wait_to_ready", ""},
-		{"ready_to_review", "evidence_incomplete"}, {"quota_wait_to_review", "evidence_incomplete"},
-		{"review_to_ready", "evidence_incomplete"}, {"review_to_quota_wait", "evidence_incomplete"},
+		{"ready_to_review", ""}, {"quota_wait_to_review", ""},
+		{"review_to_ready", ""}, {"review_to_quota_wait", ""},
+		{"ready_to_reauth", ""}, {"unknown_state", "evidence_incomplete"},
+		{"pending_validation", "evidence_incomplete"}, {"draining", "evidence_incomplete"},
+		{"legacy_exact", ""}, {"legacy_transition", ""},
+		{"contradictory_history", "evidence_incomplete"},
+		{"null_history", "evidence_incomplete"},
 		{"workspace", "evidence_incomplete"}, {"accepted_revision", "evidence_incomplete"},
 		{"active_revision", "evidence_incomplete"}, {"credential_revision", "evidence_incomplete"},
 		{"permanent", "evidence_incomplete"}, {"terminal", "evidence_incomplete"},
@@ -28,6 +33,18 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			}
 			if tc.name == "pending" {
 				if _, err := s.db.ExecContext(ctx, "UPDATE image_tasks SET state='retry_wait' WHERE operation_id=?", r.OperationID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "legacy_exact" || tc.name == "legacy_transition" || tc.name == "contradictory_history" || tc.name == "null_history" {
+				result := "{}"
+				if tc.name == "contradictory_history" {
+					result = `{"outcome":"validation_failed"}`
+				}
+				if tc.name == "null_history" {
+					result = "null"
+				}
+				if _, err := s.db.ExecContext(ctx, "UPDATE image_tasks SET result_json=? WHERE operation_id=?", result, r.OperationID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -70,12 +87,18 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 				r.State = "quota_wait"
 			}
 			switch tc.name {
-			case "exact", "quota_wait_to_ready", "review_to_ready":
+			case "exact", "quota_wait_to_ready", "review_to_ready", "legacy_exact", "contradictory_history", "null_history":
 				r.State = "ready"
 			case "ready_to_review", "quota_wait_to_review":
 				r.State = "review_required"
 			case "review_to_quota_wait":
 				r.State = "quota_wait"
+			case "ready_to_reauth":
+				r.State = "reauth_required"
+			case "unknown_state":
+				r.State = "unknown"
+			case "pending_validation", "draining":
+				r.State = tc.name
 			case "different_set":
 				r.AccountID++
 			case "different_operation":
@@ -115,7 +138,7 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 				t.Fatalf("unexpected recovery error: %v", err)
 			}
 			cfg, err := s.ImageSupplySettings(ctx)
-			cleared := tc.name == "exact" || tc.name == "review_required" || tc.name == "ready_to_quota_wait" || tc.name == "quota_wait_to_ready"
+			cleared := tc.want == "" && tc.name != "conflict" && tc.name != "audit_failure"
 			wantCount := count
 			if cleared {
 				wantCount = 0
