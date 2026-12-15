@@ -81,6 +81,131 @@ func TestImageSupplyLoginFallsBackBeforeOneBrowserAttempt(t *testing.T) {
 	}
 }
 
+func TestDirectImageLoginFailureAutomaticallyLeavesPool(t *testing.T) {
+	for _, tc := range []struct {
+		name, stage string
+		status      int
+		remove      bool
+	}{
+		{"confirmed", login.LoginStageEmail, http.StatusBadRequest, true},
+		{"ordinary_404", login.LoginStageEmail, 0, true},
+		{"wrong_stage", login.LoginStagePassword, http.StatusBadRequest, false},
+		{"rate_limit", login.LoginStageEmail, http.StatusTooManyRequests, false},
+		{"no_browser_start", login.LoginStageEmail, http.StatusBadRequest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			s, h, logins := newBatchLoginFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.name != "ordinary_404" || r.Method != http.MethodGet {
+					t.Error("unexpected request to the simulated target")
+				}
+				reads.Add(1)
+				http.NotFound(w, r)
+			}))
+			original := batchAdmit(t, h)
+			task := claimBatchWork(t, s, "login")
+			if err := s.store.MarkImageLoginStarted(s.ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name != "no_browser_start" {
+				if err := s.store.BeginImageLoginBrowserAttempt(s.ctx, task); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Start at the local persistence boundary. No browser or login provider runs.
+			failure := store.Failure{Code: login.LoginErrorEmailVerificationRequired, Stage: tc.stage, HTTPStatus: tc.status}
+			settled, err := s.store.SettleImageLoginFailure(s.ctx, task, failure, failure.Code)
+			if err != nil || !settled || logins.Load() != 0 {
+				t.Fatalf("local failure settlement %v, %v", settled, err)
+			}
+			account, err := s.store.GetAccountByID(s.ctx, original.AccountID)
+			if err != nil || account.IsTerminalUnavailable() {
+				t.Fatalf("failure incorrectly retired the source account, %v", err)
+			}
+			if !tc.remove {
+				got := batchQueryReceipt(t, h, imageTestKey)
+				if !got.Stopped() || got.LoginProgress == nil || got.LoginProgress.Removal != nil ||
+					got.LoginProgress.Retirement != nil || got.Relation != "current" || got.RetryAllowed {
+					t.Fatalf("invalid evidence changed the pool binding %+v", got)
+				}
+				if control, err := s.store.ClaimImageTask(s.ctx, "control"); err != nil || control != nil {
+					t.Fatalf("unexpected control work %+v, %v", control, err)
+				}
+				return
+			}
+			check := func(want string) *store.ImageLoginPoolRemoval {
+				t.Helper()
+				got := batchQueryTimeline(t, h, imageTestKey)
+				p := got.LoginProgress
+				if got.OperationID != original.OperationID || got.Relation != "superseded" || got.TaskState != "canceled" ||
+					got.Stopped() || got.RetryAllowed || got.NextRetryAt != nil || p == nil || p.Outcome != "failed" ||
+					p.ReasonCode == nil || *p.ReasonCode != failure.Code || p.Retirement != nil || p.Removal == nil ||
+					p.Removal.State != want || (p.Removal.RemovedAt != nil) != (want == "confirmed") ||
+					got.Timeline.Steps["login"].State != "failed" || got.Timeline.Steps["apply"].State != "skipped" ||
+					got.Timeline.Steps["verify"].State != "skipped" {
+					t.Fatalf("wanted %s with original failure, got %+v and %+v", want, got, p)
+				}
+				return p.Removal
+			}
+			check("pending")
+			removal := claimBatchWork(t, s, "control")
+			if removal.BindingID != task.BindingID || removal.DesiredState != "removed" || removal.Permanent ||
+				!removal.Automatic || removal.Sent || removal.ManagedRevision <= task.ManagedRevision {
+				t.Fatalf("unexpected removal task %+v", removal)
+			}
+			if tc.name == "ordinary_404" {
+				s.executeControl(removal)
+				if reads.Load() != 1 {
+					t.Fatal("expected one point read")
+				}
+				check("unconfirmed")
+				return
+			}
+			proof := store.ImageRemoteAccount{SourceInstance: task.SourceInstance, AccountID: task.AccountID,
+				OperationID: removal.OperationID, AcceptedRevision: removal.ManagedRevision, ActiveRevision: removal.ManagedRevision,
+				DesiredState: "removed", State: "removed"}
+			reconcile := func(row store.ImageRemoteAccount) error {
+				return s.store.ReconcileImageAccount(s.ctx, task.TargetInstance, row)
+			}
+			if err := reconcile(proof); !errors.Is(err, store.ErrImageConflict) {
+				t.Fatalf("accepted receipt before send, %v", err)
+			}
+			check("pending")
+			if err := s.store.MarkImageTaskSent(s.ctx, removal); err != nil {
+				t.Fatal(err)
+			}
+			wrong := proof
+			wrong.OperationID = task.OperationID
+			if err := reconcile(wrong); !errors.Is(err, store.ErrImageConflict) {
+				t.Fatalf("accepted a different operation, %v", err)
+			}
+			check("pending")
+			if err := reconcile(proof); err != nil {
+				t.Fatal(err)
+			}
+			first := check("confirmed")
+			if err := reconcile(proof); err != nil {
+				t.Fatal(err)
+			}
+			w := h.call(http.MethodPost, imageBatchURL, imageTestBody)
+			checkBatchResponse(t, w, http.StatusOK)
+			var replay struct {
+				Replayed bool
+				Receipt  store.ImageLoginReceipt
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &replay); err != nil {
+				t.Fatal(err)
+			}
+			p := replay.Receipt.LoginProgress
+			if !replay.Replayed || replay.Receipt.OperationID != original.OperationID || p == nil || p.Outcome != "failed" ||
+				p.ReasonCode == nil || *p.ReasonCode != failure.Code || p.Retirement != nil || p.Removal == nil ||
+				p.Removal.State != "confirmed" || p.Removal.RemovedAt == nil || !p.Removal.RemovedAt.Equal(*first.RemovedAt) {
+				t.Fatalf("replay lost the original failure or first confirmation %+v", p)
+			}
+		})
+	}
+}
+
 func TestImageSupplyRecoversLostReceiptAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	db := filepath.Join(t.TempDir(), "accounts.db")

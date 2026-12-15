@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -26,6 +27,9 @@ type imageSupplyService struct {
 	wg            sync.WaitGroup
 	storageFailed atomic.Bool
 	syncError     atomic.Value // last incomplete pass, fixed code only
+	syncMu        sync.Mutex
+	syncRound     uint64
+	recoveryMu    sync.Mutex
 	loginBrowser  atomic.Pointer[imageLoginBrowserTracker]
 	loginWake     chan struct{}
 	controlWake   chan struct{}
@@ -83,6 +87,9 @@ func newImageSupplyService(history *store.Store, service *login.Service) (*image
 			return nil, err
 		}
 	}
+	if client != nil {
+		s.syncError.Store("snapshot_incomplete")
+	}
 	return s, nil
 }
 func (s *imageSupplyService) Start() {
@@ -117,11 +124,15 @@ func (s *imageSupplyService) loop(lane string) {
 		wake = s.controlWake
 	}
 	for s.ctx.Err() == nil {
+		if lane == "control" && s.storageFailed.Load() && time.Now().After(nextReconcile) {
+			s.inspectPausedStorage()
+			nextReconcile = time.Now().Add(time.Minute)
+		}
 		if !s.storageFailed.Load() {
 			reconciledOld := false
 			if lane == "control" {
 				s.storageError(s.store.ReconcileImageCredentialRepairs(s.ctx))
-				if time.Now().After(nextReconcile) {
+				if !s.storageFailed.Load() && time.Now().After(nextReconcile) {
 					s.reconcile()
 					nextReconcile = time.Now().Add(time.Minute)
 				}
@@ -155,6 +166,21 @@ func (s *imageSupplyService) loop(lane string) {
 		case <-wake:
 		}
 	}
+}
+
+// A successful read does not resolve an uncertain write.
+func (s *imageSupplyService) inspectPausedStorage() {
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	pending, err := s.store.InspectImageStorage(ctx)
+	if s.ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		log.Printf("生图供应停写核查 code=%s", storageErrorCode(err))
+		return
+	}
+	log.Printf("生图供应停写核查 readable=true pending_write=%t", pending)
 }
 
 func (s *imageSupplyService) reconcileSuperseded() bool {
@@ -315,18 +341,36 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, code, submittedEmail string, evidence ...store.ImageLoginBrowserObservation) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	info := login.DescribeError(failure)
-	if err := s.store.RecordImageLoginFailure(ctx, task, store.Failure{Stage: info.Stage, Code: code, HTTPStatus: info.HTTPStatus, Retryable: info.Retryable}, evidence...); err != nil {
+	detail := store.Failure{Stage: info.Stage, Code: code, HTTPStatus: info.HTTPStatus, Retryable: info.Retryable}
+	terminal, httpStatus, official := login.WebImageTerminal(failure, submittedEmail)
+	state, reason, next := confirmationFailure(failure, task.Attempts)
+	stopReason := ""
+	if !official && (state == store.PlanRequiresAction || task.Attempts >= 2) {
+		stopReason = reason
+		if stopReason == "" {
+			stopReason = "login_failed"
+		}
+	}
+	settled, err := s.store.SettleImageLoginFailure(ctx, task, detail, stopReason, evidence...)
+	if err != nil || settled {
 		cancel()
-		s.taskError(task, err)
+		if err != nil {
+			s.taskError(task, err)
+		} else if detail.Code == "email_verification_required" {
+			select {
+			case s.controlWake <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
-	// Retirement supersedes this login task with the existing removal command.
+	// Only a separately verified official terminal response can retire an account.
 	if err := s.store.CheckImageTask(ctx, task); err != nil {
 		cancel()
 		s.taskError(task, err)
 		return
 	}
-	if terminal, httpStatus, ok := login.WebImageTerminal(failure, submittedEmail); ok {
+	if official {
 		err := s.store.RetireImageLoginAccount(ctx, task, submittedEmail, terminal, httpStatus)
 		cancel()
 		if err != nil {
@@ -334,13 +378,7 @@ func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, c
 		}
 		return
 	}
-	state, reason, next := confirmationFailure(failure, task.Attempts)
 	cancel()
-	directChallenge := task.EnrollmentSource == store.ImageSourceDirect && code == login.LoginErrorCloudflareChallenge && info.Stage == login.LoginStageChallenge
-	if state == store.PlanRequiresAction || task.Attempts >= 2 && !directChallenge {
-		s.settle(task, "review_required", reason, 0)
-		return
-	}
 	delay := time.Minute
 	if task.EnrollmentSource == store.ImageSourceDirect && reason == "challenge" {
 		delay = max(delay, recoveryRetryAfterDuration(classifyRecoveryLoginError(failure).RetryAfterSeconds))
@@ -403,7 +441,15 @@ func (s *imageSupplyService) executeControl(task store.ImageTask) {
 	// still be read back while disabled.
 	if err = s.store.MarkImageTaskSent(ctx, task); err != nil {
 		if errors.Is(err, store.ErrImageReadOnly) {
-			s.settle(task, "retry_wait", "credentials_changed", time.Minute)
+			if task.DesiredState == "removed" {
+				if task.Sent {
+					s.settle(task, "retry_wait", "pending_validation", time.Minute)
+				} else {
+					s.settle(task, "review_required", "source_changed", 0)
+				}
+			} else {
+				s.settle(task, "retry_wait", "credentials_changed", time.Minute)
+			}
 		} else {
 			s.taskError(task, err)
 		}
@@ -429,6 +475,9 @@ func (s *imageSupplyService) remoteError(task store.ImageTask, err error) {
 		if failure.retryAfter > delay {
 			delay = failure.retryAfter
 		}
+	} else if !errors.Is(err, store.ErrImageStale) && !errors.Is(err, store.ErrImageConflict) && !errors.Is(err, store.ErrImageInvalid) {
+		s.storageError(err)
+		return
 	}
 	if errors.Is(err, store.ErrImageStale) {
 		code = "target_state_regressed"
@@ -442,48 +491,89 @@ func (s *imageSupplyService) remoteError(task store.ImageTask, err error) {
 	}
 	if code == "integration_auth" || code == "target_instance_mismatch" || code == "target_state_regressed" || code == "reconcile_conflict" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		s.storageError(s.store.SetImageSupplyStatus(ctx, code, nil))
+		s.recordImagePause(ctx, code, err)
 		cancel()
+		if s.storageFailed.Load() {
+			return
+		}
 	}
 	// Never discard an uncertain PUT payload. Its point receipt resolves it.
 	s.settle(task, "retry_wait", code, delay)
 }
-func (s *imageSupplyService) reconcile() {
-	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+func (s *imageSupplyService) recordImagePause(ctx context.Context, code string, cause error) {
+	if code == "reconcile_conflict" || code == "target_state_regressed" {
+		event := store.NewImageConflictEvent()
+		err := s.store.RecordImageConflict(ctx, code, cause, event)
+		if err != nil && ctx.Err() == nil && !errors.Is(err, store.ErrImageInvalid) {
+			// A failed commit may already be durable. Re-use the exact event.
+			err = s.store.RecordImageConflict(ctx, code, cause, event)
+		}
+		s.storageError(err)
+		return
+	}
+	s.storageError(s.store.SetImageSupplyStatus(ctx, code, nil))
+}
+
+func (s *imageSupplyService) setRecoveryBlock(code string, guard *store.ImageSyncGuard) {
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 	defer cancel()
+	s.storageError(s.store.SetImageRecoveryBlock(ctx, code, guard))
+}
+
+func (s *imageSupplyService) reconcile() {
+	// Each page request is already bounded to 15s. Leave room for the
+	// one-minute interval before the next pass and the 3m freshness limit.
+	ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
+	defer cancel()
+	s.syncMu.Lock()
+	s.syncRound++
+	round := s.syncRound
+	s.syncMu.Unlock()
+	guard, err := s.store.BeginImageSync(ctx)
+	fail := func(stage string, err error) {
+		s.syncMu.Lock()
+		defer s.syncMu.Unlock()
+		if round == s.syncRound {
+			s.syncFailureGuarded(ctx, stage, err, guard)
+		}
+	}
+	if err != nil {
+		fail("begin", err)
+		return
+	}
+	seen := make(map[int64]string)
+	var revision, block string
 	after := int64(0)
 	for {
-		rows, next, err := s.client.list(ctx, after)
+		rows, next, version, err := s.client.listPage(ctx, after)
 		if err != nil {
-			code := "invalid_response"
-			var failure *imageManagementError
-			if errors.As(err, &failure) {
-				code = failure.code
-				if code == "integration_auth" || code == "target_instance_mismatch" {
-					s.storageError(s.store.SetImageSupplyStatus(ctx, code, nil))
-				}
+			fail("list", err)
+			return
+		}
+		if after == 0 {
+			revision = version
+		} else if revision == "" || version == "" {
+			block = "snapshot_unavailable"
+		} else if revision != version {
+			s.syncMu.Lock()
+			if round == s.syncRound {
+				s.syncError.Store("snapshot_incomplete")
+				s.setRecoveryBlock("snapshot_changed", guard)
 			}
-			if ctx.Err() != nil && (code == "transport" || code == "invalid_response") {
-				code = storageErrorCode(ctx.Err())
-			}
-			s.syncError.Store(code)
+			s.syncMu.Unlock()
 			return
 		}
 		for _, row := range rows {
-			if err = s.store.ReconcileImageAccount(ctx, s.client.target, row); err != nil {
-				if errors.Is(err, store.ErrImageStale) || errors.Is(err, store.ErrImageConflict) {
-					s.syncError.Store("reconcile_conflict")
-					reason := store.ImageReconcileConflictReason(err)
-					log.Printf("生图供应同步未完成 stage=account code=reconcile_conflict reason=%s", reason)
-					s.storageError(s.store.SetImageSupplyStatus(ctx, "reconcile_conflict", nil))
-				} else {
-					code := storageErrorCode(err)
-					if errors.Is(err, store.ErrImageInvalid) {
-						code = "invalid_response"
-					}
-					s.syncError.Store(code)
-					s.storageError(err)
-				}
+			seen[row.AccountID] = row.OperationID
+			s.syncMu.Lock()
+			if round != s.syncRound || s.storageFailed.Load() {
+				s.syncMu.Unlock()
+				return
+			}
+			err = s.store.ReconcileImageAccount(ctx, s.client.target, row)
+			s.syncMu.Unlock()
+			if err != nil {
+				fail("account", err)
 				return
 			}
 		}
@@ -492,13 +582,103 @@ func (s *imageSupplyService) reconcile() {
 		}
 		after = *next
 	}
+	s.syncMu.Lock()
+	if round != s.syncRound || s.storageFailed.Load() {
+		s.syncMu.Unlock()
+		return
+	}
 	now := time.Now().UTC()
-	if err := s.store.SetImageSupplyStatus(ctx, "", &now); err != nil {
-		s.syncError.Store(storageErrorCode(err))
+	err = s.store.CompleteImageSupplySync(ctx, now, seen, block, guard)
+	if errors.Is(err, store.ErrImageStale) {
+		s.syncError.Store("snapshot_incomplete")
+	} else if err != nil {
+		s.syncFailureGuarded(ctx, "complete", err, guard)
+	} else {
+		s.syncError.Store("")
+	}
+	s.syncMu.Unlock()
+	if err == nil && block == "" && len(seen) > 0 && guard.IntegrityPaused() {
+		s.checkRecovery(round, now)
+	}
+}
+
+func (s *imageSupplyService) checkRecovery(round uint64, at time.Time) {
+	if !s.recoveryMu.TryLock() {
+		return
+	}
+	defer s.recoveryMu.Unlock()
+	ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
+	defer cancel()
+	check, err := s.store.BeginImageRecoveryCheck(ctx, at)
+	if err != nil || check == nil {
 		s.storageError(err)
 		return
 	}
-	s.syncError.Store("")
+	rows, block := s.client.recoverySnapshot(ctx)
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	if s.ctx.Err() != nil || s.storageFailed.Load() || round != s.syncRound {
+		return
+	}
+	saveCtx, stop := context.WithTimeout(s.ctx, 10*time.Second)
+	defer stop()
+	if ctx.Err() != nil {
+		block = "check_timeout"
+	}
+	s.storageError(s.store.FinishImageRecoveryCheck(saveCtx, check, rows, block))
+}
+
+func (s *imageSupplyService) syncFailure(ctx context.Context, stage string, err error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	s.syncRound++
+	s.syncFailureGuarded(ctx, stage, err, nil)
+}
+
+func (s *imageSupplyService) syncFailureGuarded(ctx context.Context, stage string, err error, guard *store.ImageSyncGuard) {
+	code := storageErrorCode(err)
+	var remote *imageManagementError
+	switch {
+	case errors.As(err, &remote):
+		code = remote.code
+		if ctx.Err() != nil && (code == "transport" || code == "invalid_response") {
+			code = storageErrorCode(ctx.Err())
+		}
+	case errors.Is(err, store.ErrImageStale), errors.Is(err, store.ErrImageConflict):
+		code = "reconcile_conflict"
+	case errors.Is(err, store.ErrImageInvalid):
+		code = "invalid_response"
+	case ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone) || code == "sqlite_9"):
+		// database/sql may already have rolled back, or SQLite may report
+		// SQLITE_INTERRUPT. This pass only reads remote receipts and uses
+		// replayable local transactions. Keep task write failures fail-closed.
+		code = storageErrorCode(ctx.Err())
+	default:
+		s.storageError(err)
+	}
+	if code == "canceled" && ctx.Err() != nil {
+		return
+	}
+	s.syncError.Store(code)
+	if remote != nil && remote.cursorInvalid {
+		s.setRecoveryBlock("cursor_invalid", guard)
+	} else if remote != nil && remote.snapshotInvalid {
+		s.setRecoveryBlock("snapshot_unavailable", guard)
+	} else if code == "deadline_exceeded" || remote != nil && remote.timedOut {
+		s.setRecoveryBlock("check_timeout", guard)
+	}
+	if reason := store.ImageReconcileConflictReason(err); reason != "" {
+		log.Printf("生图供应同步未完成 stage=%s code=%s reason=%s", stage, code, reason)
+	} else {
+		log.Printf("生图供应同步未完成 stage=%s code=%s", stage, code)
+	}
+	switch code {
+	case "integration_auth", "target_instance_mismatch", "reconcile_conflict":
+		// Persist integrity pauses even if the listing budget has expired.
+		pauseCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		defer cancel()
+		s.recordImagePause(pauseCtx, code, err)
+	}
 }
 
 func imageAPIError(w http.ResponseWriter, err error) {
@@ -563,6 +743,18 @@ func (s *imageSupplyService) handleSettings(w http.ResponseWriter, r *http.Reque
 		SyncError    string `json:"sync_error"`
 	}{result, s.storageFailed.Load(), code})
 }
+func (s *imageSupplyService) snapshotUnavailable() bool {
+	code, _ := s.syncError.Load().(string)
+	return code != "" || s.loginAdmissionUnavailable()
+}
+
+func invalidateImageSnapshot(status *store.ImageSupplyStatus) {
+	if status != nil {
+		status.Stale = true
+		status.Schedulable = false
+	}
+}
+
 func (s *imageSupplyService) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		confirmationError(w, 405, "method_not_allowed", "仅支持 GET")
@@ -601,6 +793,14 @@ func (s *imageSupplyService) handleAccounts(w http.ResponseWriter, r *http.Reque
 		imageAPIError(w, err)
 		return
 	}
+	if s.snapshotUnavailable() {
+		if result.OverviewStale != nil {
+			*result.OverviewStale = true
+		}
+		for _, row := range result.Rows {
+			invalidateImageSnapshot(row.ImageSupply)
+		}
+	}
 	confirmationJSON(w, 200, result)
 }
 func (s *imageSupplyService) handleActions(w http.ResponseWriter, r *http.Request) {
@@ -626,6 +826,9 @@ func (s *imageSupplyService) handleActions(w http.ResponseWriter, r *http.Reques
 	status := 202
 	if reused {
 		status = 200
+	}
+	if s.snapshotUnavailable() {
+		invalidateImageSnapshot(result.ImageSupply)
 	}
 	confirmationJSON(w, status, result)
 }

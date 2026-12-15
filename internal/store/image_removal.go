@@ -1,0 +1,84 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// A retry receipt never proves that an independent removal was requested.
+const operatorRemovalSQL = `EXISTS (SELECT 1 FROM image_tasks r WHERE r.effective_task_id=t.id AND r.binding_id=t.binding_id
+ AND r.enrollment_source=t.enrollment_source AND r.state='receipt' AND r.reason='remove'
+ AND r.request_key IS NOT NULL AND r.request_hash IS NOT NULL)`
+
+const operatorRetrySQL = `t.sent=0 AND t.automatic=0 AND t.permanent=0 AND t.reason='operator_remove'
+ AND t.state IN ('retry_wait','review_required') AND ` + operatorRemovalSQL
+
+// A failure may revoke this pool binding only. Do not change the account or
+// treat a request to revoke as evidence of its completion.
+func requestImageRemovalTx(ctx context.Context, tx *sql.Tx, task ImageTask, evidence *imageLoginEvidence, at time.Time) (bool, error) {
+	a, err := imageSourceFor(ctx, tx, task.AccountID)
+	if err != nil || a.Version != task.SourceVersion || a.CredentialsRevision != task.InputCredentialRevision {
+		return false, err
+	}
+	b, err := imageBindingFor(ctx, tx, imageConfig{Source: task.SourceInstance, Target: task.TargetInstance}, task.AccountID)
+	if err != nil || b.ID != task.BindingID || b.Permanent || b.TerminalBlocked || b.DesiredState != "active" || b.SourceVersion != a.Version ||
+		b.ManagedRevision != task.ManagedRevision || b.AcceptedRevision >= task.ManagedRevision {
+		return false, err
+	}
+	id, op, err := enqueueImageTaskTx(ctx, tx, b, imageIntent{Desired: "removed", Reason: "operator_remove", Automatic: true, Version: a.Version})
+	if err != nil {
+		return false, err
+	}
+	link := &imageLoginRemoval{TaskID: id, OperationID: op}
+	if err = tx.QueryRowContext(ctx, "SELECT managed_revision FROM image_tasks WHERE id=?", id).Scan(&link.Revision); err != nil {
+		return false, err
+	}
+	evidence.Outcome, evidence.PoolRemoval = "failed", link
+	if _, err = tx.ExecContext(ctx, "UPDATE image_tasks SET last_reason='email_verification_required' WHERE id=?", task.ID); err != nil {
+		return false, err
+	}
+	if err = stopImageRepairTx(ctx, tx, task.ID, at.UnixMilli()); err != nil {
+		return false, err
+	}
+	err = recordLifecycleEventTx(ctx, tx, LifecycleEvent{AccountID: task.AccountID, Email: a.Email, Source: "image_pool_removal",
+		Status: "pending", Code: "email_verification_required", Reason: "已申请移出生图供应", DedupeKey: "image-pool-removal:" + task.OperationID, ObservedAt: at})
+	return err == nil, err
+}
+
+// Check the persisted instruction again just before dispatch. Direct bindings
+// may have acquired a new successful observation after the original failure.
+func provenImageRemoval(ctx context.Context, q imageQuerier, task ImageTask) (bool, error) {
+	var automatic, operator bool
+	err := q.QueryRowContext(ctx, `SELECT t.automatic,`+operatorRemovalSQL+` FROM image_tasks t
+ JOIN image_bindings b ON b.id=t.binding_id AND b.managed_revision=t.managed_revision
+ WHERE t.id=? AND t.operation_id=? AND t.managed_revision=? AND t.binding_id=? AND b.auth_account_id=?
+ AND b.intent_reason=t.reason AND t.reason='operator_remove' AND t.desired_state=b.desired_state AND t.desired_state='removed'
+ AND t.enrollment_source=b.enrollment_source AND t.permanent=0 AND b.permanent=0 AND b.terminal_blocked=0
+ AND t.source_auth_version=b.source_auth_version AND t.phase='apply' AND t.sent=0`,
+		task.ID, task.OperationID, task.ManagedRevision, task.BindingID, task.AccountID).Scan(&automatic, &operator)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || operator || !automatic {
+		return operator && !automatic, err
+	}
+	op, err := readImageLoginOperation(q.QueryRowContext(ctx, `SELECT `+qualifiedImageColumns("t", imageLoginOperationColumns)+","+imageLoginRemovalResultSQL+`
+ FROM image_tasks t JOIN accounts a ON a.id=? WHERE t.binding_id=? AND t.managed_revision=? AND t.phase='login'
+ AND t.source_auth_version=? AND t.source_auth_version=COALESCE((SELECT MAX(id) FROM login_attempts WHERE account_id=a.id AND status='success'),0)
+ AND t.input_credential_revision=a.login_credentials_revision AND t.input_credential_revision>0 AND t.attempts>0
+ AND EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=a.id AND e.source='image_login_failure'
+ AND e.status='email' AND e.code='email_verification_required' AND e.dedupe_key='image-login-failure:'||t.operation_id||':'||t.attempts)
+ AND EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=a.id AND e.source='image_pool_removal'
+ AND e.status='pending' AND e.dedupe_key='image-pool-removal:'||t.operation_id)`,
+		task.AccountID, task.BindingID, task.ManagedRevision-1, task.SourceVersion))
+	if err != nil || op.ID == 0 {
+		return false, err
+	}
+	e := decodeImageLoginEvidence(op.Progress, op.SourceVersion, op.InputRevision, op.Sent)
+	if e == nil || e.PoolRemoval == nil || e.PoolRemoval.TaskID != task.ID || e.PoolRemoval.OperationID != task.OperationID || e.PoolRemoval.Revision != task.ManagedRevision {
+		return false, nil
+	}
+	return imageLoginPoolRemovalReceipt(e, op).State == "pending", nil
+}

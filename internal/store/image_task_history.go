@@ -33,6 +33,7 @@ func migrateImageOperationHistory(tx *sql.Tx) error {
 // ImageOperationHistory describes the requested operation without disclosing
 // login material or mixing in status from the current binding.
 type ImageOperationHistory struct {
+	Stopped             bool       `json:"stopped,omitempty"`
 	OperationID         string     `json:"operation_id"`
 	AccountID           int64      `json:"account_id"`
 	ManagedRevision     int64      `json:"managed_revision"`
@@ -46,6 +47,9 @@ type ImageOperationHistory struct {
 }
 
 type imageOperationResult struct {
+	Stopped            bool       `json:"stopped,omitempty"`
+	LoginTaskID        int64      `json:"login_task_id,omitempty"`
+	LoginOperationID   string     `json:"login_operation_id,omitempty"`
 	Outcome            string     `json:"outcome"`
 	Reason             *string    `json:"reason"`
 	ObservedAt         *time.Time `json:"observed_at"`
@@ -73,11 +77,14 @@ func (s *Store) GetImageOperationHistory(ctx context.Context, operationID string
 func imageOperationHistory(ctx context.Context, q imageQuerier, cfg imageConfig, operationID string) (*ImageOperationHistory, error) {
 	h := ImageOperationHistory{OperationID: operationID, OperationOutcome: "unknown"}
 	var raw string
+	var op imageLoginOperation
 	err := q.QueryRowContext(ctx, `SELECT b.auth_account_id,t.managed_revision,t.state,t.phase,t.last_reason,t.result_json,
+ t.login_progress_json,t.source_auth_version,t.input_credential_revision,t.sent,
  b.managed_revision>t.managed_revision OR t.state IN ('superseded_pending','superseded')
  FROM image_tasks t JOIN image_bindings b ON b.id=t.binding_id
  WHERE t.operation_id=? AND b.source_instance=? AND b.target_instance=?`, operationID, cfg.Source, cfg.Target).
-		Scan(&h.AccountID, &h.ManagedRevision, &h.TaskState, &h.TaskPhase, &h.TaskReason, &raw, &h.Superseded)
+		Scan(&h.AccountID, &h.ManagedRevision, &h.TaskState, &h.TaskPhase, &h.TaskReason, &raw,
+			&op.Progress, &op.SourceVersion, &op.InputRevision, &op.Sent, &h.Superseded)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -88,6 +95,8 @@ func imageOperationHistory(ctx context.Context, q imageQuerier, cfg imageConfig,
 	if err := json.Unmarshal([]byte(raw), &result); err != nil {
 		return nil, err
 	}
+	op.Phase, op.Result = h.TaskPhase, raw
+	h.Stopped, _ = op.stopStatus()
 	switch result.Outcome {
 	case "":
 	case "installed", "removed", "paused", "validation_failed", "superseded_unconfirmed":

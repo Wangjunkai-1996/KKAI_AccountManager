@@ -161,12 +161,15 @@ func (s *Store) PatchAccountCredentials(ctx context.Context, id int64, patch Cre
 		if binding.ID == 0 || binding.ControlRevision != *patch.ExpectedImageRevision {
 			return CredentialRepair{}, ErrImageStale
 		}
-		var matches bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id=?)`, binding.ID, binding.ManagedRevision, patch.ExpectedImageOperationID).Scan(&matches); err != nil {
+		current, err := currentImageLoginOperation(ctx, tx, binding)
+		if err != nil {
 			return CredentialRepair{}, err
 		}
-		if !matches {
+		if current.OperationID != patch.ExpectedImageOperationID {
 			return CredentialRepair{}, ErrImageStale
+		}
+		if _, blocked := current.stopStatus(); blocked {
+			return CredentialRepair{}, ErrImageConflict
 		}
 		if binding.Permanent || binding.TerminalBlocked || binding.DesiredState != "active" {
 			return CredentialRepair{}, ErrImageConflict
@@ -375,6 +378,14 @@ func finishCredentialRepairRecoveryTx(ctx context.Context, tx *sql.Tx, taskID in
 	return err
 }
 
+func stopImageRepairTx(ctx context.Context, tx *sql.Tx, taskID, now int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE account_credential_repairs SET state='canceled',manual_action='',
+ next_retry_at=NULL,last_error='本次生图任务已自动结束',updated_at=?
+ WHERE image_task_id=? AND continuation_target='image' AND state IN ('image_queued','image_waiting_receipt','requires_action')
+ AND account_id=(SELECT b.auth_account_id FROM image_tasks t JOIN image_bindings b ON b.id=t.binding_id WHERE t.id=image_task_id)`, now, taskID)
+	return err
+}
+
 // ReconcileImageCredentialRepairs projects only the exact task chosen by a saved
 // edit. It never claims Sub2 work or turns a later edit into another login.
 func (s *Store) ReconcileImageCredentialRepairs(ctx context.Context) error {
@@ -382,6 +393,18 @@ func (s *Store) ReconcileImageCredentialRepairs(ctx context.Context) error {
  SELECT r.account_id,r.revision,r.image_task_id,r.state AS old_state,
  CASE
   WHEN json_extract(t.result_json,'$.outcome')='installed' THEN 'completed'
+  WHEN t.phase='login' AND t.sent=0 AND t.state='review_required' AND
+   CASE WHEN json_valid(t.login_progress_json) THEN json_type(t.login_progress_json,'$.stopped')='true'
+   AND json_extract(t.login_progress_json,'$.source_version')=t.source_auth_version
+   AND json_extract(t.login_progress_json,'$.input_revision')=t.input_credential_revision END THEN 'stopped'
+  WHEN t.phase='login' AND t.state='review_required' AND t.enrollment_source='auth_free'
+   AND t.last_reason='account_unavailable' AND b.managed_revision=t.managed_revision
+   AND (b.review_streak=0 OR EXISTS (SELECT 1 FROM image_tasks review
+    WHERE review.binding_id=t.binding_id AND review.managed_revision=t.managed_revision
+    AND review.phase='review' AND review.state IN ('queued','running','retry_wait')
+    AND json_extract(review.result_json,'$.login_task_id')=t.id
+    AND json_extract(review.result_json,'$.login_operation_id')=t.operation_id)) THEN r.state
+  WHEN t.phase='login' AND t.state='review_required' AND b.managed_revision>t.managed_revision THEN 'canceled'
   WHEN t.state IN ('review_required','failed') THEN 'requires_action'
   WHEN t.state IN ('canceled','superseded_pending','superseded') THEN 'canceled'
   WHEN t.phase<>'login' THEN 'image_waiting_receipt'
@@ -392,11 +415,12 @@ func (s *Store) ReconcileImageCredentialRepairs(ctx context.Context) error {
 ), changes AS (
  SELECT * FROM projection WHERE new_state<>old_state ORDER BY account_id LIMIT 100
 )
- UPDATE account_credential_repairs AS r SET state=c.new_state,next_retry_at=NULL,updated_at=?,
+ UPDATE account_credential_repairs AS r SET state=CASE WHEN c.new_state='stopped' THEN 'canceled' ELSE c.new_state END,next_retry_at=NULL,updated_at=?,
  manual_action=CASE WHEN c.new_state='requires_action' THEN '生图登录需要处理，请查看生图供应' ELSE '' END,
  last_error=CASE c.new_state
   WHEN 'completed' THEN '新资料已通过生图端验收'
   WHEN 'requires_action' THEN '生图登录需要处理，请查看生图供应'
+  WHEN 'stopped' THEN '本次生图任务已自动结束'
   WHEN 'canceled' THEN '本次资料续跑已被后续操作替代'
   ELSE '' END
  FROM changes c WHERE r.account_id=c.account_id AND r.revision=c.revision AND r.image_task_id=c.image_task_id

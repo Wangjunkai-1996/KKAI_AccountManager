@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -69,6 +71,170 @@ func directImageInstall(t *testing.T, s *Store, ctx context.Context, r ImageLogi
 		t.Fatal(err)
 	}
 	return row
+}
+
+const imageQuotaFragment = `"quota_mode":"unreported","quota_remaining":null,"quota_reset_at":null,"quota_checked_at":"2026-12-15T09:59:00.000000Z","checked_at":"2026-12-15T09:59:00.000000Z"`
+
+func TestImageQuotaEvidenceDecode(t *testing.T) {
+	for _, invalid := range []string{
+		`"quota_mode":"invalid",` + imageQuotaFragment,
+		`"quota_remaining":4,` + imageQuotaFragment,
+		`"quota_reset_at":null,` + imageQuotaFragment,
+		`"quota_checked_at":null,` + imageQuotaFragment,
+		`"checked_at":null,` + imageQuotaFragment,
+		`"QUOTA_MODE":"unreported",` + imageQuotaFragment,
+		`"quota_mode":"unreported","quota_remaining":null`,
+		`"quota_mode":"unreported","quota_reset_at":null`,
+		`"quota_mode":"unreported","quota_remaining":2,"quota_reset_at":null`,
+		`"quota_mode":"unreported","quota_remaining":null,"quota_reset_at":"0001-01-01T00:00:00Z"`,
+		`"quota_mode":"invalid","quota_remaining":4`,
+		`"quota_mode":null,"quota_remaining":4`,
+	} {
+		var row ImageRemoteAccount
+		if err := json.Unmarshal([]byte("{"+invalid+"}"), &row); err == nil {
+			t.Errorf("accepted conflicting fields %s", invalid)
+		}
+		if row.QuotaMode != "" || row.QuotaRemaining != nil {
+			t.Errorf("invalid quota survived decoding %s", invalid)
+		}
+	}
+}
+
+func TestImageQuotaEvidenceWindow(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	checked := now.Add(-time.Minute)
+	at := func(stamp time.Time) string { return `"` + stamp.Format(time.RFC3339Nano) + `"` }
+	for _, tc := range []struct {
+		name, reset string
+		valid       bool
+	}{
+		{"null", "null", true},
+		{"before_check", at(checked.Add(-time.Microsecond)), true},
+		{"at_check", at(checked), true},
+		{"after_check", at(checked.Add(time.Microsecond)), false},
+		{"before_read", at(now.Add(-time.Microsecond)), false},
+		{"at_read", at(now), false},
+		{"after_read", at(now.Add(time.Microsecond)), true},
+		{"old_check", "null", true},
+		{"future_check", "null", false},
+		{"different_times", "null", false},
+		{"missing_time", "null", false},
+		{"blocked", "null", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fragment := strings.Replace(imageQuotaFragment, `"quota_reset_at":null`, `"quota_reset_at":`+tc.reset, 1)
+			switch tc.name {
+			case "old_check":
+				fragment = strings.ReplaceAll(fragment, "09:59:00", "08:59:00")
+			case "future_check":
+				fragment = strings.ReplaceAll(fragment, "09:59:00", "10:00:01")
+			case "different_times":
+				fragment = strings.Replace(fragment, "09:59:00", "09:59:01", 1)
+			case "missing_time":
+				fragment = strings.Replace(fragment, `,"checked_at":"2026-12-15T09:59:00.000000Z"`, "", 1)
+			case "blocked":
+				fragment += `,"dispatch_block_reason":"generation_lease"`
+			}
+			var row ImageRemoteAccount
+			if err := json.Unmarshal([]byte("{"+fragment+"}"), &row); err != nil {
+				t.Fatal(err)
+			}
+			row.AccountID, row.SourceInstance, row.OperationID = 2, "auth", "sample"
+			row.State, row.DesiredState = "ready", "active"
+			row.AcceptedRevision, row.ActiveRevision, row.CredentialRevision = 1, 1, 1
+			row.WebUserID, row.WorkspaceID, row.PlanType = strptr("user"), strptr("space"), strptr("free")
+			s, ctx, _ := directImageStore(t)
+			raw, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = s.db.ExecContext(ctx, `INSERT INTO image_bindings
+ (source_instance,target_instance,auth_account_id,managed_revision,accepted_revision,active_revision,
+ credential_revision,desired_state,state,web_user_id,remote_json,updated_at,enrollment_source)
+ VALUES('auth','image',2,1,1,1,1,'active','ready','user',?,1,'direct_image')`, string(raw)); err != nil {
+				t.Fatal(err)
+			}
+			cfg := imageConfig{Source: "auth", Target: "image", ImageSupplySettings: ImageSupplySettings{Configured: true, LastReconciledAt: &now}}
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			got, err := imageSupplyRow(ctx, tx, cfg, 2, false, now)
+			if err != nil || got.ImageSupply == nil || got.ImageSupply.Schedulable != tc.valid || got.ImageSupply.QuotaRemaining != nil {
+				t.Fatalf("unexpected readback %+v err=%v", got.ImageSupply, err)
+			}
+			overview, err := imageSupplyOverview(ctx, tx, cfg, now)
+			want := boolInt(tc.valid)
+			if err != nil || overview.Ready != want || overview.QuotaUnknown != want || overview.QuotaTotalUnknown != want || overview.QuotaRemaining != 0 {
+				t.Fatalf("unexpected quota totals %+v err=%v", overview, err)
+			}
+		})
+	}
+}
+
+func TestImageQuotaMergeHistory(t *testing.T) {
+	checked := time.Date(2026, 12, 15, 9, 59, 0, 0, time.UTC)
+	newer, reset := checked.Add(time.Minute), checked.Add(time.Hour)
+	rev, total, successes := int64(7), 5, int64(20)
+	zero, balance, updated := 0, 3, 2
+	old := ImageRemoteAccount{SourceInstance: "auth", AccountID: 1, OperationID: "test-op", State: "ready",
+		QuotaRemaining: &balance, QuotaCheckedAt: &checked, CheckedAt: &checked, QuotaResetAt: &reset,
+		ImageUsageSnapshot: ImageUsageSnapshot{UsageRevision: &rev, SuccessfulImagesTotal: &successes,
+			QuotaTotal: &total, CycleSuccessRanges: [][]int{{1, 2}}, LastUsedAt: &checked}}
+	row := old
+	row.CheckedAt, row.QuotaCheckedAt, row.QuotaRemaining = &newer, &newer, &updated
+	row.mergeUsage(old)
+	if row.QuotaRemaining == nil || *row.QuotaRemaining != updated || !row.QuotaCheckedAt.Equal(newer) {
+		t.Fatalf("new check lost on unchanged usage revision %+v", row)
+	}
+	unreported := row
+	unreported.QuotaMode, unreported.QuotaRemaining = "unreported", nil
+	unreported.mergeUsage(old)
+	if unreported.QuotaMode != "unreported" || unreported.QuotaRemaining != nil || !unreported.QuotaCheckedAt.Equal(newer) ||
+		unreported.QuotaTotal != nil || len(unreported.CycleSuccessRanges) != 0 || unreported.successfulImages() != successes {
+		t.Fatalf("old quota leaked into unreported evidence %+v", unreported)
+	}
+	later := newer.Add(time.Minute)
+	row.CheckedAt, row.QuotaCheckedAt = &later, &later
+	row.mergeUsage(unreported)
+	if row.QuotaMode != "" || row.QuotaRemaining == nil || *row.QuotaRemaining != updated {
+		t.Fatalf("new numeric observation lost %+v", row)
+	}
+	stale := rev - 1
+	nextCycle := reset.Add(time.Hour)
+	for _, tc := range []string{"unknown", "zero", "conflict", "regressed", "cycle_changed", "new_identity", "older_check"} {
+		t.Run(tc, func(t *testing.T) {
+			next := old
+			switch tc {
+			case "unknown":
+				next.QuotaRemaining, next.QuotaCheckedAt = nil, nil
+			case "zero":
+				next.QuotaRemaining = &zero
+			case "conflict":
+				next.QuotaMode = "unreported"
+			case "regressed":
+				next.UsageRevision, next.QuotaRemaining, next.QuotaMode = &stale, nil, "unreported"
+			case "cycle_changed":
+				next.UsageRevision, next.QuotaResetAt = &stale, &nextCycle
+			case "new_identity":
+				next.UsageRevision, next.WorkspaceID = &stale, strptr("changed")
+			case "older_check":
+				next.mergeUsage(unreported)
+			}
+			if tc != "older_check" {
+				next.mergeUsage(old)
+			}
+			if next.QuotaMode != "" || next.QuotaRemaining != nil && *next.QuotaRemaining != 0 ||
+				tc == "zero" && next.QuotaRemaining == nil || next.successfulImages() != successes ||
+				next.LastUsedAt == nil || !next.LastUsedAt.Equal(checked) {
+				t.Fatalf("invalid balance or lost history %+v", next)
+			}
+			if (tc == "cycle_changed" || tc == "new_identity") && (next.QuotaTotal != nil || len(next.CycleSuccessRanges) != 0) {
+				t.Fatalf("inherited an unrelated cycle %+v", next)
+			}
+		})
+	}
 }
 
 func TestImageBatchLoginQuotaUnknownRuntime(t *testing.T) {

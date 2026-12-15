@@ -58,9 +58,13 @@ func (s *imageSupplyService) loginAdmissionUnavailable() bool {
 }
 
 func (s *imageSupplyService) applyLoginAvailability(receipt *store.ImageLoginReceipt) {
+	if s.snapshotUnavailable() {
+		receipt.Stale = true
+		receipt.Schedulable = false
+	}
 	if s.loginAdmissionUnavailable() {
 		receipt.RetryAllowed = false
-		if receipt.Relation == "current" {
+		if receipt.Relation == "current" && !receipt.Stopped() {
 			receipt.RequiredAction = "repair_configuration"
 		}
 	}

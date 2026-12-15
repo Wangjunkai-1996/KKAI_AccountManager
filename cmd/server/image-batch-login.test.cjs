@@ -6,6 +6,8 @@ const vm = require('node:vm');
 const {test} = require('node:test');
 
 const html = readFileSync(join(__dirname, 'index.html'), 'utf8');
+const quotaSource = readFileSync(join(__dirname, 'image-supply-quota.js'), 'utf8');
+const supplySource = readFileSync(join(__dirname, 'free-image-supply.js'), 'utf8');
 const source = readFileSync(join(__dirname, 'image-batch-login.js'), 'utf8');
 const endpoint = '/api/image-supply/login-requests';
 const secret = 'fixture-local-password';
@@ -65,8 +67,7 @@ function launch(handle, storage = new Map()) {
     let sequence = 0, clock = 0, exported;
     const window = {
         matchMedia: () => ({matches: false}),
-        imageSupplyLabels: {states: {ready: '可生图', quota_wait: '等待额度', paused: '已暂停', pending_validation: '待核验'},
-            diagnostic: code => ({upstream_429: '上游请求限流', password_rejected: '请更新登录资料'})[code] || '原因待核实'},
+        addEventListener() {},
         imageBatchHost: {
             analyze: () => ({errors: [], duplicates: [], accounts: elements.accountsInput.value.split('\n').filter(Boolean).map((line, index) => {
                 const [email, password, totp_secret] = line.split('---');
@@ -83,6 +84,8 @@ function launch(handle, storage = new Map()) {
             return handle(request);
         }
     };
+    vm.runInNewContext(quotaSource, {window, document: doc});
+    vm.runInNewContext(supplySource, {window, document: doc, location: {hash: '#panel-login'}, clearTimeout, clearInterval});
     vm.runInNewContext(source, {window, document: doc, AbortController, AbortSignal, crypto: webcrypto, Blob, Date: class extends Date { static now() { return clock; } },
         matchMedia: window.matchMedia, performance: {now: () => clock},
         URL: {createObjectURL: blob => { exported = blob; return 'blob:fixture'; }, revokeObjectURL() {}},
@@ -117,7 +120,7 @@ function launch(handle, storage = new Map()) {
 const receipt = (key, fields = {}) => ({request_key: key, account_id: 7, email: 'one@example.test', operation_id: original,
     disposition: 'accepted', enrollment_source: 'direct_image', managed_revision: 1, control_revision: 1,
     task_state: 'queued', task_phase: 'login', operation_outcome: 'unknown', relation: 'current', retry_allowed: false,
-    required_action: 'none', binding_managed_revision: 1, accepted_revision: 0, ...fields});
+    required_action: 'none', binding_managed_revision: 1, accepted_revision: 0, stale: false, ...fields});
 const queryReply = (request, generate = () => null, fields = {}) => reply(200, {success: true, as_of: asOf, ...fields,
     items: request.body.request_keys.map(key => { const value = generate(key); return {request_key: key, found: value !== null, receipt: value}; })});
 const input = (ui, emails = ['one']) => { ui.els.accountsInput.value = emails.map(email => `${email}@example.test---${secret}---${totp}`).join('\n'); };
@@ -226,6 +229,67 @@ test('a restored completed account gets a targeted timeline after capability dis
     await ui.timer(60000);
 });
 
+test('ended requests override waiting steps, hide retries and keep the original outcome', {timeout: 2000}, async () => {
+    for (const [fields, label, login, group] of [
+        [{login_progress: {stopped: true, outcome: 'failed'}}, '已自动结束', 'failed', 'failed'],
+        [{login_progress: {stopped: true, outcome: 'unknown'}}, '已自动结束', 'unknown', 'stopped'],
+        [{task_phase: 'review', enrollment_source: 'auth_free', disposition: 'already_running', task_stopped: true},
+            '核对已结束', 'skipped', 'stopped'],
+        [{task_phase: 'login', task_stopped: true}, '结果未知', 'unknown', 'stopped'],
+        [{login_progress: {stopped: 'true', outcome: 'failed'}}, '结果未知', 'unknown', 'stopped']
+    ]) {
+        const key = 'image-login-' + webcrypto.randomUUID();
+        const storage = new Map([['auth-image-login-pending', JSON.stringify({target: 'image', rows: [{line: 1, request_key: key}]})]]);
+        const ui = launch(request => queryReply(request, id => receipt(id, {...fields, task_state: 'review_required',
+            retry_allowed: true, required_action: 'edit_credentials', task_reason: 'secret_provider_code',
+            timeline: {steps: {login: {state: 'waiting'}, apply: {state: 'pending'}, verify: {state: 'pending'}}, browser_steps: []}})), storage);
+        await settle();
+        assert.equal(ui.els.imageBatchDetailState.textContent, label);
+        assert.equal(ui.filterCount(group), 1);
+        assert.equal(ui.total('imageBatchProcessed'), 1);
+        assert.equal(ui.els.imageBatchTimeline.children[1].dataset.state, login);
+        if (label !== '结果未知') for (const i of [2,3]) assert.equal(ui.els.imageBatchTimeline.children[i].dataset.state, 'skipped');
+        assert.equal(ui.action('retry').hidden, true);
+        assert.equal(ui.action('edit').hidden, true);
+        assert.equal(ui.els.retryFailedBtn.hidden, true);
+        assert.doesNotMatch(ui.els.imageBatchDetailReason.textContent, /secret_provider_code|请更新|需要更新/);
+        assert.ok(ui.posts.every(request => request.url === endpoint + '/query'));
+    }
+});
+
+test('ordinary removal retains the original failure without implying retirement', {timeout: 2000}, async () => {
+    const key = 'image-login-' + webcrypto.randomUUID();
+    const storage = new Map([['auth-image-login-pending', JSON.stringify({target: 'image', rows: [{line: 1, request_key: key}]})]]);
+    const progress = {outcome: 'failed', removal: {state: 'pending', removed_at: null}};
+    const ui = launch(request => queryReply(request, id => receipt(id, {
+        task_state: 'canceled', relation: 'superseded', binding_state: 'removed', login_progress: progress})), storage);
+    await settle();
+    assert.equal(ui.filterCount('failed'), 1);
+    assert.equal(ui.els.imageBatchDetailState.textContent, '正在移出');
+    assert.equal(ui.els.imageBatchLoginResult.textContent, '登录失败');
+    progress.removal = {state: 'confirmed', removed_at: null};
+    await ui.timer(5000);
+    assert.doesNotMatch(ui.els.imageBatchDetailState.textContent, /已移出/);
+    for (const invalid of ['0001-01-01T00:00:00Z', '2026-02-30T08:09:15Z', '2026-11-30T08:09:15+00:00']) {
+        progress.removal.removed_at = invalid;
+        await ui.timer(60000);
+        assert.equal(ui.els.imageBatchDetailState.textContent, '移出待确认');
+        assert.doesNotMatch(ui.els.imageBatchDetailReason.textContent, /移出确认于/);
+    }
+    progress.removal.removed_at = asOf;
+    await ui.timer(60000);
+    assert.equal(ui.els.imageBatchDetailState.textContent, '已移出');
+    assert.doesNotMatch(ui.els.imageBatchDetailReason.textContent, /清除|废弃/);
+    progress.removal = {state: 'pending', removed_at: null};
+    await ui.timer(60000);
+    assert.equal(ui.els.imageBatchDetailState.textContent, '已移出');
+    progress.outcome = 'unknown';
+    delete progress.removal;
+    await ui.timer(60000);
+    assert.equal(ui.els.imageBatchDetailState.textContent, '已移出');
+    assert.equal(ui.els.imageBatchLoginResult.textContent, '登录失败');
+});
+
 test('a discarded account waits for explicit proof of permanent removal', {timeout: 2000}, async () => {
     const storage = new Map([['auth-image-login-pending', JSON.stringify({target: 'image', rows: [{line: 1,
         request_key: 'image-login-' + webcrypto.randomUUID()}]})]]);
@@ -245,6 +309,9 @@ test('a discarded account waits for explicit proof of permanent removal', {timeo
     assert.equal(timeline[2].dataset.state, 'skipped');
     assert.equal(timeline[3].dataset.state, 'skipped');
     retirement.removal_state = 'confirmed';
+    await ui.timer(5000);
+    assert.match(ui.els.imageBatchPoolState.textContent, /正在移出/);
+    retirement.removed_at = '2026-02-30T08:09:15Z';
     await ui.timer(5000);
     assert.match(ui.els.imageBatchPoolState.textContent, /正在移出/);
     retirement.removed_at = asOf;
@@ -389,7 +456,7 @@ test('polling preserves the current result against older snapshots and crossed r
         {line: 1, request_key: key, account_id: 7, operation_id: original}
     ]})]]);
     const installed = receipt(key, {task_state: 'done', task_phase: 'verify',
-        operation_outcome: 'installed', binding_state: 'ready', quota_remaining: 3});
+        operation_outcome: 'installed', binding_state: 'ready', quota_remaining: 3, active_revision: 1, accepted_revision: 1});
     let response = queryReply({body: {request_keys: [key]}}, () => receipt(key));
     const ui = launch(request => {
         assert.equal(request.url, endpoint + '/query');
@@ -403,7 +470,7 @@ test('polling preserves the current result against older snapshots and crossed r
     response = reply(200, {success: true, as_of: '2026-11-30T08:09:14Z',
         items: [{request_key: key, found: true, receipt: installed}]});
     await ui.timer(5000);
-    assert.doesNotMatch(pool(), /可生图/);
+    assert.notEqual(pool(), '可调度');
     assert.equal(ui.els.imageBatchUpdated.textContent, timestamp);
 
     for (const [envelopeKey, candidate] of [
@@ -413,15 +480,81 @@ test('polling preserves the current result against older snapshots and crossed r
         response = reply(200, {success: true, as_of: '2026-11-30T08:09:17Z',
             items: [{request_key: envelopeKey, found: true, receipt: candidate}]});
         await ui.timer(5000);
-        assert.doesNotMatch(pool(), /可生图/);
+        assert.notEqual(pool(), '可调度');
         assert.match(ui.els.imageBatchDetailFreshness.textContent, /查询暂不可用.*上次快照/);
     }
 
     response = reply(200, {success: true, as_of: '2026-11-30T08:09:18Z',
         items: [{request_key: key, found: true, receipt: installed}]});
     await ui.timer(5000);
-    assert.match(pool(), /可生图/);
+    assert.equal(pool(), '可调度');
     assert.equal(ui.els.imageBatchDetailFreshness.hidden, true);
+    for (const fields of [{active_revision: 2}, {binding_managed_revision: 2}, {stale: true}, {dispatch_block_reason: 'untrusted'},
+        {schedulable: false}, {schedulable: 'true'}, {schedulable: null}, {schedulable: true, quota_remaining: 0},
+        {schedulable: true, quota_remaining: null, quota_mode: 'unreported'}]) {
+        response = queryReply({body: {request_keys: [key]}}, () => ({...installed, ...fields}), {as_of: '2026-11-30T08:09:19Z'});
+        await ui.timer(60000);
+        assert.notEqual(pool(), '可调度');
+    }
+    response = queryReply({body: {request_keys: [key]}}, () => ({...installed, schedulable: true,
+        observation_kind: 'transient', observation_code: 'upstream_timeout'}), {as_of: '2026-11-30T08:09:20Z'});
+    await ui.timer(60000);
+    assert.equal(pool(), '可调度');
+    response = queryReply({body: {request_keys: [key]}}, () => ({...installed, managed_revision: 2}), {as_of: '2026-11-30T08:09:21Z'});
+    await ui.timer(60000);
+    assert.equal(pool(), '待同步');
+    response = reply(503, {});
+    await ui.timer(60000);
+    assert.equal(pool(), '待同步');
+});
+
+test('batch displays confirmed unreported quota only with complete evidence from the same snapshot', async () => {
+    const key = 'image-login-' + original;
+    const storage = new Map([['auth-image-login-pending', JSON.stringify({target: 'image', rows: [
+        {line: 1, request_key: key, account_id: 7, operation_id: original}
+    ]})]]);
+    const checked = '2026-11-30T08:09:14.999999999Z';
+    const confirmed = receipt(key, {task_state: 'done', task_phase: 'verify', operation_outcome: 'installed',
+        binding_state: 'ready', active_revision: 1, accepted_revision: 1, checked_at: checked, quota_checked_at: checked,
+        quota_mode: 'unreported', quota_remaining: null, quota_reset_at: null, schedulable: true});
+    let response = confirmed;
+    const ui = launch(request => {
+        assert.equal(request.url, endpoint + '/query');
+        return queryReply(request, () => response);
+    }, storage);
+    await settle();
+    const pool = () => ui.els.imageBatchPoolState.textContent;
+    assert.equal(pool(), '可调度');
+    assert.match(ui.els.imageBatchDetailReason.textContent, /身份和 Free 套餐已核验，上游未提供额度/);
+    assert.match(ui.els.imageBatchTechnical.textContent, /剩余额度 未知/);
+    for (const fields of [{quota_reset_at: checked}, {quota_reset_at: '2026-11-30T08:09:15.000000001Z'}]) {
+        response = {...confirmed, ...fields};
+        await ui.timer(60000);
+        assert.equal(pool(), '可调度');
+    }
+    for (const candidate of [
+        ...['quota_remaining', 'quota_reset_at', 'checked_at', 'quota_checked_at', 'schedulable'].map(name => {
+            const copy = {...confirmed};
+            delete copy[name];
+            return copy;
+        }),
+        ...[{quota_remaining: 3}, {quota_remaining: 'invalid'}, {quota_mode: 'unknown'}, {quota_reset_at: asOf},
+            {checked_at: '2026-11-30T08:09:14.999999998Z'}, {schedulable: false}, {schedulable: 'true'},
+            {active_revision: 2}, {dispatch_block_reason: 'generation_lease'}, {stale: true}]
+            .map(fields => ({...confirmed, ...fields}))
+    ]) {
+        response = candidate;
+        await ui.timer(60000);
+        assert.notEqual(pool(), '可调度');
+        assert.doesNotMatch(ui.els.imageBatchDetailReason.textContent, /身份和 Free 套餐已核验|null 张/);
+    }
+    response = {...confirmed, binding_state: 'quota_wait', quota_remaining: 0, schedulable: false, quota_reset_at: checked};
+    delete response.quota_mode;
+    await ui.timer(60000);
+    assert.doesNotMatch(ui.els.imageBatchDetailReason.textContent, /恢复额度/);
+    response = {...response, quota_reset_at: '2026-11-30T09:00:00Z'};
+    await ui.timer(60000);
+    assert.match(ui.els.imageBatchDetailReason.textContent, /剩余额度 0 张。预计.*恢复额度/);
 });
 
 for (const status of [401, 403]) {

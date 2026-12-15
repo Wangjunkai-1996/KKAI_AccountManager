@@ -651,6 +651,8 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.match(el('inspectionSummary').textContent, /远端账号数及异常数未知.*最近完整盘点.*仅观察/);
     assert.match(el('inspectionPageStatus').textContent, /本轮盘点未完成，以下为已有处置记录/);
     assert.match(el('inspectionRows').innerHTML, /远端 #7.*处置代次 2.*正在核实状态.*&lt;unknown&gt;.*Sub2 清理：正在清理 Sub2.*生图：可生图.*&lt;image&gt;/);
+    assert.equal(run("inspectionLabel('operator_pause')"), '暂停供应');
+    assert.equal(run("inspectionLabel('operator_remove')"), '移出生图池');
     assert.match(el('inspectionRows').innerHTML, /远端 #7.*处置代次 1.*写入结果待核对/);
     const cleanupReviewRow = el('inspectionRows').innerHTML.split('<li>').find(row => row.startsWith('远端 #8'));
     assert.match(cleanupReviewRow, /等待核对删除结果.*清理原因：派发次数已用完.*生图：正在核实个人账号/);

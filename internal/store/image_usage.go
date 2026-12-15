@@ -11,17 +11,45 @@ const maxImageSafeInteger = 1<<53 - 1
 
 var imageDiagnosticID = regexp.MustCompile("^[0-9a-f]{32}$")
 
+// The standard decoder otherwise merges duplicate keys and treats an omitted
+// pointer the same as an explicit null. Both distinctions affect quota evidence.
+type imageQuotaField[T any] struct {
+	present bool
+	value   T
+}
+
+func (f *imageQuotaField[T]) UnmarshalJSON(data []byte) error {
+	if f.present {
+		return ErrImageInvalid
+	}
+	f.present = true
+	return json.Unmarshal(data, &f.value)
+}
+
 func (row *ImageRemoteAccount) UnmarshalJSON(data []byte) error {
 	type fields ImageRemoteAccount
+	*row = ImageRemoteAccount{}
 	decoded := struct {
-		*fields
-		CooldownUntil json.RawMessage `json:"cooldown_until"`
-	}{fields: (*fields)(row)}
+		fields
+		CooldownUntil  json.RawMessage             `json:"cooldown_until"`
+		QuotaMode      imageQuotaField[string]     `json:"quota_mode"`
+		QuotaRemaining imageQuotaField[*int]       `json:"quota_remaining"`
+		QuotaResetAt   imageQuotaField[*time.Time] `json:"quota_reset_at"`
+		QuotaCheckedAt imageQuotaField[*time.Time] `json:"quota_checked_at"`
+		CheckedAt      imageQuotaField[*time.Time] `json:"checked_at"`
+	}{}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
+	if decoded.QuotaMode.present && (decoded.QuotaMode.value != "unreported" ||
+		!decoded.QuotaRemaining.present || decoded.QuotaRemaining.value != nil || !decoded.QuotaResetAt.present ||
+		decoded.QuotaResetAt.value != nil && decoded.QuotaResetAt.value.IsZero()) {
+		return ErrImageInvalid
+	}
+	*row = ImageRemoteAccount(decoded.fields)
+	row.QuotaMode, row.QuotaRemaining = decoded.QuotaMode.value, decoded.QuotaRemaining.value
+	row.QuotaResetAt, row.QuotaCheckedAt, row.CheckedAt = decoded.QuotaResetAt.value, decoded.QuotaCheckedAt.value, decoded.CheckedAt.value
 	// Malformed optional timing cannot invalidate another row on the page.
-	row.CooldownUntil = nil
 	var until time.Time
 	if json.Unmarshal(decoded.CooldownUntil, &until) == nil && !until.IsZero() {
 		utc := until.UTC()
@@ -179,24 +207,64 @@ func (s *ImageUsageSnapshot) normalize() bool {
 
 func (row *ImageRemoteAccount) mergeUsage(previous ImageRemoteAccount) {
 	row.DispatchBlockReason = imageDispatchBlockReason(row.DispatchBlockReason)
-	quotaUnavailable := row.quotaUnverified() || row.QuotaRemaining == nil &&
-		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
-	remaining, resetAt, checkedAt := row.QuotaRemaining, row.QuotaResetAt, row.QuotaCheckedAt
+	sameReceipt := previous.SourceInstance == row.SourceInstance && previous.AccountID == row.AccountID &&
+		previous.OperationID == row.OperationID && previous.AcceptedRevision == row.AcceptedRevision &&
+		previous.ActiveRevision == row.ActiveRevision && previous.CredentialRevision == row.CredentialRevision &&
+		sameImageIdentity(previous.WebUserID, row.WebUserID) && sameImageIdentity(previous.WorkspaceID, row.WorkspaceID)
+	samePeriod := row.QuotaResetAt == nil && previous.QuotaResetAt == nil ||
+		row.QuotaResetAt != nil && previous.QuotaResetAt != nil && row.QuotaResetAt.Equal(*previous.QuotaResetAt)
+	sameVersion := previous.UsageRevision != nil && row.UsageRevision != nil && *previous.UsageRevision == *row.UsageRevision
+	legacy := row.UsageRevision == nil
+	unverified := row.quotaUnverified()
 	rejected := row.mergeUsageSnapshot(previous)
-	if rejected && previous.UsageRevision != nil && previous.OperationID == row.OperationID &&
-		previous.AcceptedRevision == row.AcceptedRevision && previous.ActiveRevision == row.ActiveRevision &&
-		previous.CredentialRevision == row.CredentialRevision {
+	if (legacy || rejected || sameVersion) && (!sameReceipt || !samePeriod) {
+		row.QuotaTotal, row.CycleSuccessRanges = nil, nil
+	}
+	if rejected && previous.UsageRevision != nil && sameReceipt {
 		row.CooldownUntil = previous.CooldownUntil
 		if previous.DispatchBlockReason != "" {
 			row.DispatchBlockReason = imageDispatchBlockReason(previous.DispatchBlockReason)
 		}
 	}
-	if quotaUnavailable {
-		row.QuotaRemaining = nil
-	} else if !rejected && remaining != nil && *remaining == 0 {
-		// Keep an explicit exhausted balance distinct from an older positive balance.
-		row.QuotaRemaining, row.QuotaResetAt, row.QuotaCheckedAt = remaining, resetAt, checkedAt
+	// History revisions do not establish a current balance. Keep a new
+	// observation together, including an explicit zero or a missing value.
+	if row.QuotaMode != "" {
+		row.QuotaTotal, row.CycleSuccessRanges = nil, nil
+		if row.QuotaMode != "unreported" || row.QuotaRemaining != nil || rejected {
+			row.QuotaMode, row.QuotaRemaining, row.QuotaCheckedAt = "", nil, nil
+			row.DispatchBlockReason = "quota_unknown"
+		}
+		return
 	}
+	if unverified || row.QuotaRemaining == nil {
+		row.QuotaRemaining = nil
+		return
+	}
+	if *row.QuotaRemaining == 0 {
+		return
+	}
+	if rejected {
+		// An older positive report cannot replace a newer positive receipt.
+		// Never infer a balance from a different cycle, identity or unknown quota.
+		if sameReceipt && samePeriod && previous.UsageRevision != nil && previous.QuotaRemaining != nil &&
+			*previous.QuotaRemaining > 0 && !previous.quotaUnverified() && previous.QuotaMode == "" {
+			row.QuotaRemaining, row.QuotaResetAt = previous.QuotaRemaining, previous.QuotaResetAt
+			row.CheckedAt, row.QuotaCheckedAt = previous.CheckedAt, previous.QuotaCheckedAt
+			return
+		}
+		row.QuotaRemaining, row.QuotaCheckedAt = nil, nil
+		row.DispatchBlockReason = "quota_unknown"
+		return
+	}
+	if sameVersion && sameReceipt && previous.QuotaCheckedAt != nil &&
+		(row.QuotaCheckedAt == nil || !row.QuotaCheckedAt.After(*previous.QuotaCheckedAt)) &&
+		(!samePeriod || previous.QuotaRemaining == nil || *previous.QuotaRemaining != *row.QuotaRemaining) {
+		row.QuotaRemaining = nil
+	}
+}
+
+func sameImageIdentity(a, b *string) bool {
+	return a == b || a != nil && b != nil && *a == *b
 }
 
 func (row ImageRemoteAccount) quotaUnverified() bool {
@@ -216,9 +284,6 @@ func (row *ImageRemoteAccount) mergeUsageSnapshot(previous ImageRemoteAccount) (
 	}
 	if !row.ImageUsageSnapshot.normalize() || previous.UsageRevision != nil && *row.UsageRevision < *previous.UsageRevision {
 		row.ImageUsageSnapshot = previous.ImageUsageSnapshot
-		if previous.UsageRevision != nil {
-			row.retainQuota(previous)
-		}
 		return true
 	}
 	// Older producers only expose recent events. Count each new sequence
@@ -233,15 +298,7 @@ func (row *ImageRemoteAccount) mergeUsageSnapshot(previous ImageRemoteAccount) (
 	}
 	if previous.UsageRevision != nil && *row.UsageRevision == previousRevision {
 		// The producer can gain its cumulative field between two events.
-		checkedAt := row.QuotaCheckedAt
-		sameBalance := row.QuotaRemaining != nil && previous.QuotaRemaining != nil && *row.QuotaRemaining == *previous.QuotaRemaining &&
-			(row.QuotaResetAt == nil && previous.QuotaResetAt == nil ||
-				row.QuotaResetAt != nil && previous.QuotaResetAt != nil && row.QuotaResetAt.Equal(*previous.QuotaResetAt))
 		row.ImageUsageSnapshot = previous.ImageUsageSnapshot
-		row.retainQuota(previous)
-		if checkedAt == nil || sameBalance && row.QuotaCheckedAt == nil {
-			row.QuotaCheckedAt = checkedAt
-		}
 	}
 	row.SuccessfulImagesTotal = &total
 	if previous.LastUsedAt != nil && (row.LastUsedAt == nil || previous.LastUsedAt.After(*row.LastUsedAt)) {
@@ -251,12 +308,4 @@ func (row *ImageRemoteAccount) mergeUsageSnapshot(previous ImageRemoteAccount) (
 		row.CycleSuccessRanges = nil
 	}
 	return false
-}
-
-func (row *ImageRemoteAccount) retainQuota(previous ImageRemoteAccount) {
-	if previous.ActiveRevision != row.ActiveRevision || previous.CredentialRevision != row.CredentialRevision {
-		row.QuotaTotal, row.CycleSuccessRanges = nil, nil
-		return
-	}
-	row.QuotaRemaining, row.QuotaResetAt, row.QuotaCheckedAt = previous.QuotaRemaining, previous.QuotaResetAt, previous.QuotaCheckedAt
 }

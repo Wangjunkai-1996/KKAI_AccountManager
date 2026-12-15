@@ -141,6 +141,22 @@ test('unknown total shows each reported remaining unit even without history or a
     assert.match(render({quota_remaining: null}).text, /剩余未知总额待确认额度核验时间未知暂无使用记录/);
 });
 
+test('only an exhausted balance with a future reset has a countdown, without losing cycle history', () => {
+    const exhausted = {quota_remaining: 0, quota_reset_at: reset, dispatch_block_reason: 'quota_zero'};
+    const countdown = render(exhausted).byClass('qs-countdown')[0];
+    assert.equal(countdown.tagName, 'button');
+    assert.match(countdown.text, /14 小时/);
+    for (const fields of [{quota_remaining: 1}, {quota_remaining: null, quota_mode: 'unreported'},
+        {stale: true}, {quota_reset_at: previousReset}, {quota_checked_at: reset}, {dispatch_block_reason: 'generation_lease'}]) {
+        const hidden = render({...exhausted, ...fields}).byClass('qs-countdown')[0];
+        assert.equal(hidden.tagName, 'span');
+        assert.match(hidden.text, /时间未知/);
+    }
+    const row = render({quota_remaining: null, quota_mode: 'unreported', quota_reset_at: reset, recent_usage: recent});
+    assert.match(row.byClass('qs-meter-top')[0].text, /剩余未知/);
+    assert.match(row.byClass('qs-good')[0]['aria-label'], /成功出图/);
+});
+
 test('unassigned current-cycle events show recorded debits and share the next available unit for unpaid failures', () => {
     const failures = [1, 2].map(seq => event(seq, 'failure', 'unused', {...timeout, cycle_reset_at: reset}));
     const renderCurrent = (recent_usage, quota_remaining) => render({quota_remaining, quota_reset_at: reset, recent_usage});

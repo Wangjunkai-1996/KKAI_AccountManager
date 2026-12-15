@@ -935,7 +935,7 @@ const inspectionLabels = {
     cleanup_queued: 'Sub2 清理已入队', cleanup_pending: '正在清理 Sub2',
     cleaned: 'Sub2 清理完成', remote_missing: 'Sub2 已确认不存在',
     ready: '可生图', quota_wait: '已接入，等待额度', reauth_required: '会话失效，等待重授权',
-    review_required: '正在核实个人账号', operator_pause: '按人工决定暂停', operator_remove: '按人工决定移除',
+    review_required: '正在核实个人账号', operator_pause: '暂停供应', operator_remove: '移出生图池',
     removed: '已移除', removing: '正在移除', paused: '已暂停', reauthorize: '正在重新授权',
     detail_unavailable: '远端详情暂不可读', detail_identity_invalid: '远端详情身份不匹配',
     status_changed: '读取期间远端状态变化', binding_read_failed: '绑定信息暂不可读',

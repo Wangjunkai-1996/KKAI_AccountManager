@@ -400,6 +400,11 @@ func (s *planConfirmationService) handleFreeAccounts(w http.ResponseWriter, r *h
 		confirmationError(w, 503, "confirmation_unavailable", "清单暂不可用")
 		return
 	}
+	if image := accountImageSupplyService; image != nil && image.store == s.store && image.snapshotUnavailable() {
+		for _, row := range result.Rows {
+			invalidateImageSnapshot(row.ImageSupply)
+		}
+	}
 	confirmationJSON(w, 200, result)
 }
 

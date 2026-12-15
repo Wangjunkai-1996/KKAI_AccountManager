@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
 )
@@ -27,8 +28,11 @@ type imageSupplyClient struct {
 	http                      *http.Client
 }
 type imageManagementError struct {
-	code       string
-	retryAfter time.Duration
+	code            string
+	retryAfter      time.Duration
+	cursorInvalid   bool
+	snapshotInvalid bool
+	timedOut        bool
 }
 
 func (e *imageManagementError) Error() string { return e.code }
@@ -100,7 +104,7 @@ func (c *imageSupplyClient) call(ctx context.Context, method, path string, paylo
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		return &imageManagementError{code: "transport"}
+		return &imageManagementError{code: "transport", timedOut: os.IsTimeout(err)}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK && !(method == http.MethodPut && res.StatusCode == http.StatusAccepted) {
@@ -130,7 +134,7 @@ func (c *imageSupplyClient) call(ctx context.Context, method, path string, paylo
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, response) != nil {
-		return &imageManagementError{code: "invalid_response"}
+		return &imageManagementError{code: "invalid_response", timedOut: os.IsTimeout(err)}
 	}
 	return nil
 }
@@ -176,33 +180,93 @@ func (c *imageSupplyClient) point(ctx context.Context, id int64) (*store.ImageRe
 	}
 	return row, nil
 }
+
+// Inspect the original object before decoding into a struct. A missing cursor
+// and an explicit null both decode to a nil pointer, and duplicate keys merge.
+func imageListFields(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return nil, &imageManagementError{code: "invalid_response"}
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, &imageManagementError{code: "invalid_response"}
+		}
+		if _, duplicate := fields[key]; duplicate || key != strings.ToLower(key) {
+			return nil, &imageManagementError{code: "invalid_response", cursorInvalid: strings.EqualFold(key, "next_after_account_id"),
+				snapshotInvalid: strings.EqualFold(key, "snapshot_revision")}
+		}
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return nil, &imageManagementError{code: "invalid_response"}
+		}
+		fields[key] = value
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, &imageManagementError{code: "invalid_response"}
+	}
+	return fields, nil
+}
+
 func (c *imageSupplyClient) list(ctx context.Context, after int64) ([]store.ImageRemoteAccount, *int64, error) {
+	rows, next, _, err := c.listPage(ctx, after)
+	return rows, next, err
+}
+
+func (c *imageSupplyClient) listPage(ctx context.Context, after int64) ([]store.ImageRemoteAccount, *int64, string, error) {
+	if after < 0 || after > imageMaxInteger {
+		return nil, nil, "", &imageManagementError{code: "invalid_response", cursorInvalid: true}
+	}
 	// A row may carry 64 attempts and the compressed slot history. Keep the
 	// largest valid response below call's 1 MiB limit.
 	const pageSize = 25
 	query := url.Values{"source_instance": {c.source}, "after_account_id": {strconv.FormatInt(after, 10)}, "limit": {strconv.Itoa(pageSize)}}
-	var result struct {
-		Target string                     `json:"target_instance"`
-		Rows   []store.ImageRemoteAccount `json:"rows"`
-		Next   *int64                     `json:"next_after_account_id"`
+	var raw json.RawMessage
+	if err := c.call(ctx, http.MethodGet, "/internal/accounts?"+query.Encode(), nil, &raw); err != nil {
+		return nil, nil, "", err
 	}
-	if err := c.call(ctx, http.MethodGet, "/internal/accounts?"+query.Encode(), nil, &result); err != nil {
-		return nil, nil, err
+	fields, err := imageListFields(raw)
+	if err != nil {
+		return nil, nil, "", err
 	}
-	if result.Target != c.target {
-		return nil, nil, &imageManagementError{code: "target_instance_mismatch"}
+	var target string
+	if json.Unmarshal(fields["target_instance"], &target) != nil || target == "" {
+		return nil, nil, "", &imageManagementError{code: "invalid_response"}
 	}
+	if target != c.target {
+		return nil, nil, "", &imageManagementError{code: "target_instance_mismatch"}
+	}
+	var version string
+	if value, ok := fields["snapshot_revision"]; ok {
+		if json.Unmarshal(value, &version) != nil || version == "" || strings.IndexFunc(version, unicode.IsSpace) >= 0 {
+			return nil, nil, "", &imageManagementError{code: "invalid_response", snapshotInvalid: true}
+		}
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(fields["rows"], &items) != nil || items == nil || len(items) > pageSize {
+		return nil, nil, "", &imageManagementError{code: "invalid_response"}
+	}
+	var next *int64
+	if json.Unmarshal(fields["next_after_account_id"], &next) != nil || len(items) == 0 && (after != 0 || next != nil) {
+		return nil, nil, "", &imageManagementError{code: "invalid_response", cursorInvalid: true}
+	}
+	rows := make([]store.ImageRemoteAccount, len(items))
 	last := after
-	for _, row := range result.Rows {
-		if row.SourceInstance != c.source || row.AccountID <= last || row.AccountID > imageMaxInteger {
-			return nil, nil, &imageManagementError{code: "invalid_response"}
+	for i, item := range items {
+		row := &rows[i]
+		if _, err := imageListFields(item); err != nil || json.Unmarshal(item, row) != nil ||
+			row.SourceInstance != c.source || row.AccountID <= last || row.AccountID > imageMaxInteger {
+			return nil, nil, "", &imageManagementError{code: "invalid_response"}
 		}
 		last = row.AccountID
 	}
-	if result.Rows == nil || len(result.Rows) > pageSize || result.Next != nil && (*result.Next != last || *result.Next <= after) {
-		return nil, nil, &imageManagementError{code: "invalid_response"}
+	if next != nil && (*next != last || *next <= after) {
+		return nil, nil, "", &imageManagementError{code: "invalid_response", cursorInvalid: true}
 	}
-	return result.Rows, result.Next, nil
+	return rows, next, version, nil
 }
 func (c *imageSupplyClient) put(ctx context.Context, task store.ImageTask) (*store.ImageRemoteAccount, error) {
 	if task.SourceInstance != c.source || task.TargetInstance != c.target {

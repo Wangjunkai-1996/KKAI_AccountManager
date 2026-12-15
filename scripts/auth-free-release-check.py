@@ -20,7 +20,7 @@ IMAGE_LOGIN = '/api/image-supply/login-requests'
 ROW = set('account_id email credential_version current_plan plan_observed_at last_free_at source eligibility expires_at '
           'has_login_credentials has_oauth can_confirm active_item_id last_result_code candidate_reasons '
           'image_supply image_actions'.split())
-IMAGE = set('revision state reason quota_remaining quota_reset_at checked_at next_retry_at updated_at stale '
+IMAGE = set('revision state reason quota_remaining quota_reset_at checked_at next_retry_at updated_at stale schedulable '
             'quota_total last_used_at usage_revision recent_usage cycle_success_ranges enrollment_source'.split())
 IMAGE_TASK = set('operation_id required_action phase state automatic reauthorization blocked_by_settings attempts created_at updated_at'.split())
 IMAGE_EVENT = set('seq at outcome charge'.split())
@@ -59,17 +59,50 @@ def metadata(value, required, optional=(), nested=()):
             'unexpected nested account data')
 
 
-def validate_image(row):
+def snapshot_time(stamp):
+    require(isinstance(stamp, str) and re.fullmatch(
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z', stamp),
+        'invalid image supply timestamp')
+    try:
+        seconds = datetime.fromisoformat(stamp[:19])
+    except ValueError:
+        raise CheckFailed('invalid image supply timestamp') from None
+    nanos = int(stamp[20:-1].ljust(9, '0'))
+    require(seconds != datetime.min or nanos != 0, 'invalid image supply timestamp')
+    return seconds, nanos
+
+
+def validate_image(row, as_of=None):
     actions = row['image_actions']
     require(isinstance(actions, list) and all(a in ('enroll', 'backfill', 'retry', 'pause', 'resume', 'remove')
                                              for a in actions), 'invalid image actions')
     supply = row['image_supply']
     if supply is None:
         return
-    metadata(supply, IMAGE, ('successful_images_total', 'next_check_at', 'current_task', 'quota_checked_at',
+    metadata(supply, IMAGE, ('successful_images_total', 'next_check_at', 'current_task', 'quota_checked_at', 'quota_mode',
                               'quota_recheck_not_before', 'dispatch_block_reason', 'cooldown_until', 'quota_observation_code'),
              ('recent_usage', 'cycle_success_ranges', 'current_task'))
     require(supply['enrollment_source'] in ('auth_free', 'direct_image'), 'invalid image source')
+    require(type(supply['schedulable']) is bool and type(supply['stale']) is bool,
+            'invalid image schedulability')
+    remaining = supply['quota_remaining']
+    require(remaining is None or type(remaining) is int and 0 <= remaining <= 9007199254740991,
+            'invalid image quota')
+    if 'quota_mode' in supply:
+        require(supply['quota_mode'] == 'unreported' and remaining is None, 'invalid unreported quota')
+    if supply['schedulable']:
+        require(supply['state'] == 'ready' and not supply['stale'] and 'dispatch_block_reason' not in supply
+                and ('quota_mode' in supply or remaining is not None and remaining > 0), 'inconsistent image schedulability')
+        if 'cooldown_until' in supply:
+            require(as_of is not None and snapshot_time(supply['cooldown_until']) <= as_of,
+                    'schedulable image supply still cooling down')
+        if 'quota_mode' in supply:
+            checked = snapshot_time(supply.get('quota_checked_at'))
+            require(as_of is not None and checked == snapshot_time(supply['checked_at']) and checked <= as_of,
+                    'invalid unreported quota check')
+            if supply['quota_reset_at'] is not None:
+                reset = snapshot_time(supply['quota_reset_at'])
+                require(reset <= checked or reset > as_of, 'expired unreported quota check')
     if 'dispatch_block_reason' in supply:
         require(supply['dispatch_block_reason'] in ('quota_zero', 'quota_unknown', 'quota_stale', 'upstream_rate_limited',
                                                     'maintenance_lease', 'generation_lease', 'image_poll_cooldown',
@@ -89,11 +122,16 @@ def validate_image(row):
             'invalid image usage ranges')
     if 'current_task' in supply:
         task = supply['current_task']
-        metadata(task, IMAGE_TASK, ('next_retry_at', 'trigger'), ('trigger',))
+        metadata(task, IMAGE_TASK, ('next_retry_at', 'trigger', 'stopped'), ('trigger',))
         require(isinstance(task['operation_id'], str) and
                 re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', task['operation_id']) and
                 task['required_action'] in ('none', 'edit_credentials', 'review_identity', 'review_plan', 'view_supply', 'repair_configuration'),
                 'invalid image task metadata')
+        require(type(task.get('stopped', False)) is bool, 'invalid image stop flag')
+        if task.get('stopped'):
+            require(task['required_action'] == 'none' and task.get('next_retry_at') is None
+                    and supply['next_retry_at'] is None and 'retry' not in actions,
+                    'inconsistent stopped image task')
         if 'trigger' in task:
             metadata(task['trigger'], {'stage', 'code', 'http_status', 'checked_at'})
 
@@ -119,6 +157,7 @@ def list_counts(data, view):
     require(counts['total'] == sum(counts[key] for key in STATES), 'list count mismatch')
     require(data['matched_total'] == counts['total'], 'all-status count mismatch')
     require(isinstance(data['rows'], list) and len(data['rows']) == min(counts['total'], 5), 'list page mismatch')
+    as_of = snapshot_time(data['as_of'])
     for row in data['rows']:
         metadata(row, ROW, nested=('candidate_reasons', 'image_supply', 'image_actions'))
         require(type(row['account_id']) is int and row['account_id'] > 0 and isinstance(row['email'], str)
@@ -129,35 +168,31 @@ def list_counts(data, view):
                 isinstance(row['candidate_reasons'], list) and
                 all(v in ('historical_paid', 'workspace_issue') for v in row['candidate_reasons']),
                 'invalid classification')
-        validate_image(row)
+        validate_image(row, as_of)
     if view == 'candidates':
         require(counts['available'] == counts['plan_unconfirmed'] == 0, 'candidate count mismatch')
     return counts
 
 
 def validate_image_supply_page(data):
-    fields(data, {'overview', 'rows', 'total', 'page', 'page_size', 'as_of'})
+    fields(data, {'overview', 'overview_stale', 'rows', 'total', 'page', 'page_size', 'as_of'})
+    require(type(data['overview_stale']) is bool, 'invalid image overview freshness')
     require(all(type(data[key]) is int and data[key] == 1 for key in ('page', 'page_size')),
             'invalid image supply page')
     total, rows = data['total'], data['rows']
     require(type(total) is int and total >= 0, 'invalid image supply total')
     require(isinstance(rows, list) and len(rows) == min(total, data['page_size']),
             'image supply page count mismatch')
-    stamp = data['as_of']
-    require(isinstance(stamp, str) and re.fullmatch(
-        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z', stamp),
-        'invalid image supply timestamp')
-    try:
-        datetime.fromisoformat(stamp[:19])
-    except ValueError:
-        raise CheckFailed('invalid image supply timestamp') from None
+    as_of = snapshot_time(data['as_of'])
     for row in rows:
         fields(row, {'account_id', 'email', 'source_version', 'image_supply', 'image_actions'})
         require(type(row['account_id']) is int and row['account_id'] > 0
                 and (row['email'] is None or isinstance(row['email'], str))
                 and type(row['source_version']) is int and row['source_version'] >= 0,
                 'invalid image supply row')
-        validate_image(row)
+        validate_image(row, as_of)
+        if data['overview_stale'] and row['image_supply'] is not None:
+            require(not row['image_supply']['schedulable'], 'stale image overview has schedulable row')
     overview = data['overview']
     count_map(overview, IMAGE_OVERVIEW)
     for count in ('free_ready', 'free_covered', 'bindings'):

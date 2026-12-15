@@ -73,10 +73,11 @@ document.getElementById('imageSupplySearch').value = '';
 // Exercise the page controller through its rendered actions. Slot rendering has its own tests.
 window.imageSupplyQuota = {
     capture() {}, restore() {}, updateCountdowns() {},
-    renderRow(row, {details, usageStale}) {
+    renderRow(row, {details, usageStale, canDispatch}) {
         const item = document.createElement('section');
         item.dataset.imageSupplyId = String(row.account_id);
         item.usageStale = usageStale;
+        item.canDispatch = canDispatch;
         item.append(...details);
         return item;
     }
@@ -88,6 +89,7 @@ const repairs = [];
 window.imageBatchHost = {edit: (...args) => repairs.push(args)};
 let settings = {enabled: false, revision: 1, configured: true, paused_reason: null, last_reconciled_at: null};
 let listRows = [];
+let overviewStale = false;
 const overview = {free_available: 63, free_ready: 6, free_unbound: 57, free_bound_other: 0, backfill: 28, first_free: 6, unknown: 23,
     needs_credentials: 0, unconfigured: 0, bindings: 6, ready: 6, generated_images: 432, quota_remaining: 133, quota_unknown: 0, quota_total: 150, quota_total_unknown: 0,
     free_ready_auth_free: 5, free_ready_direct_image: 0, bindings_auth_free: 5, bindings_direct_image: 1,
@@ -98,6 +100,7 @@ let rejectOrigin = false;
 let failSettings = false;
 let failList = false;
 let settingsGate, listGate;
+let now = Date.parse('2026-11-29T12:32:00Z'), countdown;
 let listAsOf = '2026-11-29T12:30:00Z';
 const response = (status, body) => ({status, ok: status >= 200 && status < 300, json: async () => body});
 window.adminFetch = async (url, options = {}) => {
@@ -119,7 +122,7 @@ window.adminFetch = async (url, options = {}) => {
         const search = query.get('q');
         const matched = search ? listRows.filter(row => row.email?.includes(search) || String(row.account_id) === search) : listRows;
         return response(200, delayed || {rows: matched.slice((page - 1) * pageSize, page * pageSize), total: matched.length, overview,
-            page, page_size: pageSize, as_of: listAsOf});
+            page, page_size: pageSize, as_of: listAsOf, ...(overviewStale === undefined ? {} : {overview_stale: overviewStale})});
     }
     if (url === '/api/image-supply/actions') {
         if (failActions) { failActions = false; throw Error('lost response'); }
@@ -134,12 +137,12 @@ window.adminFetch = async (url, options = {}) => {
 
 const context = {
     document, window, location, AbortController, AbortSignal, URLSearchParams, Event: class { constructor(type) { this.type = type; } },
-    Date: class extends Date { static now() { return Date.parse('2026-11-29T12:32:00Z'); } },
+    Date: class extends Date { static now() { return now; } },
     crypto: webcrypto, console, sessionStorage: {getItem: key => storage.get(key) || null,
         setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)},
     confirmAction: async () => true,
     setTimeout(fn, ms) { const id = ++nextTimer; timers.set(id, {fn, ms}); return id; },
-    setInterval() { return ++nextTimer; }, clearInterval() {},
+    setInterval(fn) { countdown = fn; return ++nextTimer; }, clearInterval() { countdown = null; },
     clearTimeout(id) { timers.delete(id); }
 };
 window.setTimeout = context.setTimeout; window.clearTimeout = context.clearTimeout;
@@ -153,12 +156,15 @@ async function runTimer(ms) {
 }
 
 async function main() {
+    const stub = window.imageSupplyQuota;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'image-supply-quota.js'), 'utf8'), context);
+    Object.assign(window.imageSupplyQuota, stub);
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'free-image-supply.js'), 'utf8'), context);
     await tick();
     assert.equal(requests.filter(item => item.url === '/api/image-supply/settings').length, 1);
 
     const row = {account_id: 7, email: '<redacted>@example.test', credential_version: 3,
-        image_supply: {revision: 4, state: 'ready', quota_remaining: 0, checked_at: null, updated_at: null}, image_actions: ['retry']};
+        image_supply: {revision: 4, state: 'ready', stale: false, quota_remaining: 0, checked_at: null, updated_at: null}, image_actions: ['retry']};
     const supply = name => document.getElementById('imageSupply' + name);
     async function showRows(rows) {
         listRows = rows;
@@ -168,14 +174,14 @@ async function main() {
     assert.match(supply('Settings').textContent, /生图服务最近完整同步 · 尚未完成同步/);
     assert.equal(supply('TotalValue').textContent, '待同步');
     assert.equal(supply('TotalLimit').textContent, '');
-    assert.doesNotMatch(supply('OverviewCount').textContent, /可生图/);
+    assert.doesNotMatch(supply('OverviewCount').textContent, /可调度/);
     settings = {...settings, last_reconciled_at: '2026-11-29T12:30:00Z'};
     const [host] = await showRows([row]);
     assert.match(host.textContent, /剩余额度 0/);
     assert.ok(!host.textContent.includes('<redacted>'));
     const [direct] = await showRows([{...row, source_version: 0, image_supply: {...row.image_supply, enrollment_source: 'direct_image'}}]);
     assert.match(direct.textContent, /生图直登 · 尚未进行 Codex 登录/);
-    assert.match(supply('OverviewCount').textContent, /生图池全部账号 6 个（普通 Free 供应 5 个，生图直登 1 个） · 可生图 6 个/);
+    assert.match(supply('OverviewCount').textContent, /生图池全部账号 6 个（普通 Free 供应 5 个，生图直登 1 个） · 快照可调度 6 个/);
     assert.equal(supply('FreeCoverage').textContent, '普通 Free 候选 63 个，已接入生图 5 个（其中普通供应接入 5 个，直登接入 0 个）');
     assert.match(supply('PageInfo').textContent, /1 个账号/);
     const operationID = '2cab2ca2-36f5-4046-8386-cd091759197a';
@@ -219,6 +225,12 @@ async function main() {
     assert.match(supply('Notice').textContent, /原操作已被替代，接入结果未确认/);
     assert.doesNotMatch(supply('Notice').textContent, /通过接入验收/);
 
+    actionHistory = {...actionHistory, stopped: true, operation_outcome: 'unknown'};
+    const [endedHost] = await showRows([row]);
+    await endedHost.querySelectorAll('[data-image-supply-action]')[0].emit('click'); await tick();
+    assert.match(supply('Notice').textContent, /原操作已自动结束/);
+    assert.doesNotMatch(supply('Notice').textContent, /需处理|SECRET_PROVIDER_TEXT/);
+
     actionHistory = {...actionHistory, account_id: 99};
     const [wrongReceiptHost] = await showRows([row]);
     await wrongReceiptHost.querySelectorAll('[data-image-supply-action]')[0].emit('click'); await tick();
@@ -235,7 +247,7 @@ async function main() {
     const unknown = {...row, image_supply: {...row.image_supply, state: 'future_state'}, image_actions: ['retry']};
     const [unknownHost,queuedHost] = await showRows([unknown, {...row, account_id: 8, image_supply: {...row.image_supply, state: 'queued'}}]);
     assert.equal(unknownHost.querySelectorAll('[data-image-supply-action]')[0].disabled, true);
-    assert.match(queuedHost.textContent, /生图供应 · 排队中/);
+    assert.match(queuedHost.textContent, /生图供应 · 暂不可调度.*供应状态 · 排队中/);
 
     const diagnostics = fields => ({...row, image_supply: {...row.image_supply, ...fields}});
     const task = {automatic: true, reauthorization: true, phase: 'login', state: 'review_required', attempts: 1,
@@ -263,12 +275,71 @@ async function main() {
     assert.match(scheduled.querySelectorAll('[data-image-supply-action]')[0].title, /重新排队/);
     assert.match(blocked.textContent, /受生图供应设置限制/);
     assert.doesNotMatch(blocked.textContent, /下次重试.*20:15/);
-    assert.match(legacy.textContent, /原因待核实（new_provider_error）.*暂无下次重试时间记录/);
+    assert.match(legacy.textContent, /原因待核实.*暂无下次重试时间记录/);
+    assert.doesNotMatch(legacy.textContent, /new_provider_error/);
     assert.doesNotMatch(legacy.textContent, /触发重授权|已自动重登/);
     assert.match(unsafe.textContent, /服务未提供可显示的原因/);
     assert.doesNotMatch(unsafe.textContent, /PRIVATE/);
     assert.match(quotaWait.textContent, /计划检查.*21:00:00/);
     assert.doesNotMatch(quotaWait.textContent, /下次重试/);
+    for (const stopped of [true, 'true', null]) {
+        const [ended] = await showRows([diagnostics({state: 'review_required', reason: 'credentials_missing',
+            current_task: {...task, stopped, operation_id: operationID, required_action: 'edit_credentials'}})]);
+        assert.match(ended.textContent, stopped === true ? /已自动结束/ : /结果未知/);
+        assert.doesNotMatch(ended.textContent, /请补齐|需人工|下次重试/);
+        assert.equal(ended.querySelectorAll('[data-image-supply-action]').length, 0);
+    }
+
+    const valid = {quota_remaining: 4, schedulable: true};
+    for (const flag of [false, true, 'false', undefined]) {
+        overviewStale = flag;
+        const [ready] = await showRows([diagnostics(valid)]);
+        assert.equal(ready.canDispatch, flag !== true);
+        assert.equal(supply('TotalValue').textContent, flag === false ? '133' : '待同步');
+        await showRows([]);
+        assert.equal(supply('TotalValue').textContent, flag === false ? '133' : '待同步');
+    }
+    overviewStale = false;
+    await showRows([diagnostics(valid)]);
+    now += 60001;
+    countdown();
+    assert.equal(supply('Rows').children[0].canDispatch, false);
+    assert.equal(supply('TotalValue').textContent, '待同步');
+    now -= 60001;
+    for (const negative of [{schedulable: false}, {schedulable: 'true'}, {stale: true}, {dispatch_block_reason: 'unknown'},
+        {quota_remaining: 0}, {quota_remaining: null, quota_mode: 'unreported'}]) {
+        const [blocked] = await showRows([diagnostics({...valid, ...negative})]);
+        assert.equal(blocked.canDispatch, false);
+    }
+
+    const checked = '2026-11-29T12:29:59.999999999Z';
+    const [elapsed, due] = await showRows([diagnostics({quota_reset_at: checked}),
+        diagnostics({quota_reset_at: '2026-11-29T12:40:00Z', dispatch_block_reason: 'quota_zero'})]);
+    assert.doesNotMatch(elapsed.textContent, /预计重置/);
+    assert.match(due.textContent, /剩余额度 0 · 预计重置/);
+    const confirmed = {quota_remaining: null, quota_mode: 'unreported', schedulable: true, checked_at: checked,
+        quota_checked_at: checked, quota_reset_at: null};
+    for (const reset of [null, checked, '2026-11-29T12:30:00.000000001Z']) {
+        const [available] = await showRows([diagnostics({...confirmed, quota_reset_at: reset})]);
+        assert.equal(available.canDispatch, true);
+        assert.match(available.textContent, /剩余额度 未知.*身份和 Free 套餐已核验，上游未提供额度/);
+        assert.doesNotMatch(available.textContent, /预计重置|无限|null 张/);
+    }
+    for (const invalid of [{schedulable: false}, {schedulable: 'true'}, {quota_remaining: 3}, {quota_mode: 'unknown'},
+        {stale: true}, {state: 'quota_wait'}, {dispatch_block_reason: 'generation_lease'}, {quota_reset_at: listAsOf},
+        {checked_at: '2026-11-29T12:29:59.999999998Z'}, {quota_reset_at: '2026-02-30T12:30:00Z'},
+        {checked_at: '0001-01-01T00:00:00Z', quota_checked_at: '0001-01-01T00:00:00Z'},
+        {checked_at: '2026-11-29T12:30:00.000000001Z', quota_checked_at: '2026-11-29T12:30:00.000000001Z'}]) {
+        const [unavailable] = await showRows([diagnostics({...confirmed, ...invalid})]);
+        assert.equal(unavailable.canDispatch, false);
+        assert.doesNotMatch(unavailable.textContent, /身份和 Free 套餐已核验/);
+    }
+    for (const key of ['quota_remaining', 'quota_reset_at', 'checked_at', 'quota_checked_at', 'schedulable']) {
+        const incomplete = diagnostics(confirmed);
+        delete incomplete.image_supply[key];
+        const [unavailable] = await showRows([incomplete]);
+        assert.equal(unavailable.canDispatch, false);
+    }
 
     const [occupied, awaiting, rateLimited, transient, newerBlock, paused, cooled, undated, malformed, exhausted] = await showRows([
         diagnostics({state: 'ready', quota_remaining: 4, dispatch_block_reason: 'generation_lease', quota_checked_at: '2026-11-29T12:20:00Z'}),
@@ -309,6 +380,23 @@ async function main() {
     assert.match(supply('Settings').textContent, /生图回执与本地记录不一致，自动接入已暂停/);
     assert.equal(current.usageStale, false);
     assert.equal(stale.usageStale, true);
+    for (const enabled of [false, true]) {
+        supply('Enabled').checked = enabled;
+        await supply('Enabled').emit('change'); await tick();
+        assert.equal(supply('Notice').textContent, '自动供应设置已保存。');
+        assert.equal(supply('Enabled').checked, enabled);
+        assert.equal(supply('Enabled').dataset.running, 'false');
+        assert.equal(supply('EnabledState').textContent, enabled ? '已暂停' : '已关闭');
+    }
+    assert.doesNotMatch(supply('Settings').textContent, /暂停于|冲突事件/);
+    settings = {...settings, paused_at: '2026-11-29T12:23:45Z', conflict_reason: 'receipt_missing', conflict_count: 2,
+        recovery_block_reason: 'snapshot_unavailable'};
+    await showRows([diagnostics(valid)]);
+    assert.match(supply('Settings').textContent, /暂停于.*20:23:45.*缺少操作回执.*冲突事件 2 次.*同一份快照/);
+    assert.equal(supply('Rows').children[0].canDispatch, true);
+    settings = {...settings, conflict_reason: 'secret_provider_code', recovery_block_reason: 'secret_recovery_code'};
+    await showRows([row]);
+    assert.doesNotMatch(supply('Settings').textContent, /secret_|同一份快照/);
 
     settings = {...settings, worker_paused: true};
     await showRows([row]);

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestImageLoginRejectionRetiresCurrentAccount(t *testing.T) {
+func TestImageLoginRejectionPreservesCurrentAccount(t *testing.T) {
 	for _, scenario := range []string{"automatic", "direct", "direct_bound", "double_challenge", "new_success", "changed_input", "replaced_binding", "rate_limit", "retryable", "wrong_stage"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := context.Background()
@@ -84,14 +84,13 @@ func TestImageLoginRejectionRetiresCurrentAccount(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = s.RecordImageLoginFailure(ctx, *task, failure)
-			stale := scenario == "new_success" || scenario == "changed_input"
+			err = s.StopImageLoginFailure(ctx, *task, failure, failure.Code)
+			stale := scenario == "changed_input"
 			if stale && !errors.Is(err, ErrImageStale) || !stale && err != nil {
 				t.Fatalf("failure result: %v", err)
 			}
 			account, err := s.GetAccountByID(ctx, a.ID)
-			retired := scenario == "automatic" || scenario == "direct" || scenario == "direct_bound" || scenario == "double_challenge" || scenario == "replaced_binding"
-			if err != nil || account.IsTerminalUnavailable() != retired || account.IsOfficialUnavailable() {
+			if err != nil || account.IsTerminalUnavailable() || account.IsOfficialUnavailable() {
 				t.Fatalf("retirement: status=%s policy=%s %v", account.Status, account.Sub2Policy, err)
 			}
 			if binding.ID > 0 {
@@ -100,14 +99,14 @@ func TestImageLoginRejectionRetiresCurrentAccount(t *testing.T) {
 					t.Fatal(err)
 				}
 				allowed, err := s.HasDiscardedSub2CleanupEvidence(ctx, latest)
-				if err != nil || allowed != (scenario == "direct_bound") {
+				if err != nil || allowed {
 					t.Fatalf("remote cleanup grant: %t %v", allowed, err)
 				}
 			}
-			if retired {
+			if !stale {
 				control, err := s.ClaimImageTask(ctx, "control")
-				if err != nil || control == nil || control.AccountID != a.ID || control.DesiredState != "removed" || !control.Permanent {
-					t.Fatalf("missing image removal: %+v %v", control, err)
+				if err != nil || control != nil {
+					t.Fatalf("unexpected image control task: %+v %v", control, err)
 				}
 				if err := s.RecordImageLoginFailure(ctx, *task, failure); !errors.Is(err, ErrImageStale) {
 					t.Fatalf("stale replay: %v", err)

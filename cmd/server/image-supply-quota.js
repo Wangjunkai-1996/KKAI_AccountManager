@@ -54,6 +54,14 @@
         return minutes + ' 分钟';
     }
 
+    function estimatedReset(supply, now = Date.now()) {
+        const reset = milliseconds(supply.quota_reset_at);
+        if (supply.quota_remaining !== 0 || Object.hasOwn(supply, 'quota_mode') || supply.stale ||
+            Object.hasOwn(supply, 'dispatch_block_reason') && supply.dispatch_block_reason !== 'quota_zero' ||
+            !(reset > now) || supply.quota_checked_at != null && !(reset > milliseconds(supply.quota_checked_at))) return null;
+        return supply.quota_reset_at;
+    }
+
     function updateCountdowns(root) {
         const now = Date.now();
         for (const node of root.querySelectorAll('[data-reset-at]')) {
@@ -223,11 +231,12 @@
             return control;
         }
 
-        const reset = Number.isFinite(resetAt) ? button('qs-countdown') : el('span', 'qs-countdown');
+        const estimate = !usageStale && estimatedReset(supply, readAt);
+        const reset = estimate ? button('qs-countdown') : el('span', 'qs-countdown');
         reset.append(el('span', 'qs-countdown-label', '重置 '));
-        if (Number.isFinite(resetAt)) {
-            const stamp = el('time', '', countdown(resetAt - Date.now()));
-            stamp.dateTime = supply.quota_reset_at;
+        if (estimate) {
+            const stamp = el('time', '', countdown(resetAt - readAt));
+            stamp.dateTime = estimate;
             stamp.dataset.resetAt = String(resetAt);
             reset.append(stamp);
             inspectable(reset, 'reset-' + cycleKey, '预计重置', '北京时间 ' + fullDate.format(resetAt));
@@ -403,5 +412,5 @@
         }
     }
 
-    window.imageSupplyQuota = {renderRow, capture, restore, updateCountdowns};
+    window.imageSupplyQuota = {renderRow, capture, restore, updateCountdowns, estimatedReset};
 })();

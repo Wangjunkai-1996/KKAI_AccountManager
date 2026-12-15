@@ -644,8 +644,12 @@ func finishPlanItemCountedTx(ctx context.Context, tx *sql.Tx, work PlanConfirmat
 		return ErrPlanConfirmationInvalid
 	}
 	var batchState string
-	if err := tx.QueryRowContext(ctx, `SELECT state FROM plan_confirmation_batches WHERE id=?`, work.BatchID).Scan(&batchState); err != nil {
+	var imageReview bool
+	if err := tx.QueryRowContext(ctx, `SELECT state,request_key LIKE 'image-%' FROM plan_confirmation_batches WHERE id=?`, work.BatchID).Scan(&batchState, &imageReview); err != nil {
 		return err
+	}
+	if imageReview && state == PlanRequiresAction {
+		state, next = PlanFailed, nil
 	}
 	if batchState == "stopping" && state == PlanRetryWait {
 		state, reason, next = PlanCanceled, "stopped", nil

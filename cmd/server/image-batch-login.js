@@ -41,6 +41,7 @@
     const observationKinds = new Set(['auth_invalid', 'official_terminal', 'workspace_issue', 'plan_unconfirmed', 'plan_paid',
         'identity_conflict', 'rate_limit', 'transient', 'integration_error', 'unknown_error']);
     const temporaryObservations = new Set(['rate_limit', 'transient', 'integration_error']);
+    const blocks = window.imageSupplyLabels?.quotaBlocks || {};
     const own = (object, key) => Object.hasOwn(object, key);
     const uint = value => Number.isSafeInteger(value) && value >= 0;
     const operationID = value => typeof value === 'string' && operationPattern.test(value) ? value : null;
@@ -101,7 +102,7 @@
         } catch (_) { storageAvailable = false; }
     }
 
-    function readReceipt(raw, key, accountID, savedOperationID) {
+    function readReceipt(raw, key, accountID, savedOperationID, asOf) {
         if (!raw || key && raw.request_key !== key || !uint(raw.account_id) || raw.account_id < 1 ||
             accountID && raw.account_id !== accountID || !operationID(raw.operation_id) ||
             savedOperationID && raw.operation_id !== savedOperationID) return null;
@@ -114,12 +115,23 @@
             binding_operation_id: operationID(raw.binding_operation_id), superseded_by_operation_id: operationID(raw.superseded_by_operation_id),
             binding_state: known(raw.binding_state, bindingStates), binding_unknown: Boolean(raw.binding_state && !own(bindingStates, raw.binding_state)),
             required_action: known(raw.required_action, requiredActions), observation_kind: observationKinds.has(raw.observation_kind) ? raw.observation_kind : null,
-            observation_code: raw.observation_code ? reason(raw.observation_code) : null, stale: raw.stale === true, retry_allowed: raw.retry_allowed === true};
-        for (const name of ['managed_revision', 'control_revision', 'binding_managed_revision', 'accepted_revision', 'quota_remaining']) {
+            observation_code: raw.observation_code ? reason(raw.observation_code) : null, stale: raw.stale !== false, retry_allowed: raw.retry_allowed === true};
+        receipt.block = own(raw, 'dispatch_block_reason') ? known(raw.dispatch_block_reason, blocks) || 'unknown' : null;
+        receipt.unreported = window.imageSupplyLabels?.confirmedUnreported?.(raw, asOf) === true;
+        receipt.schedulable = receipt.unreported || !own(raw, 'quota_mode') && (raw.schedulable === true ||
+            !own(raw, 'schedulable') && !raw.observation_kind && !raw.observation_code);
+        for (const name of ['managed_revision', 'control_revision', 'binding_managed_revision', 'accepted_revision', 'active_revision', 'quota_remaining']) {
             receipt[name] = uint(raw[name]) ? raw[name] : null;
         }
-        for (const name of ['operation_observed_at', 'checked_at', 'quota_reset_at', 'next_retry_at', 'next_check_at']) receipt[name] = date(raw[name]);
+        receipt.quota_reset_at = window.imageSupplyQuota?.estimatedReset?.(raw, Date.parse(asOf));
+        for (const name of ['operation_observed_at', 'checked_at', 'quota_checked_at', 'next_retry_at', 'next_check_at', 'quota_recheck_not_before']) receipt[name] = date(raw[name]);
         receipt.progress = readProgress(raw.login_progress);
+        receipt.reviewStopped = raw.task_stopped === true && receipt.task_phase === 'review' && receipt.disposition === 'already_running' &&
+            receipt.enrollment_source === 'auth_free' && raw.login_progress == null;
+        receipt.invalidProgress = raw.login_progress != null && !receipt.progress ||
+            own(raw, 'task_stopped') && raw.task_stopped !== false && !receipt.reviewStopped ||
+            receipt.progress?.stopped && receipt.task_phase !== 'login';
+        if (receipt.invalidProgress) receipt.progress = null;
         receipt.timeline = readTimeline(raw.timeline);
         if ((key && !receipt.disposition) || !receipt.operation_outcome || !receipt.relation || !receipt.task_state || !receipt.required_action ||
             receipt.binding_unknown || raw.task_phase && !receipt.task_phase || raw.observation_kind && !receipt.observation_kind) receipt.unknown = true;
@@ -132,13 +144,25 @@
         if (!optionalInt(value.browser_attempt, 1) || !optionalInt(value.challenge_failures, 0) ||
             value.browser_stage != null && !known(value.browser_stage, browserNames) ||
             value.observed_at != null && !date(value.observed_at)) return null;
+        const snapshotTime = window.imageSupplyLabels?.snapshotTime;
         const raw = value.retirement;
-        const retirement = raw && value.outcome === 'failed' && date(raw.retired_at) &&
+        const retirement = raw && value.outcome === 'failed' && snapshotTime?.(raw.retired_at) &&
             ['pending', 'confirmed', 'unknown'].includes(raw.removal_state) &&
-            (raw.removal_state !== 'confirmed' || date(raw.removed_at)) ?
+            (raw.removal_state !== 'confirmed' || snapshotTime(raw.removed_at)) ?
             {reason: typeof raw.reason_code === 'string' && reason(raw.reason_code),
                 state: raw.removal_state, at: raw.retired_at, removedAt: date(raw.removed_at)} : null;
-        return {outcome: value.outcome, attempt: value.browser_attempt ?? null, stage: value.browser_stage ?? null,
+        if (own(value, 'stopped') && typeof value.stopped !== 'boolean' ||
+            value.stopped && (value.outcome === 'succeeded' || value.removal != null || raw != null) ||
+            raw != null && (!retirement || value.removal != null)) return null;
+        let removal = null;
+        if (own(value, 'removal')) {
+            const state = value.removal?.state, at = value.removal?.removed_at;
+            if (value.outcome !== 'failed') return null;
+            if (state === 'confirmed' && snapshotTime?.(at)) removal = {state, at};
+            else if (['pending', 'unconfirmed'].includes(state) && at === null) removal = {state};
+            else removal = {state: 'unknown'};
+        }
+        return {outcome: value.outcome, stopped: value.stopped === true, removal, attempt: value.browser_attempt ?? null, stage: value.browser_stage ?? null,
             challenges: value.challenge_failures ?? null, challenge: value.reason_code === 'cloudflare_challenge',
             reason: typeof value.reason_code === 'string' && reason(value.reason_code), observedAt: date(value.observed_at), retirement};
     }
@@ -167,17 +191,27 @@
     }
 
     function availability(r) {
+        if (!r || r.stale || r.unknown || r.invalidProgress || r.block) return null;
         if (r?.binding_state === 'quota_wait' && temporaryObservations.has(r.observation_kind)) return 'deferred';
         if (r?.binding_state === 'quota_wait' && r.quota_remaining === 0) return 'waiting';
-        if (r?.binding_state === 'ready' && r.quota_remaining > 0) return 'ready';
+        if (r.binding_state === 'ready' && r.schedulable && (r.quota_remaining > 0 || r.unreported) && r.active_revision > 0 &&
+            r.active_revision === r.accepted_revision && r.active_revision === r.binding_managed_revision &&
+            (!r.observation_kind || r.observation_kind === 'transient') &&
+            (r.relation !== 'current' || !readOnlyResult(r))) return 'ready';
         return null;
+    }
+
+    function readOnlyResult(r) {
+        return r?.invalidProgress || r?.reviewStopped || r?.progress?.stopped || r?.progress?.retirement || r?.progress?.removal;
     }
 
     function category(row) {
         const r = row.receipt;
+        if (r?.invalidProgress || r?.reviewStopped || r?.progress?.stopped && r.progress.outcome === 'unknown') return 'stopped';
+        if (r?.progress?.outcome === 'failed') return 'failed';
         if (r?.operation_outcome === 'installed' || r?.disposition === 'already_bound' && !r.unknown) return 'success';
         if (row.state === 'failed' || r?.operation_outcome === 'validation_failed' ||
-            r?.progress?.outcome === 'failed' || r?.task_state === 'review_required') return 'failed';
+            r?.task_state === 'review_required') return 'failed';
         if (row.state === 'canceled' || ['paused', 'removed'].includes(r?.operation_outcome) || r?.task_state === 'canceled') return 'stopped';
         if (row.state === 'uncertain' || row.lookupFailed || r?.unknown || r?.relation === 'superseded') return 'checking';
         if (r?.task_state === 'retry_wait') return 'retry';
@@ -187,10 +221,10 @@
 
     function rowActions(row) {
         const r = row.receipt;
+        if (readOnlyResult(r) || readOnlyResult(row.current)) return {};
         const replay = row.track && row.state === 'uncertain' && row.notFound && !row.lookupFailed && row.errorCode !== 'request_key_conflict';
-        const retired = Boolean(r?.progress?.retirement);
-        const editable = r && !r.unknown && !retired && r.relation === 'current' && r.required_action === 'edit_credentials';
-        return {retry: row.state === 'received' && r && !r.unknown && !retired && r.task_state !== 'retry_wait' &&
+        const editable = r && !r.unknown && r.relation === 'current' && r.required_action === 'edit_credentials';
+        return {retry: row.state === 'received' && r && !r.unknown && r.task_state !== 'retry_wait' &&
                 r.relation === 'current' && r.retry_allowed && !row.lookupFailed,
             replay, submit: row.state === 'canceled' || row.edited,
             edit: (editable && !row.lookupFailed) || row.errorCode === 'credentials_review_required' && (row.current?.account_id || row.accountID),
@@ -205,6 +239,10 @@
         const [label, groupTone] = groups[group];
         let step = label, stepTone = groupTone;
         if (retirement) step = '已废弃';
+        else if (r?.invalidProgress) step = '结果未知';
+        else if (r?.reviewStopped) step = '核对已结束';
+        else if (progress?.stopped) step = '已自动结束';
+        else if (progress?.removal) step = {pending: '正在移出', confirmed: '已移出', unconfirmed: '无法确认移出', unknown: '移出待确认'}[progress.removal.state];
         else if (group === 'success') step = r.disposition === 'already_bound' ? '已在生图池' : '流程完成';
         else if (row.state === 'failed') step = '登记失败';
         else if (r?.operation_outcome === 'validation_failed') step = '验收未通过';
@@ -219,26 +257,31 @@
         if (group === 'success') stepTone = 'neutral';
 
         let result = '尚无结论', resultTone = 'neutral';
-        if (r?.disposition === 'already_bound') result = '复用已有结果';
+        if (r?.invalidProgress) result = '结果未知';
+        else if (r?.reviewStopped) result = '本次未登录';
+        else if (progress?.stopped && progress.outcome === 'unknown') result = '登录结果未知';
+        else if (progress?.outcome === 'failed') [result, resultTone] = ['登录失败', 'bad'];
+        else if (r?.disposition === 'already_bound') result = '复用已有结果';
         else if (r?.disposition === 'already_running') result = '跟踪已有任务';
         else if (progress?.outcome === 'succeeded') [result, resultTone] = ['登录成功', 'good'];
-        else if (progress?.outcome === 'failed') [result, resultTone] = ['登录失败', 'bad'];
         else if (['failed', 'canceled', 'pending'].includes(row.state)) result = '未开始';
         else if (!progress && ['success', 'failed', 'stopped'].includes(group)) result = '未记录';
         else if (group === 'checking') result = '结果待核对';
 
-        const poolAvailability = availability(current);
+        const poolAvailability = !row.lookupFailed && availability(current);
         let pool = current ? bindingStates[current.binding_state] || '待核验' : '—', poolTone = 'neutral';
         if (retirement) {
             pool = {confirmed: '已废弃 · 已移出', pending: '已废弃 · 正在移出', unknown: '已废弃 · 移出待确认'}[retirement.state];
             poolTone = 'bad';
-        } else if (poolAvailability) {
-            [pool, poolTone] = {deferred: ['暂缓使用', 'warn'], waiting: ['等待额度', 'warn'], ready: ['可生图', 'good']}[poolAvailability];
+        } else if (current && (row.lookupFailed || current.stale)) pool = '待同步';
+        else if (current?.block) pool = blocks[current.block] || '暂不可调度';
+        else if (poolAvailability) {
+            [pool, poolTone] = {deferred: ['暂缓使用', 'warn'], waiting: ['等待额度', 'warn'], ready: ['可调度', 'good']}[poolAvailability];
         } else if (['logging_in', 'ready', 'quota_wait'].includes(current?.binding_state) || current?.binding_unknown) pool = '待核验';
         else if (r?.relation === 'current' && r.operation_outcome === 'validation_failed') [pool, poolTone] = ['接入失败', 'bad'];
         else if (r?.relation === 'current' && r.task_phase === 'verify' && group === 'active') pool = '验收中';
         else if (r?.relation === 'current' && r.task_phase === 'apply' && group === 'active') pool = '待接入';
-        return {step, stepTone, result, resultTone, pool, poolTone};
+        return {step, stepTone, result, resultTone, pool, poolTone, poolAvailability};
     }
 
     function timelineFor(row) {
@@ -277,6 +320,12 @@
                     r?.relation === 'current' && r.task_phase === 'login' && ['queued', 'running', 'retry_wait'].includes(r.task_state) && name !== 'login') state = 'pending';
                 put(name, state);
             }
+        }
+        if (r?.reviewStopped || p?.stopped || p?.removal || r?.invalidProgress) {
+            put('login', r.reviewStopped ? 'skipped' : p?.outcome === 'failed' ? 'failed' : 'unknown', p?.observedAt, p?.reason);
+            for (const stage of ['apply', 'verify']) put(stage, r.invalidProgress ? 'unknown' : 'skipped');
+            return {steps, browser: r.reviewStopped || r.invalidProgress ? [] :
+                (r.timeline?.browser || []).filter(step => ['done', 'failed'].includes(step.state))};
         }
         const browser = r?.timeline?.browser || (p?.stage && steps.login.state === 'running' ?
             [{stage: p.stage, state: 'running', at: p.observedAt}] : []);
@@ -418,7 +467,7 @@
         const row = selected;
         const r = row?.receipt;
         count.hidden = true;
-        if (r?.task_state !== 'retry_wait' || r.relation !== 'current') {
+        if (readOnlyResult(r) || r?.task_state !== 'retry_wait' || r.relation !== 'current') {
             setText(retryTime, '');
             return;
         }
@@ -492,22 +541,28 @@
         const p = r?.progress, retire = p?.retirement;
         setText($('imageBatchDetailEmail'), rowName(row));
         setText($('imageBatchDetailLine'), '第 ' + row.line + ' 行');
-        $('imageBatchDetailNotice').dataset.tone = view.stepTone === 'neutral' && group === 'success' ? 'good' : view.stepTone;
+        $('imageBatchDetailNotice').dataset.tone = view.poolTone === 'good' && group === 'success' ? 'good' : view.stepTone;
         setText($('imageBatchDetailState'), retire ? '账号已废弃' : view.step);
         let why = row.message || r?.task_reason || r?.operation_reason || requiredActions[r?.required_action] || '';
         if (retire) {
             const lead = p.challenge && p.challenges >= 2 ? '同一任务两次遇到 Cloudflare 安全验证。' : (retire.reason || p.reason || '登录失败。');
             why = lead + '凭据已清除。' + {confirmed: '已移出生图号池。', pending: '正在移出生图号池。', unknown: '移出状态待确认。'}[retire.state];
+        } else if (r?.invalidProgress) {
+            why = '结果未知';
+        } else if (readOnlyResult(r)) {
+            why = p?.reason || r.task_reason || r.operation_reason || '';
+            if (p?.removal?.at) why += ' · 移出确认于 ' + dateText(p.removal.at) + '（北京时间）';
         } else if (group === 'retry' && p?.challenge && p.challenges) {
             why = '第 ' + p.challenges + ' 次遇到 Cloudflare 安全验证。';
-        } else if (group === 'success' && availability(current)) {
-            why = availability(current) === 'deferred' ? current.observation_code || '当前暂缓使用。' :
-                '剩余额度 ' + current.quota_remaining + ' 张。' +
+        } else if (group === 'success' && view.poolAvailability) {
+            why = view.poolAvailability === 'deferred' ? current.observation_code || '当前暂缓使用。' :
+                current.unreported ? window.imageSupplyLabels.unreportedLabel : '剩余额度 ' + current.quota_remaining + ' 张。' +
                 (current.quota_remaining === 0 && current.quota_reset_at ? '预计 ' + shortDate(current.quota_reset_at, row.asOf) + '（北京时间）恢复额度。' : '');
         } else if (group === 'checking' && !why) why = '正在核对原请求回执。';
-        setText($('imageBatchDetailReason'), [why, requiredActions[r?.required_action],
+        const locked = readOnlyResult(r) || readOnlyResult(row.current);
+        setText($('imageBatchDetailReason'), [why, !locked && requiredActions[r?.required_action],
             row.state === 'uncertain' && row.notFound && !row.lookupFailed && !row.password && '续交前请重新粘贴对应原行的相同资料。',
-            row.repairNotice].filter((value, i, all) => value && all.indexOf(value) === i).join(' '));
+            !locked && row.repairNotice].filter((value, i, all) => value && all.indexOf(value) === i).join(' '));
         const freshness = row.lookupFailed ? '查询暂不可用' : current?.stale ? '状态可能过期' : '';
         $('imageBatchDetailFreshness').hidden = !freshness;
         setText($('imageBatchDetailFreshness'), freshness + (freshness && row.asOf ? ' · 上次快照 ' + dateText(row.asOf) + '（北京时间）' : ''));
@@ -519,14 +574,19 @@
             action.disabled = disabled && name !== 'supply';
         }
         $('imageBatchRowActions').hidden = !Object.values(allowed).some(Boolean);
+        const nextCheck = Date.parse(current?.next_check_at), earliest = Date.parse(current?.quota_recheck_not_before);
+        const asOf = Date.parse(row.asOf);
+        const check = nextCheck > asOf && !(earliest > nextCheck) ? '计划检查 ' + dateText(current.next_check_at) :
+            earliest > asOf ? '最早可复核 ' + dateText(current.quota_recheck_not_before) : '';
         setText($('imageBatchTechnical'), [
             r?.operation_id && '本次操作 ' + r.operation_id,
             r?.managed_revision != null && '版本 ' + r.managed_revision,
             r?.superseded_by_operation_id && '替代操作 ' + r.superseded_by_operation_id,
             current?.binding_operation_id && '当前号池操作 ' + current.binding_operation_id,
-            current && '剩余额度 ' + (current.quota_remaining ?? '未知'),
-            current?.checked_at && '上次额度检查 ' + dateText(current.checked_at),
-            current?.next_check_at && '下次额度检查 ' + dateText(current.next_check_at),
+            current && (view.poolAvailability ? '剩余额度 ' : '上次额度 ') + (current.quota_remaining ?? '未知'),
+            current?.quota_checked_at && '上次额度检查 ' + dateText(current.quota_checked_at),
+            current?.checked_at && '最近生图检查 ' + dateText(current.checked_at),
+            current && !current.stale && !row.lookupFailed && check,
             row.asOf && '快照 ' + dateText(row.asOf) + '（北京时间）'
         ].filter(Boolean).join('\n') || '暂无技术信息');
         renderTimeline(row);
@@ -664,13 +724,24 @@
 
     function applyReceipt(row, receipt, asOf) {
         const previous = row.receipt;
-        if (previous?.request_key && previous.request_key === receipt.request_key && previous.managed_revision != null &&
-            previous.operation_id === receipt.operation_id && previous.managed_revision === receipt.managed_revision &&
-            ['succeeded', 'failed'].includes(previous.progress?.outcome)) {
-            if (!receipt.progress) receipt.progress = previous.progress;
-            else if (receipt.progress.outcome === 'failed' && (!receipt.progress.retirement ||
-                previous.progress.retirement?.state === 'confirmed' && receipt.progress.retirement.state !== 'confirmed')) {
-                receipt.progress.retirement = previous.progress.retirement;
+        if (previous?.request_key && previous.request_key === receipt.request_key && previous.operation_id === receipt.operation_id) {
+            if (previous.managed_revision != null && previous.managed_revision !== receipt.managed_revision) {
+                row.lookupFailed = true;
+                return;
+            }
+            if (previous.reviewStopped || previous.progress?.stopped || previous.progress?.removal?.state === 'confirmed' ||
+                previous.progress?.retirement?.state === 'confirmed') {
+                receipt.progress = previous.progress;
+                receipt.reviewStopped = previous.reviewStopped;
+                receipt.invalidProgress = false;
+            } else if (['succeeded', 'failed'].includes(previous.progress?.outcome)) {
+                if (!receipt.progress || receipt.progress.outcome !== previous.progress.outcome) {
+                    receipt.progress = previous.progress;
+                    if (previous.progress.retirement) receipt.invalidProgress = false;
+                } else if (receipt.progress.outcome === 'failed') {
+                    if (previous.progress.retirement && !receipt.progress.retirement ||
+                        previous.progress.removal && !receipt.progress.removal) receipt.progress = previous.progress;
+                }
             }
         }
         row.receipt = receipt;
@@ -698,7 +769,8 @@
     function schedule(detailRequested = false) {
         if (!visible() || !rows.some(row => row.track && row.state !== 'sending')) return;
         const active = busy || detailRequested || rows.some(row => row.track &&
-            (['active', 'retry', 'checking'].includes(category(row)) || row.receipt?.progress?.retirement?.state === 'pending'));
+            (['active', 'retry', 'checking'].includes(category(row)) || row.receipt?.progress?.retirement?.state === 'pending' ||
+                row.receipt?.progress?.removal?.state === 'pending'));
         const delay = active ? 5000 : 60000;
         if (timer != null && pollDelay <= delay) return;
         clearTimeout(timer);
@@ -750,7 +822,8 @@
                         const {row, key} = snapshot;
                         if (row.asOf && Date.parse(payload.as_of) < Date.parse(row.asOf)) return;
                         const item = payload.items[position];
-                        const receipt = item?.request_key === key && item.found === true ? readReceipt(item.receipt, key, row.accountID, row.operationID) : null;
+                        const receipt = item?.request_key === key && item.found === true ?
+                            readReceipt(item.receipt, key, row.accountID, row.operationID, payload.as_of) : null;
                         if (receipt) applyReceipt(row, receipt, payload.as_of);
                         else if (item?.request_key === key && item.found === false && item.receipt === null && !row.receipt) {
                             row.notFound = true;
@@ -787,7 +860,7 @@
         render();
         try {
             for (const {row, kind, credentials} of queue) {
-                if (stopping) {
+                if (stopping || readOnlyResult(row.receipt) || readOnlyResult(row.current)) {
                     if (row.state === 'pending') row.state = 'canceled';
                     credentials.password = credentials.totp = '';
                     continue;

@@ -13,13 +13,20 @@ const imageLoginProgressVersion = 1
 // ImageLoginProgress describes the original operation, independent of the
 // current binding and the disposition of the browser's request.
 type ImageLoginProgress struct {
-	Outcome           string                `json:"outcome"`
-	BrowserAttempt    *int                  `json:"browser_attempt"`
-	BrowserStage      *string               `json:"browser_stage"`
-	ChallengeFailures *int                  `json:"challenge_failures"`
-	ReasonCode        *string               `json:"reason_code"`
-	ObservedAt        *time.Time            `json:"observed_at"`
-	Retirement        *ImageLoginRetirement `json:"retirement"`
+	Stopped           bool                   `json:"stopped,omitempty"`
+	Outcome           string                 `json:"outcome"`
+	BrowserAttempt    *int                   `json:"browser_attempt"`
+	BrowserStage      *string                `json:"browser_stage"`
+	ChallengeFailures *int                   `json:"challenge_failures"`
+	ReasonCode        *string                `json:"reason_code"`
+	ObservedAt        *time.Time             `json:"observed_at"`
+	Retirement        *ImageLoginRetirement  `json:"retirement"`
+	Removal           *ImageLoginPoolRemoval `json:"removal,omitempty"`
+}
+
+type ImageLoginPoolRemoval struct {
+	State     string     `json:"state"`
+	RemovedAt *time.Time `json:"removed_at"`
 }
 
 type ImageLoginRetirement struct {
@@ -63,10 +70,11 @@ type imageLoginRemoval struct {
 	TaskID      int64     `json:"task_id"`
 	OperationID string    `json:"operation_id"`
 	Revision    int64     `json:"managed_revision"`
-	RetiredAt   time.Time `json:"retired_at"`
+	RetiredAt   time.Time `json:"retired_at,omitzero"`
 }
 
 type imageLoginEvidence struct {
+	Stopped           bool                    `json:"stopped,omitempty"`
 	Outcome           string                  `json:"outcome"`
 	SourceVersion     int64                   `json:"source_version"`
 	InputRevision     int64                   `json:"input_revision"`
@@ -80,6 +88,7 @@ type imageLoginEvidence struct {
 	ObservedAt        *time.Time              `json:"observed_at,omitempty"`
 	AcceptedAt        *time.Time              `json:"accepted_at,omitempty"`
 	Removal           *imageLoginRemoval      `json:"removal,omitempty"`
+	PoolRemoval       *imageLoginRemoval      `json:"pool_removal,omitempty"`
 }
 
 func migrateImageLoginProgress(tx *sql.Tx) error {
@@ -106,7 +115,22 @@ func decodeImageLoginEvidence(raw sql.NullString, source, input int64, sent bool
 		return nil
 	}
 	var evidence imageLoginEvidence
-	if json.Unmarshal([]byte(raw.String), &evidence) != nil || evidence.InputRevision != input || !sent && evidence.SourceVersion != source {
+	// A damaged optional link must not erase the original failure or reopen it.
+	payload := struct {
+		*imageLoginEvidence
+		PoolRemoval json.RawMessage `json:"pool_removal"`
+	}{imageLoginEvidence: &evidence}
+	if json.Unmarshal([]byte(raw.String), &payload) != nil || evidence.InputRevision != input || !sent && evidence.SourceVersion != source {
+		return nil
+	}
+	if payload.PoolRemoval != nil {
+		var link imageLoginRemoval
+		if json.Unmarshal(payload.PoolRemoval, &link) != nil {
+			link = imageLoginRemoval{}
+		}
+		evidence.PoolRemoval = &link
+	}
+	if evidence.Stopped && (sent || evidence.Outcome == "succeeded" || evidence.AcceptedAt != nil || evidence.Removal != nil || evidence.PoolRemoval != nil) {
 		return nil
 	}
 	switch evidence.Outcome {
@@ -224,6 +248,49 @@ func recordImageLoginRetirementTx(ctx context.Context, tx *sql.Tx, task ImageTas
 	return saveImageLoginEvidenceTx(ctx, tx, task.ID, evidence)
 }
 
+// A local Free review shares a management revision but not the login outcome.
+// Only its exact originating task may be closed alongside this review.
+func stopImageReviewTx(ctx context.Context, tx *sql.Tx, task ImageTask, reason string, now int64) error {
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT result_json FROM image_tasks WHERE id=?`, task.ID).Scan(&raw); err != nil {
+		return err
+	}
+	var result imageOperationResult
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		return err
+	}
+	if result.LoginTaskID == 0 {
+		return nil
+	}
+	at := time.UnixMilli(now).UTC()
+	if _, err := tx.ExecContext(ctx, `UPDATE image_tasks SET result_json=json_set(result_json,
+ '$.stopped',json('true'),'$.observed_at',?,'$.reason',?) WHERE id=?`,
+		at.Format(time.RFC3339Nano), imageTaskReason(reason), task.ID); err != nil {
+		return err
+	}
+	var progress sql.NullString
+	var source, input int64
+	err := tx.QueryRowContext(ctx, `SELECT login_progress_json,source_auth_version,input_credential_revision
+ FROM image_tasks WHERE id=? AND operation_id=? AND binding_id=? AND managed_revision=? AND source_auth_version=?
+ AND phase='login' AND sent=0 AND state='review_required' AND enrollment_source='auth_free'`,
+		result.LoginTaskID, result.LoginOperationID, task.BindingID, task.ManagedRevision, task.SourceVersion).Scan(&progress, &source, &input)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	evidence := decodeImageLoginEvidence(progress, source, input, false)
+	if evidence == nil {
+		evidence = &imageLoginEvidence{Outcome: "unknown", SourceVersion: source, InputRevision: input, Reason: imageTaskReason("account_unavailable")}
+	}
+	evidence.Stopped = true
+	if err = saveImageLoginEvidenceTx(ctx, tx, result.LoginTaskID, evidence); err != nil {
+		return err
+	}
+	return stopImageRepairTx(ctx, tx, result.LoginTaskID, now)
+}
+
 func recordImageLoginAcceptanceTx(ctx context.Context, tx *sql.Tx, taskID int64, at time.Time) error {
 	var raw sql.NullString
 	var source, input int64
@@ -247,6 +314,7 @@ func projectImageLoginProgress(receipt *ImageLoginReceipt, op imageLoginOperatio
 			attempt = nil
 		}
 		progress := &ImageLoginProgress{
+			Stopped: evidence.Stopped,
 			Outcome: evidence.Outcome, BrowserAttempt: attempt, ChallengeFailures: evidence.ChallengeFailures,
 			ObservedAt: evidence.ObservedAt,
 		}
@@ -273,7 +341,9 @@ func projectImageLoginProgress(receipt *ImageLoginReceipt, op imageLoginOperatio
 		} else {
 			stages = safeBrowserSteps(evidence.BrowserSteps, final)
 		}
-		if evidence.Removal != nil && progress.ReasonCode != nil {
+		if evidence.PoolRemoval != nil {
+			progress.Removal = imageLoginPoolRemovalReceipt(evidence, op)
+		} else if evidence.Removal != nil && progress.ReasonCode != nil {
 			progress.Retirement = imageLoginRetirementReceipt(*progress.ReasonCode, *evidence.Removal, op.RemovalResult)
 		}
 		receipt.LoginProgress = progress
@@ -281,6 +351,31 @@ func projectImageLoginProgress(receipt *ImageLoginReceipt, op imageLoginOperatio
 	if opts.TimelineRequestKey != "" && opts.TimelineRequestKey == receipt.RequestKey {
 		receipt.Timeline = imageLoginTimeline(receipt, op, evidence, stages)
 	}
+}
+
+func imageLoginPoolRemovalReceipt(evidence *imageLoginEvidence, op imageLoginOperation) *ImageLoginPoolRemoval {
+	result := &ImageLoginPoolRemoval{State: "unconfirmed"}
+	link := evidence.PoolRemoval
+	if evidence.Removal != nil || evidence.AcceptedAt != nil || evidence.Outcome != "failed" ||
+		evidence.Reason == nil || *evidence.Reason != "email_verification_required" ||
+		evidence.ClaimGeneration != op.ClaimGeneration || evidence.BrowserStartedAt == nil || evidence.BrowserStartedAt.IsZero() ||
+		evidence.FailureAt == nil || evidence.FailureAt.Before(*evidence.BrowserStartedAt) ||
+		link.TaskID <= 0 || !imageOperationID.MatchString(link.OperationID) || link.Revision <= op.ManagedRevision || !link.RetiredAt.IsZero() {
+		return result
+	}
+	raw := op.PoolRemovalResult
+	if raw.Valid && raw.String == "pending" {
+		result.State = "pending"
+		return result
+	}
+	var confirmed imageOperationResult
+	if raw.Valid && json.Unmarshal([]byte(raw.String), &confirmed) == nil && confirmed.Outcome == "removed" && !confirmed.Stopped &&
+		confirmed.ObservedAt != nil && !confirmed.ObservedAt.IsZero() && !confirmed.ObservedAt.Before(*evidence.FailureAt) &&
+		confirmed.AcceptedRevision == link.Revision && confirmed.ActiveRevision == link.Revision {
+		at := confirmed.ObservedAt.UTC()
+		result.State, result.RemovedAt = "confirmed", &at
+	}
+	return result
 }
 
 func imageLoginRetirementReceipt(reason string, removal imageLoginRemoval, raw sql.NullString) *ImageLoginRetirement {
@@ -341,6 +436,12 @@ func imageLoginTimeline(receipt *ImageLoginReceipt, op imageLoginOperation, evid
 	}
 	progress := receipt.LoginProgress
 	switch {
+	case receipt.TaskStopped && op.Phase == "review":
+		login, apply, verify = ImageLoginStep{State: "skipped"}, ImageLoginStep{State: "skipped"}, ImageLoginStep{State: "skipped"}
+		stages = []ImageLoginBrowserStep{}
+	case !accepted && !op.Sent && op.Phase == "login" && progress != nil && progress.Stopped:
+		login = ImageLoginStep{State: progress.Outcome, ObservedAt: progress.ObservedAt, ReasonCode: progress.ReasonCode}
+		apply, verify = ImageLoginStep{State: "skipped"}, ImageLoginStep{State: "skipped"}
 	case receipt.Disposition == "already_bound":
 		login, apply = ImageLoginStep{State: "skipped"}, ImageLoginStep{State: "skipped"}
 		stages = []ImageLoginBrowserStep{}

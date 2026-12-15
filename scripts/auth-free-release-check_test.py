@@ -27,7 +27,8 @@ class FreeReleaseCheckTests(unittest.TestCase):
                         first_free=0, unknown=0, needs_credentials=0, unconfigured=0, bindings=total,
                         bindings_auth_free=0, bindings_direct_image=total, ready=0, quota_remaining=0,
                         quota_unknown=0, quota_total=0, quota_total_unknown=0, quota_max=0)
-        return dict(overview=overview, rows=rows, total=total, page=1, page_size=1, as_of='2026-11-30T08:00:00Z')
+        return dict(overview=overview, overview_stale=False, rows=rows, total=total, page=1, page_size=1,
+                    as_of='2026-11-30T08:00:00Z')
 
     def image_supply_row(self):
         return dict(account_id=981234567654321, email=None, source_version=0, image_supply=None, image_actions=[])
@@ -36,7 +37,8 @@ class FreeReleaseCheckTests(unittest.TestCase):
         empty = self.image_supply_page(0, [])
         partial = self.image_supply_page(2, [self.image_supply_row()])
         partial['as_of'] = '2026-11-30T08:00:00.123456789Z'
-        for page in (empty, partial):
+        filtered = empty | {'overview': partial['overview']}
+        for page in (empty, partial, filtered, empty | {'overview_stale': True}):
             with self.subTest(total=page['total']):
                 self.assertEqual(check.validate_image_supply_page(page), page['overview'])
 
@@ -46,13 +48,79 @@ class FreeReleaseCheckTests(unittest.TestCase):
         for field, value in (('rows', []), ('rows', [row, row]), ('rows', None), ('page', 2), ('page', True),
                              ('page_size', 2), ('page_size', True), ('total', True), ('total', -1), ('total', 1.0),
                              ('as_of', '2026-02-30T08:00:00Z'), ('as_of', '2026-11-30T08:00:00+00:00'),
-                             ('as_of', 'malformed-timestamp'), ('as_of', None)):
+                             ('as_of', 'malformed-timestamp'), ('as_of', None),
+                             ('overview_stale', 1), ('overview_stale', 'false'), ('overview_stale', None)):
             with self.subTest(field=field, value=value):
                 with self.assertRaises(check.CheckFailed):
                     check.validate_image_supply_page(page | {field: value})
-        del page['total']
-        with self.assertRaisesRegex(check.CheckFailed, 'metadata field mismatch'):
+        for key in ('total', 'overview_stale'):
+            with self.assertRaisesRegex(check.CheckFailed, 'metadata field mismatch'):
+                check.validate_image_supply_page({k: v for k, v in page.items() if k != key})
+
+    def test_image_supply_scheduling_and_stopped_tasks(self):
+        stamp = '2026-11-30T08:00:00Z'
+        ready = dict(revision=2, state='ready', reason=None, quota_remaining=2, quota_reset_at=None,
+                     checked_at=stamp, next_retry_at=None, updated_at=stamp, stale=False, schedulable=True,
+                     quota_total=3, last_used_at=None, usage_revision=0, recent_usage=[],
+                     cycle_success_ranges=[], enrollment_source='direct_image')
+        task = dict(operation_id='91928c61-021c-45c4-94f1-f8e350df12a6', required_action='none', stopped=True,
+                    phase='login', state='review_required', automatic=False, reauthorization=False,
+                    blocked_by_settings=False, attempts=1, created_at=stamp, updated_at=stamp)
+        stopped = ready | dict(state='review_required', schedulable=False, current_task=task)
+        unreported = ready | dict(quota_mode='unreported', quota_remaining=None, schedulable=False)
+
+        def verify(supply, actions=None, stale=False):
+            row = self.image_supply_row() | dict(image_supply=supply, image_actions=actions or [])
+            page = self.image_supply_page(1, [row]) | dict(overview_stale=stale)
             check.validate_image_supply_page(page)
+
+        verify(ready)
+        verify(unreported)
+        checked = '2026-11-30T07:59:59.999999999Z'
+        confirmed = unreported | dict(schedulable=True, checked_at=checked, quota_checked_at=checked)
+        verify(confirmed)
+        verify(confirmed | dict(quota_reset_at=checked))
+        verify(confirmed | dict(quota_reset_at='2026-11-30T08:00:00.000000001Z'))
+        verify(confirmed | dict(checked_at=stamp, quota_checked_at='2026-11-30T08:00:00.000Z'))
+        for sample in (ready, confirmed):
+            verify(sample | dict(cooldown_until=stamp))
+            cooling = sample | dict(cooldown_until='2026-11-30T08:00:00.000000001Z')
+            verify(cooling | dict(schedulable=False, dispatch_block_reason='image_poll_cooldown'))
+            with self.assertRaisesRegex(check.CheckFailed, 'still cooling down'):
+                verify(cooling)
+            with self.assertRaisesRegex(check.CheckFailed, 'invalid image supply timestamp'):
+                verify(sample | dict(cooldown_until='invalid'))
+        with self.assertRaises(check.CheckFailed):
+            check.validate_image(dict(image_supply=confirmed, image_actions=[]))
+        verify(stopped, ['pause'])
+        verify(ready | dict(stale=True, schedulable=False), stale=True)
+        for invalid in (
+            {k: v for k, v in ready.items() if k != 'schedulable'},
+            ready | dict(schedulable=1), ready | dict(schedulable='true'), ready | dict(stale=0),
+            ready | dict(stale=True), ready | dict(state='quota_wait'), ready | dict(quota_remaining=True),
+            ready | dict(quota_remaining=0), ready | dict(quota_remaining=None), ready | dict(quota_remaining=-1),
+            ready | dict(dispatch_block_reason='generation_lease'), ready | dict(quota_mode='unreported'),
+            unreported | dict(quota_mode='unknown'), unreported | dict(schedulable=True),
+            *({k: v for k, v in confirmed.items() if k != key} for key in
+              ('quota_mode', 'quota_remaining', 'quota_reset_at', 'checked_at', 'quota_checked_at', 'schedulable')),
+            confirmed | dict(quota_checked_at='2026-11-30T07:59:59.999999998Z'),
+            confirmed | dict(checked_at='2026-11-30T08:00:01Z', quota_checked_at='2026-11-30T08:00:01Z'),
+            confirmed | dict(checked_at='0001-01-01T00:00:00Z', quota_checked_at='0001-01-01T00:00:00Z'),
+            confirmed | dict(quota_reset_at=stamp), confirmed | dict(quota_reset_at='2026-02-30T08:00:00Z'),
+            confirmed | dict(stale=True), confirmed | dict(dispatch_block_reason='generation_lease'),
+            stopped | dict(current_task=task | dict(stopped=1)),
+            stopped | dict(current_task=task | dict(required_action='edit_credentials')),
+            stopped | dict(current_task=task | dict(next_retry_at=stamp)),
+            stopped | dict(next_retry_at=stamp),
+            stopped | dict(current_task=task | dict(extra={'private': 'synthetic-marker'})),
+        ):
+            with self.assertRaises(check.CheckFailed) as caught:
+                verify(invalid)
+            self.assertNotIn('synthetic-marker', str(caught.exception))
+        with self.assertRaisesRegex(check.CheckFailed, 'inconsistent stopped image task'):
+            verify(stopped, ['retry'])
+        with self.assertRaisesRegex(check.CheckFailed, 'stale image overview'):
+            verify(ready, stale=True)
 
     def test_image_supply_page_rejects_invalid_row_metadata(self):
         row = self.image_supply_row()
@@ -84,7 +152,7 @@ class FreeReleaseCheckTests(unittest.TestCase):
         # allowlist, including null fields whose Go tags do not use omitempty.
         supply = dict(revision=2, state='quota_wait', reason='quota_exhausted', quota_remaining=0,
                       quota_reset_at=None, checked_at='2026-11-30T08:00:00Z', next_retry_at=None,
-                      updated_at='2026-11-30T08:00:00Z', stale=False, quota_total=3, last_used_at=None,
+                      updated_at='2026-11-30T08:00:00Z', stale=False, schedulable=False, quota_total=3, last_used_at=None,
                       usage_revision=0, recent_usage=[], cycle_success_ranges=[], enrollment_source='direct_image')
         event = dict(seq=1, at='now', outcome='failure', charge='unknown',
                      diagnostic=dict(id='0' * 32, stage='generate', code='upstream_timeout'))

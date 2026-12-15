@@ -786,7 +786,7 @@ func TestImageSupplyOverviewAndQuotaOrder(t *testing.T) {
 	binding := func(account int64, state string, quota any) {
 		exec(`INSERT INTO image_bindings (source_instance,target_instance,auth_account_id,state,desired_state,managed_revision,accepted_revision,active_revision,credential_revision,remote_json,updated_at)
  VALUES('auth','image',?,?,'active',1,1,1,1,
- json_object('account_id',?,'source_instance','auth','state',?,'desired_state','active',
+ json_object('account_id',?,'source_instance','auth','state',?,'desired_state','active','web_user_id','test-user','operation_id','test-operation',
  'accepted_revision',1,'active_revision',1,'credential_revision',1,'quota_remaining',?),1)`, account, state, account, state, quota)
 	}
 	binding(ready, "ready", 15)

@@ -181,15 +181,80 @@ func TestImageDirectChallengeRetry(t *testing.T) {
 		delay   time.Duration
 	}{
 		{"default", login.ErrCloudflareChallenge, time.Minute},
-		{"ordinary_404", login.ErrCloudflareChallenge, time.Minute},
 		{"retry_after", imageChallengeWithRetryAfter{login.ErrCloudflareChallenge, 2*time.Minute + 500*time.Millisecond}, 2*time.Minute + 500*time.Millisecond},
 		{"classified_retry_after", &recoveryOperationError{Code: "challenge", RetryAfterSeconds: 90}, 90 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Error("challenge must not reach the image target")
+				http.NotFound(w, r)
+			}))
+			accepted := batchAdmit(t, h)
+			accountID := accepted.AccountID
+			s.login = func(context.Context, string, string, string, string, string) (*login.WebImageCredentials, error) {
+				return nil, tc.failure
+			}
+			task := claimBatchWork(t, s, "login")
+			start := time.Now().Truncate(time.Millisecond)
+			s.executeLogin(task)
+			end := time.Now()
+			waiting := batchQueryReceipt(t, h, imageTestKey)
+			if waiting.TaskState != "retry_wait" || waiting.TaskReason == nil || *waiting.TaskReason != "challenge" ||
+				waiting.NextRetryAt == nil || waiting.NextRetryAt.Before(start.Add(tc.delay)) || waiting.NextRetryAt.After(end.Add(tc.delay)) {
+				t.Fatalf("want %s retry delay, got %+v", tc.delay, waiting)
+			}
+			if next, err := s.store.ClaimImageTask(s.ctx, "login"); next != nil || err != nil {
+				t.Fatalf("task ran before retry deadline: %+v %v", next, err)
+			}
+			if tc.name != "default" {
+				return
+			}
+			if p := waiting.LoginProgress; p == nil || p.Outcome != "unknown" || p.ChallengeFailures == nil || *p.ChallengeFailures != 1 || p.Retirement != nil {
+				t.Fatalf("initial challenge must be non-terminal: %+v", p)
+			}
+			// Advance through the existing retry action without waiting for the deadline.
+			retryAction := store.ImageSupplyAction{
+				RequestKey: "fixture-early-retry", Action: "retry", AccountID: accountID,
+				ExpectedRevision: waiting.ControlRevision, ExpectedSourceVersion: 0,
+			}
+			_, _, err := s.store.ApplyImageSupplyAction(s.ctx, retryAction)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := claimBatchWork(t, s, "login")
+			if retry.ID != task.ID || retry.Attempts != 1 {
+				t.Fatalf("want the same task after one attempt, got %+v", retry)
+			}
+			s.executeLogin(retry)
+			r := batchQueryTimeline(t, h, imageTestKey)
+			p := r.LoginProgress
+			if r.TaskState != "review_required" || r.Relation != "current" || r.NextRetryAt != nil || r.RequiredAction != "none" || r.RetryAllowed ||
+				p == nil || !p.Stopped || p.Outcome != "failed" || p.ChallengeFailures == nil || *p.ChallengeFailures != 2 || p.Retirement != nil ||
+				r.Timeline.Steps["login"].State != "failed" || r.Timeline.Steps["apply"].State != "skipped" || r.Timeline.Steps["verify"].State != "skipped" {
+				t.Fatalf("second challenge was not settled locally: %+v / %+v", p, r.Timeline)
+			}
+			replayed, replay, err := s.store.ApplyImageSupplyAction(s.ctx, retryAction)
+			if err != nil || !replay || replayed.Operation == nil || !replayed.Operation.Stopped || replayed.Operation.OperationID != task.OperationID {
+				t.Fatalf("action replay lost original stop: %+v %v", replayed.Operation, err)
+			}
+			account, err := s.store.GetAccountByID(s.ctx, accountID)
+			if err != nil || account.IsTerminalUnavailable() {
+				t.Fatalf("challenge retired the account: %v", err)
+			}
+			if task, err := s.store.ClaimImageTask(s.ctx, "control"); task != nil || err != nil {
+				t.Fatalf("unexpected control task: %+v %v", task, err)
+			}
+		})
+	}
+}
+
+func TestImageDirectOfficialRemovalProof(t *testing.T) {
+	for _, tc := range []string{"confirmed", "ordinary_404"} {
+		t.Run(tc, func(t *testing.T) {
 			var accountID int64
 			var pointReads atomic.Int32
 			s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if tc.name == "ordinary_404" {
+				if tc == "ordinary_404" {
 					if r.Method != http.MethodGet {
 						t.Error("a 404 on the point read must not issue a write")
 					}
@@ -208,46 +273,12 @@ func TestImageDirectChallengeRetry(t *testing.T) {
 			}))
 			accepted := batchAdmit(t, h)
 			accountID = accepted.AccountID
-			s.login = func(context.Context, string, string, string, string, string) (*login.WebImageCredentials, error) {
-				return nil, tc.failure
-			}
 			task := claimBatchWork(t, s, "login")
-			start := time.Now().Truncate(time.Millisecond)
-			s.executeLogin(task)
-			end := time.Now()
-			waiting := batchQueryReceipt(t, h, imageTestKey)
-			if waiting.TaskState != "retry_wait" || waiting.TaskReason == nil || *waiting.TaskReason != "challenge" ||
-				waiting.NextRetryAt == nil || waiting.NextRetryAt.Before(start.Add(tc.delay)) || waiting.NextRetryAt.After(end.Add(tc.delay)) {
-				t.Fatalf("want %s retry delay, got %+v", tc.delay, waiting)
-			}
-			if next, err := s.store.ClaimImageTask(s.ctx, "login"); next != nil || err != nil {
-				t.Fatalf("task ran before retry deadline: %+v %v", next, err)
-			}
-			if tc.name != "default" && tc.name != "ordinary_404" {
-				return
-			}
-			if p := waiting.LoginProgress; p == nil || p.Outcome != "unknown" || p.ChallengeFailures == nil || *p.ChallengeFailures != 1 || p.Retirement != nil {
-				t.Fatalf("initial challenge must be non-terminal: %+v", p)
-			}
-			// Advance through the existing retry action without waiting for the deadline.
-			_, _, err := s.store.ApplyImageSupplyAction(s.ctx, store.ImageSupplyAction{
-				RequestKey: "fixture-early-retry", Action: "retry", AccountID: accountID,
-				ExpectedRevision: waiting.ControlRevision, ExpectedSourceVersion: 0,
-			})
-			if err != nil {
+			if err := s.store.MarkImageLoginStarted(s.ctx, task); err != nil {
 				t.Fatal(err)
 			}
-			retry := claimBatchWork(t, s, "login")
-			if retry.ID != task.ID || retry.Attempts != 1 {
-				t.Fatalf("want the same task after one attempt, got %+v", retry)
-			}
-			s.executeLogin(retry)
-			if result := batchQueryReceipt(t, h, imageTestKey); result.TaskState != "canceled" || result.NextRetryAt != nil {
-				t.Fatalf("second challenge should stop login retries, got %+v", result)
-			}
-			account, err := s.store.GetAccountByID(s.ctx, accountID)
-			if err != nil || account.Sub2Policy != store.Sub2PolicyDiscarded {
-				t.Fatalf("account should be discarded, got %+v %v", account, err)
+			if err := s.store.RetireImageLoginAccount(s.ctx, task, *accepted.Email, "account_deactivated", 403); err != nil {
+				t.Fatal(err)
 			}
 			removal := claimBatchWork(t, s, "control")
 			if removal.AccountID != accountID || removal.DesiredState != "removed" || !removal.Permanent {
@@ -257,14 +288,14 @@ func TestImageDirectChallengeRetry(t *testing.T) {
 				t.Helper()
 				r := batchQueryTimeline(t, h, imageTestKey)
 				p := r.LoginProgress
-				if p == nil || p.Outcome != "failed" || p.ChallengeFailures == nil || *p.ChallengeFailures != 2 || p.Retirement == nil ||
+				if p == nil || p.Outcome != "failed" || p.Retirement == nil ||
 					p.Retirement.RemovalState != "pending" || p.Retirement.RemovedAt != nil ||
 					r.Timeline.Steps["apply"].State != "skipped" || r.Timeline.Steps["verify"].State != "skipped" {
 					t.Fatalf("retired login must remain pending until the matching removal receipt: %+v / %+v", p, r.Timeline)
 				}
 			}
 			assertPending()
-			if tc.name == "ordinary_404" {
+			if tc == "ordinary_404" {
 				s.executeControl(removal)
 				if pointReads.Load() != 1 {
 					t.Fatal("removal did not reach the 404 point read")
@@ -338,7 +369,7 @@ func TestImageBatchLoginFreshAccountEndToEnd(t *testing.T) {
 			if r.URL.Query().Has("account_id") {
 				_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: snapshot.Load()})
 			} else {
-				_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{snapshot.Load()}})
+				_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{snapshot.Load()}, "next_after_account_id": nil})
 			}
 			return
 		}
@@ -584,14 +615,17 @@ func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
 				if cursor == fmt.Sprint(candidateID.Load()) {
 					pageTwo.Add(1)
 					row := installed.Load()
-					_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{row}, "next_after_account_id": row.AccountID})
+					var next *int64
+					if failLastPage.Load() {
+						next = &row.AccountID
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{row}, "next_after_account_id": next})
 					return
 				}
-				if failLastPage.Load() {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
+				if !failLastPage.Load() {
+					t.Error("unexpected request after final page")
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []store.ImageRemoteAccount{}})
+				w.WriteHeader(http.StatusServiceUnavailable)
 			})
 			s, h, _ := newBatchLoginFixture(t, target)
 			candidateID.Store(batchAdmit(t, h).AccountID)

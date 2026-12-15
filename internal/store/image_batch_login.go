@@ -41,6 +41,11 @@ type ImageLoginRequest struct {
 }
 
 type ImageLoginReceipt struct {
+	Schedulable             bool                `json:"schedulable"`
+	QuotaMode               string              `json:"quota_mode,omitempty"`
+	QuotaRecheckNotBefore   *time.Time          `json:"quota_recheck_not_before,omitempty"`
+	DispatchBlockReason     string              `json:"dispatch_block_reason,omitempty"`
+	TaskStopped             bool                `json:"task_stopped,omitempty"`
 	RequestKey              string              `json:"request_key"`
 	AccountID               int64               `json:"account_id"`
 	Email                   *string             `json:"email"`
@@ -64,6 +69,7 @@ type ImageLoginReceipt struct {
 	ActiveRevision          int64               `json:"active_revision"`
 	CredentialRevision      int64               `json:"credential_revision"`
 	QuotaRemaining          *int                `json:"quota_remaining"`
+	QuotaCheckedAt          *time.Time          `json:"quota_checked_at,omitempty"`
 	QuotaResetAt            *time.Time          `json:"quota_reset_at"`
 	CheckedAt               *time.Time          `json:"checked_at"`
 	ObservationKind         *string             `json:"observation_kind"`
@@ -82,6 +88,10 @@ type ImageLoginQueryItem struct {
 	RequestKey string             `json:"request_key"`
 	Found      bool               `json:"found"`
 	Receipt    *ImageLoginReceipt `json:"receipt"`
+}
+
+func (r ImageLoginReceipt) Stopped() bool {
+	return r.TaskStopped || r.LoginProgress != nil && r.LoginProgress.Stopped
 }
 
 type ImageLoginQuery struct {
@@ -253,7 +263,29 @@ type imageLoginOperation struct {
 	Result                                                   string
 	NextRetryAt                                              sql.NullInt64
 	CreatedAt, ClaimGeneration, SourceVersion, InputRevision int64
-	Progress, RemovalResult                                  sql.NullString
+	Progress, RemovalResult, PoolRemovalResult               sql.NullString
+	operatorRemoval                                          bool
+}
+
+// Missing evidence is valid on legacy tasks. Damaged evidence never grants a retry.
+func (op imageLoginOperation) stopStatus() (stopped, blocked bool) {
+	switch op.Phase {
+	case "review":
+		var result imageOperationResult
+		if json.Unmarshal([]byte(op.Result), &result) != nil {
+			return false, true
+		}
+		return result.Stopped, result.Stopped || result.LoginTaskID != 0
+	case "login":
+		if op.Progress.Valid {
+			evidence := decodeImageLoginEvidence(op.Progress, op.SourceVersion, op.InputRevision, op.Sent)
+			if evidence == nil {
+				return false, true
+			}
+			return evidence.Stopped, evidence.Stopped || evidence.PoolRemoval != nil
+		}
+	}
+	return false, false
 }
 
 const imageLoginOperationColumns = `id,managed_revision,operation_id,enrollment_source,state,phase,desired_state,automatic,sent,last_reason,result_json,next_retry_at,created_at,claim_generation,source_auth_version,input_credential_revision,login_progress_json`
@@ -265,11 +297,23 @@ const imageLoginRemovalResultSQL = `CASE WHEN json_valid(t.login_progress_json) 
  AND m.binding_id=t.binding_id AND m.managed_revision>t.managed_revision
  AND m.desired_state='removed' AND m.permanent=1 AND m.sent=1 AND m.phase IN ('apply','verify')
  AND m.operation_id=json_extract(t.login_progress_json,'$.removal.operation_id')
- AND m.managed_revision=json_extract(t.login_progress_json,'$.removal.managed_revision')) END`
+ AND m.managed_revision=json_extract(t.login_progress_json,'$.removal.managed_revision')) END,
+ CASE WHEN json_valid(t.login_progress_json) THEN (SELECT CASE
+   WHEN m.state IN ('queued','running','retry_wait','superseded_pending') AND m.result_json='{}' THEN 'pending'
+   WHEN m.sent=1 AND m.state IN ('done','superseded') AND json_valid(m.result_json) THEN m.result_json
+ END FROM image_tasks m
+ WHERE m.id=json_extract(t.login_progress_json,'$.pool_removal.task_id')
+ AND t.enrollment_source='direct_image' AND t.desired_state='active' AND t.phase='login' AND t.sent=0 AND t.state='canceled'
+ AND m.binding_id=t.binding_id AND m.enrollment_source=t.enrollment_source AND m.managed_revision>t.managed_revision
+ AND m.desired_state='removed' AND m.reason='operator_remove' AND m.automatic=1 AND m.permanent=0
+ AND m.phase IN ('apply','verify') AND (m.sent=1 OR (m.phase='apply' AND m.state<>'superseded_pending'))
+ AND m.operation_id=json_extract(t.login_progress_json,'$.pool_removal.operation_id')
+ AND m.managed_revision=json_extract(t.login_progress_json,'$.pool_removal.managed_revision')) END,
+ CASE WHEN t.phase='apply' AND t.desired_state='removed' THEN ` + operatorRetrySQL + ` ELSE 0 END`
 
 func (op *imageLoginOperation) scanValues() []any {
 	return []any{&op.ID, &op.ManagedRevision, &op.OperationID, &op.Source, &op.State, &op.Phase, &op.DesiredState, &op.Automatic, &op.Sent, &op.Reason, &op.Result, &op.NextRetryAt,
-		&op.CreatedAt, &op.ClaimGeneration, &op.SourceVersion, &op.InputRevision, &op.Progress, &op.RemovalResult}
+		&op.CreatedAt, &op.ClaimGeneration, &op.SourceVersion, &op.InputRevision, &op.Progress, &op.RemovalResult, &op.PoolRemovalResult, &op.operatorRemoval}
 }
 
 func readImageLoginOperation(row scanner) (imageLoginOperation, error) {
@@ -321,6 +365,9 @@ func imageLoginRequired(reason *string) string {
 }
 
 func retryImageLogin(cfg imageConfig, a imageSource, b imageBinding, op imageLoginOperation) bool {
+	if _, blocked := op.stopStatus(); blocked {
+		return false
+	}
 	if !cfg.Configured || imagePausedReason(cfg) != "" || b.Permanent || b.TerminalBlocked ||
 		b.DesiredState != "active" || op.ManagedRevision != b.ManagedRevision || op.DesiredState != "active" ||
 		op.State != "review_required" || !a.imageEligible(b) {
@@ -334,8 +381,8 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 	out := ImageLoginReceipt{RequestKey: key, AccountID: b.AccountID, OperationID: op.OperationID, EnrollmentSource: op.Source,
 		Disposition: disposition, ManagedRevision: op.ManagedRevision, TaskState: op.State, OperationOutcome: "unknown",
 		ControlRevision: b.ControlRevision, BindingManagedRevision: b.ManagedRevision, Relation: "current",
-		RequiredAction: "none", ImageActions: imageActions(cfg, a, b, false),
-		Stale: cfg.LastReconciledAt == nil || now.Sub(*cfg.LastReconciledAt) > 3*time.Minute}
+		RequiredAction: "none", ImageActions: imageActions(cfg, a, b, false, current.operatorRemoval),
+		Stale: cfg.snapshotStale(now) || cfg.MissingReceipts[b.AccountID]}
 	if a.Email != "" {
 		out.Email = &a.Email
 	}
@@ -349,6 +396,7 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 	if err := json.Unmarshal([]byte(op.Result), &result); err != nil {
 		return out, err
 	}
+	out.TaskStopped = op.Phase == "review" && result.Stopped
 	switch result.Outcome {
 	case "":
 	case "installed", "paused", "removed", "validation_failed", "superseded_unconfirmed":
@@ -371,6 +419,11 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 		out.BindingOperationID, out.BindingState = &row.OperationID, &row.State
 		out.AcceptedRevision, out.ActiveRevision, out.CredentialRevision = row.AcceptedRevision, row.ActiveRevision, row.CredentialRevision
 		out.QuotaRemaining, out.QuotaResetAt, out.CheckedAt, out.NextCheckAt = row.QuotaRemaining, row.QuotaResetAt, row.CheckedAt, row.NextCheckAt
+		out.QuotaCheckedAt = row.QuotaCheckedAt
+		out.QuotaRecheckNotBefore = row.QuotaRecheckNotBefore
+		out.DispatchBlockReason = b.dispatchBlockReason(cfg.Source, b.AccountID)
+		out.Schedulable = !out.Stale && b.snapshotAvailable(cfg.Source, b.AccountID, now)
+		out.QuotaMode = b.quotaDiagnostic(cfg.Source, b.AccountID, now)
 		if ob := row.Observation; ob != nil {
 			switch ob.Kind {
 			case "auth_invalid", "official_terminal", "workspace_issue", "plan_unconfirmed", "plan_paid", "identity_conflict", "rate_limit", "transient", "integration_error":
@@ -400,6 +453,15 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 		}
 	}
 	projectImageLoginProgress(&out, op, opts)
+	if _, blocked := op.stopStatus(); blocked {
+		out.RetryAllowed, out.RequiredAction = false, "none"
+		if out.Stopped() {
+			out.NextRetryAt = nil
+		}
+	}
+	if _, blocked := current.stopStatus(); blocked {
+		out.ImageActions = noImageRetry(out.ImageActions)
+	}
 	return out, nil
 }
 
@@ -628,7 +690,9 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string, opti
 	args = append(args, cfg.Source, cfg.Target)
 	rows, err := tx.QueryContext(ctx, imagePlanPrefix+`SELECT r.request_key,r.reason,
  `+qualifiedImageColumns("b", imageBindingColumns)+`,`+qualifiedImageColumns("t", imageLoginOperationColumns)+","+imageLoginRemovalResultSQL+`,
- COALESCE(current.id,0),COALESCE(current.operation_id,''),COALESCE(a.email,''),COALESCE(a.status,''),
+ COALESCE(current.id,0),COALESCE(current.operation_id,''),COALESCE(current.phase,''),current.login_progress_json,
+ COALESCE(current.source_auth_version,0),COALESCE(current.input_credential_revision,0),COALESCE(current.sent,0),
+ COALESCE(current.result_json,'{}'),COALESCE(a.email,''),COALESCE(a.status,''),
  COALESCE(a.sub2_policy,''),COALESCE(p.plan,''),COALESCE(length(a.password_cipher)>0,0)
  FROM image_tasks r JOIN image_bindings b ON b.id=r.binding_id
  JOIN image_tasks t ON t.id=r.effective_task_id AND t.binding_id=b.id
@@ -647,7 +711,8 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string, opti
 		var op, current imageLoginOperation
 		fields := append([]any{&key, &disposition}, b.scanValues(&raw)...)
 		fields = append(fields, op.scanValues()...)
-		fields = append(fields, &current.ID, &current.OperationID, &a.Email, &a.Status, &a.Policy, &a.Plan, &a.HasLogin)
+		fields = append(fields, &current.ID, &current.OperationID, &current.Phase, &current.Progress, &current.SourceVersion,
+			&current.InputRevision, &current.Sent, &current.Result, &a.Email, &a.Status, &a.Policy, &a.Plan, &a.HasLogin)
 		if err = rows.Scan(fields...); err != nil {
 			return query, err
 		}
