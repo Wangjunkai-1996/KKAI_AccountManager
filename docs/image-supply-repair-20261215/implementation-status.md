@@ -1,5 +1,21 @@
 # 本地实施记录
 
+## 2026 年 12 月 16 日恢复补充
+
+以下补充更新原记录中的 C3/C4 边界。独立核查成功后，现已在同一事务内清除完整性暂停及其诊断，并把恢复时间、原暂停时间与固定原因码、冲突代次/次数、核对回执数量加密保存到现有 `store_meta`。每代只写一条独立审计记录；审计写失败时整笔恢复回滚，不新增表或迁移。
+
+已结算且身份、操作和全部修订匹配的安装回执，允许 `ready` 与 `quota_wait` 双向变化。额度只影响当前可调度性，不再阻断全局恢复；`review_required` 仍须精确相等。恢复核查不修改绑定或任务回执，不重开已停止任务。永久/终态标记、缺行、未决写入、过期快照和并发代次检查仍生效。
+
+本轮新增状态矩阵、额度切换叠加身份/修订错误、审计失败回滚、重复完成不重复审计和持久回执不变检查。定向验证命令如下；发布结果另由当次 release 的验收证据记录，以下历史实施表不代表本次线上状态。
+
+```sh
+env GOTOOLCHAIN=local GOPROXY=off go test -race ./internal/store -run '^Test(ImageRecoveryCheck|ImageSupplyDiagnostics|ImageOperationHistory)' -count=1 -timeout=90s
+env GOTOOLCHAIN=local GOPROXY=off go test -race ./cmd/server -run '^Test(ImageRecoverySnapshot|ImageSupplySync)' -count=1 -timeout=90s
+git diff --check
+```
+
+## 原始实施记录
+
 2026 年 12 月 16 日。依据[验收矩阵](verification.md)对照基线 `104acfe` 和候选 `80795e1`。原 16 个文件均有对应改动，原始暂存保持不变。本记录只描述 AUTH 工作区，不代表已发布。
 
 | 场景 | 本地结果 | 验证边界 |

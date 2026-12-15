@@ -1,7 +1,9 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -10,6 +12,13 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
 		{"exact", ""}, {"different_set", "evidence_incomplete"}, {"different_operation", "evidence_incomplete"}, {"identity", "evidence_incomplete"},
 		{"review_required", ""}, {"pending", "pending_write"}, {"changed", "snapshot_changed"}, {"conflict", ""}, {"later_scan", "evidence_incomplete"},
+		{"ready_to_quota_wait", ""}, {"quota_wait_to_ready", ""},
+		{"ready_to_review", "evidence_incomplete"}, {"quota_wait_to_review", "evidence_incomplete"},
+		{"review_to_ready", "evidence_incomplete"}, {"review_to_quota_wait", "evidence_incomplete"},
+		{"workspace", "evidence_incomplete"}, {"accepted_revision", "evidence_incomplete"},
+		{"active_revision", "evidence_incomplete"}, {"credential_revision", "evidence_incomplete"},
+		{"permanent", "evidence_incomplete"}, {"terminal", "evidence_incomplete"},
+		{"audit_failure", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, ctx, _ := directImageStore(t)
@@ -22,9 +31,14 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.name == "review_required" {
+			switch tc.name {
+			case "review_required", "review_to_ready", "review_to_quota_wait":
 				r.State = "review_required"
-				if _, err := s.db.ExecContext(ctx, "UPDATE image_bindings SET state='review_required'"); err != nil {
+			case "quota_wait_to_ready", "quota_wait_to_review":
+				r.State = "quota_wait"
+			}
+			if r.State != "ready" {
+				if err := s.ReconcileImageAccount(ctx, "image", r); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -51,13 +65,38 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			}
 			count := int64(1)
 			block := ""
+			// Exercise receipt fences even when a quota-only state change is allowed.
+			if r.State == "ready" {
+				r.State = "quota_wait"
+			}
 			switch tc.name {
+			case "exact", "quota_wait_to_ready", "review_to_ready":
+				r.State = "ready"
+			case "ready_to_review", "quota_wait_to_review":
+				r.State = "review_required"
+			case "review_to_quota_wait":
+				r.State = "quota_wait"
 			case "different_set":
 				r.AccountID++
 			case "different_operation":
 				r.OperationID = "unrelated"
 			case "identity":
 				r.WebUserID = strptr("other")
+			case "workspace":
+				r.WorkspaceID = strptr("other")
+			case "accepted_revision":
+				r.AcceptedRevision++
+			case "active_revision":
+				r.ActiveRevision++
+			case "credential_revision":
+				r.CredentialRevision++
+			case "permanent":
+				r.Permanent = true
+			case "terminal":
+				r.TerminalBlocked = true
+			case "audit_failure":
+				_, err = s.db.ExecContext(ctx, `CREATE TRIGGER reject_recovery_audit BEFORE INSERT ON store_meta
+ WHEN NEW.key LIKE 'image_supply_recovery_v1:%' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`)
 			case "changed":
 				_, err = s.db.ExecContext(ctx, "UPDATE image_bindings SET control_revision=control_revision+1")
 			case "conflict":
@@ -71,11 +110,12 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = s.FinishImageRecoveryCheck(ctx, check, map[int64]ImageRemoteAccount{r.AccountID: r}, block); err != nil {
-				t.Fatal(err)
+			remote := map[int64]ImageRemoteAccount{r.AccountID: r}
+			if err = s.FinishImageRecoveryCheck(ctx, check, remote, block); (err != nil) != (tc.name == "audit_failure") {
+				t.Fatalf("unexpected recovery error: %v", err)
 			}
 			cfg, err := s.ImageSupplySettings(ctx)
-			cleared := tc.name == "exact" || tc.name == "review_required"
+			cleared := tc.name == "exact" || tc.name == "review_required" || tc.name == "ready_to_quota_wait" || tc.name == "quota_wait_to_ready"
 			wantCount := count
 			if cleared {
 				wantCount = 0
@@ -83,6 +123,43 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			if err != nil || (cfg.PausedReason == "") != cleared || (cfg.PausedAt == nil) != cleared ||
 				cfg.ConflictCount != wantCount || cfg.RecoveryBlockReason != tc.want || !cfg.LastReconciledAt.Equal(now) {
 				t.Fatalf("unexpected diagnostics %+v %v", cfg, err)
+			}
+			wantAudits := 0
+			if cleared {
+				wantAudits = 1
+				if err = s.FinishImageRecoveryCheck(ctx, check, remote, block); err != nil {
+					t.Fatal(err)
+				}
+				var cipher []byte
+				if err = s.db.QueryRowContext(ctx, "SELECT value_cipher FROM store_meta WHERE key='image_supply_recovery_v1:1'").Scan(&cipher); err != nil {
+					t.Fatal(err)
+				}
+				raw, err := s.open(cipher)
+				var audit map[string]json.RawMessage
+				if err != nil || json.Unmarshal([]byte(raw), &audit) != nil || len(audit) != 6 ||
+					string(audit["paused_reason"]) != `"reconcile_conflict"` || string(audit["conflict_generation"]) != "1" ||
+					string(audit["conflict_count"]) != "1" || string(audit["receipt_count"]) != "1" {
+					t.Fatal("recovery audit does not match the cleared pause")
+				}
+				for _, key := range []string{"recovered_at", "paused_at"} {
+					var at time.Time
+					if json.Unmarshal(audit[key], &at) != nil || at.IsZero() {
+						t.Fatalf("missing audit timestamp %s", key)
+					}
+				}
+				tx, err := s.db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := readImageRecoveryRows(ctx, tx, imageConfig{Source: "auth", Target: "image"})
+				tx.Rollback()
+				if err != nil || !reflect.DeepEqual(rows, check.local) {
+					t.Fatal("recovery modified durable receipts")
+				}
+			}
+			var audits int
+			if err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM store_meta WHERE key LIKE 'image_supply_recovery_v1:%'").Scan(&audits); err != nil || audits != wantAudits {
+				t.Fatalf("unexpected audit count %d: %v", audits, err)
 			}
 			if tc.name == "later_scan" || tc.name == "conflict" {
 				if err = s.CompleteImageSupplySync(ctx, now.Add(time.Second), map[int64]string{}, block, &check.guard); !errors.Is(err, ErrImageStale) {

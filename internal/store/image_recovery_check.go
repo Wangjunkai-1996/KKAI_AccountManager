@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"time"
 )
 
@@ -84,10 +85,13 @@ func (s *Store) BeginImageRecoveryCheck(ctx context.Context, at time.Time) (*Ima
 
 func (r imageRecoveryRow) matches(remote ImageRemoteAccount) bool {
 	b := r.binding
+	// Quota changes affect dispatch availability, not the installed receipt.
+	sameState := b.State == remote.State || remote.DesiredState == "active" &&
+		(b.State == "ready" || b.State == "quota_wait") && (remote.State == "ready" || remote.State == "quota_wait")
 	if !r.sent || r.operation == "" || r.operation != remote.OperationID || b.Remote.OperationID != r.operation ||
 		b.SourceInstance != remote.SourceInstance || b.AccountID != remote.AccountID || b.ManagedRevision != b.AcceptedRevision ||
 		b.AcceptedRevision != remote.AcceptedRevision || b.ActiveRevision != remote.ActiveRevision || b.ActiveRevision != b.AcceptedRevision ||
-		b.CredentialRevision != remote.CredentialRevision || b.DesiredState != remote.DesiredState || b.State != remote.State ||
+		b.CredentialRevision != remote.CredentialRevision || b.DesiredState != remote.DesiredState || !sameState ||
 		b.TerminalBlocked != remote.TerminalBlocked || b.Permanent != remote.Permanent {
 		return false
 	}
@@ -151,6 +155,28 @@ func (s *Store) FinishImageRecoveryCheck(ctx context.Context, check *ImageRecove
 		}
 	}
 	if block == "" {
+		// Keep the recovery evidence and pause clearance in the same transaction.
+		raw, err := json.Marshal(struct {
+			RecoveredAt        time.Time  `json:"recovered_at"`
+			PausedReason       string     `json:"paused_reason"`
+			PausedAt           *time.Time `json:"paused_at,omitempty"`
+			ConflictReason     string     `json:"conflict_reason,omitempty"`
+			ConflictCount      int64      `json:"conflict_count,omitempty"`
+			ConflictGeneration int64      `json:"conflict_generation"`
+			ReceiptCount       int        `json:"receipt_count"`
+		}{time.Now().UTC(), cfg.PausedReason, cfg.PausedAt, imageConflictCode(cfg.ConflictReason),
+			cfg.ConflictCount, cfg.ConflictGeneration, len(remote)})
+		if err != nil {
+			return err
+		}
+		cipher, err := s.seal(string(raw))
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO store_meta(key,value_cipher) VALUES(?,?)`,
+			"image_supply_recovery_v1:"+strconv.FormatInt(cfg.ConflictGeneration, 10), cipher); err != nil {
+			return err
+		}
 		cfg.PausedReason = ""
 		cfg.PausedAt = nil
 		cfg.ConflictReason = ""
