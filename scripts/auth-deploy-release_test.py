@@ -283,6 +283,20 @@ for journal_errors, nrestarts in (({"oauth_5xx": 0}, "0\n"), ({"oauth_5xx": 1}, 
         service_read.assert_called_once_with(["systemctl", "show", "-p", "NRestarts", "--value", deploy.SERVICE], text=True)
 print("PASS: delayed evidence uses the independently matched complete generation and rechecks service errors")
 
+delayed = quick_evidence.copy()
+with patch.object(deploy, "read_monitor_settings", return_value=first) as settings_read, \
+        patch.object(deploy, "monitor_advanced", return_value=True) as progress_check, \
+        patch.object(deploy, "verify_inventory") as verify, \
+        patch.object(deploy, "journal", return_value={"oauth_5xx": 0}), \
+        patch.object(deploy.subprocess, "check_output", return_value="0\n"):
+    deploy.finish_delayed_inspection(delayed, "fixture-release", baseline, stamp, skip_independent=True)
+    assert delayed["recovery_settings"] == first
+    assert delayed["independent_inspection"] == {"skipped": True, "reason": "release_scope"}
+    settings_read.assert_called_once_with()
+    progress_check.assert_called_once_with(first, baseline)
+    verify.assert_not_called()
+print("PASS: release-scoped deployment skips unrelated full inventory comparison and keeps monitor checks")
+
 
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "inspection.db"

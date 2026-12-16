@@ -402,8 +402,14 @@ def verify_inventory(release, baseline):
     raise RuntimeError("independent inspection could not confirm matching fresh IDs before the deadline")
 
 
-def finish_delayed_inspection(delayed, release, baseline, started):
-    settings, proof = verify_inventory(release, baseline)
+def finish_delayed_inspection(delayed, release, baseline, started, *, skip_independent=False):
+    if skip_independent:
+        settings = read_monitor_settings()
+        if not monitor_advanced(settings, baseline):
+            raise RuntimeError("recovery monitor did not remain advanced through delayed acceptance")
+        proof = {"skipped": True, "reason": "release_scope"}
+    else:
+        settings, proof = verify_inventory(release, baseline)
     errors = journal(started)
     nrestarts = subprocess.check_output(
         ["systemctl", "show", "-p", "NRestarts", "--value", SERVICE], text=True).strip()
@@ -510,6 +516,8 @@ def main():
     p.add_argument("--delay-seconds", type=int, default=120)
     p.add_argument("--workspace-migration", metavar="SCRIPT", help="run the offline workspace correction before starting the new release")
     p.add_argument("--auth-mode", choices=("basic", "session"), default="basic", help="basic during first adoption; session after the gateway switch")
+    p.add_argument("--skip-independent-inspection", action="store_true",
+                   help="skip the unrelated full account inventory comparison after monitor progress is confirmed")
     args = p.parse_args()
     admin_config()
     if os.geteuid() != 0:
@@ -606,7 +614,8 @@ def main():
         # Capture and check one matching complete generation even if the
         # earlier evidence read landed while the next round was in progress.
         if delayed["nrestarts"] != "0" or any(delayed_errors.values()): raise RuntimeError(f"delayed acceptance failed: {delayed_errors}")
-        finish_delayed_inspection(delayed, release, baseline, started)
+        finish_delayed_inspection(delayed, release, baseline, started,
+                                  skip_independent=args.skip_independent_inspection)
         (release / "DELAYED_ACCEPTANCE.json").write_text(json.dumps(delayed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         for path in (release / "ACCEPTANCE.json", release / "DELAYED_ACCEPTANCE.json"):
             os.chown(path, 0, 0); os.chmod(path, 0o644)
