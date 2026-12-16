@@ -268,6 +268,9 @@ func sameImageIdentity(a, b *string) bool {
 }
 
 func (row ImageRemoteAccount) quotaUnverified() bool {
+	if row.RowRevision != nil {
+		return row.QuotaUncertain
+	}
 	return row.DispatchBlockReason == "quota_unknown" || row.DispatchBlockReason == "quota_stale"
 }
 

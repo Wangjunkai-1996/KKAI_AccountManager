@@ -124,7 +124,7 @@ func handleHistoryCredentials(w http.ResponseWriter, r *http.Request) {
 			imageLoginError(w, store.ErrImageUnconfigured)
 			return
 		}
-		if imageService.storageFailed.Load() || imageService.ctx == nil || imageService.ctx.Err() != nil {
+		if imageService.ctx == nil || imageService.loginAdmissionUnavailable() {
 			imageLoginError(w, nil)
 			return
 		}

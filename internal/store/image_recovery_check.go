@@ -79,7 +79,7 @@ func (s *Store) BeginImageRecoveryCheck(ctx context.Context, at time.Time) (*Ima
 	}
 	defer tx.Rollback()
 	cfg, err := s.imageSettings(ctx, tx)
-	if err != nil || !integrityPause(cfg.PausedReason) || cfg.LastReconciledAt == nil || !cfg.LastReconciledAt.Equal(at) {
+	if err != nil || cfg.InventoryEpochPending || !integrityPause(cfg.PausedReason) || cfg.LastReconciledAt == nil || !cfg.LastReconciledAt.Equal(at) {
 		return nil, err
 	}
 	rows, err := readImageRecoveryRows(ctx, tx, cfg)

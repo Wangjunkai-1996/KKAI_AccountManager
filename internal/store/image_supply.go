@@ -31,28 +31,33 @@ var imageInstance = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 var imageRequestKey = regexp.MustCompile("^[A-Za-z0-9_.-]{1,128}$")
 
 type ImageSupplySettings struct {
-	Enabled             bool       `json:"enabled"`
-	Revision            int64      `json:"revision"`
-	Configured          bool       `json:"configured"`
-	PausedReason        string     `json:"paused_reason"`
-	PausedAt            *time.Time `json:"paused_at,omitempty"`
-	ConflictReason      string     `json:"conflict_reason,omitempty"`
-	ConflictCount       int64      `json:"conflict_count,omitempty"`
-	RecoveryBlockReason string     `json:"recovery_block_reason,omitempty"`
-	LastReconciledAt    *time.Time `json:"last_reconciled_at"`
+	Enabled               bool       `json:"enabled"`
+	Revision              int64      `json:"revision"`
+	Configured            bool       `json:"configured"`
+	PausedReason          string     `json:"paused_reason"`
+	PausedAt              *time.Time `json:"paused_at,omitempty"`
+	ConflictReason        string     `json:"conflict_reason,omitempty"`
+	ConflictCount         int64      `json:"conflict_count,omitempty"`
+	RecoveryBlockReason   string     `json:"recovery_block_reason,omitempty"`
+	LastReconciledAt      *time.Time `json:"last_reconciled_at"`
+	InventoryEpochPending bool       `json:"inventory_epoch_pending,omitempty"`
 }
 
 type imageConfig struct {
 	ImageSupplySettings
-	Source             string               `json:"source"`
-	Target             string               `json:"target"`
-	BreakerReason      string               `json:"breaker_reason,omitempty"`
-	BreakerAccounts    []int64              `json:"breaker_accounts,omitempty"`
-	BreakerWindow      *time.Time           `json:"breaker_window_started_at,omitempty"`
-	BreakerOpened      *time.Time           `json:"breaker_opened_at,omitempty"`
-	ConflictGeneration int64                `json:"conflict_generation,omitempty"`
-	ConflictEvents     map[string]time.Time `json:"conflict_events,omitempty"`
-	MissingReceipts    map[int64]bool       `json:"missing_receipts,omitempty"`
+	Source                   string               `json:"source"`
+	Target                   string               `json:"target"`
+	BreakerReason            string               `json:"breaker_reason,omitempty"`
+	BreakerAccounts          []int64              `json:"breaker_accounts,omitempty"`
+	BreakerWindow            *time.Time           `json:"breaker_window_started_at,omitempty"`
+	BreakerOpened            *time.Time           `json:"breaker_opened_at,omitempty"`
+	ConflictGeneration       int64                `json:"conflict_generation,omitempty"`
+	ConflictEvents           map[string]time.Time `json:"conflict_events,omitempty"`
+	MissingReceipts          map[int64]bool       `json:"missing_receipts,omitempty"`
+	InventoryEpoch           string               `json:"inventory_epoch,omitempty"`
+	InventoryEpochCandidate  string               `json:"inventory_epoch_candidate,omitempty"`
+	InventoryEpochGeneration int64                `json:"inventory_epoch_generation,omitempty"`
+	RetiredInventoryEpochs   map[string]bool      `json:"retired_inventory_epochs,omitempty"`
 }
 
 func imagePausedReason(cfg imageConfig) string {
@@ -399,46 +404,53 @@ func (s *Store) setImageSupplyStatus(ctx context.Context, pausedReason string, c
 		return err
 	}
 	if checkedAt != nil {
-		if seen != nil {
-			if !guard.matches(cfg) || cfg.LastReconciledAt != nil && !checkedAt.After(*cfg.LastReconciledAt) {
-				return ErrImageStale
-			}
-			if err = cfg.checkImageCoverage(ctx, tx, seen, block); err != nil {
-				return err
-			}
+		if cfg.InventoryEpochPending || seen != nil && !guard.matches(cfg) {
+			return ErrImageStale
 		}
-		cfg.LastReconciledAt = checkedAt
-		// A complete listing proves connectivity and instance identity. It
-		// cannot prove that an absent binding or regressed receipt is safe.
-		switch cfg.PausedReason {
-		case "configuration", "integration_auth", "target_instance_mismatch", "target_unavailable":
-			cfg.PausedReason = ""
+		if err = s.completeImageSupplySyncTx(ctx, tx, &cfg, *checkedAt, seen, block); err != nil {
+			return err
 		}
-	} else if integrityPause(cfg.PausedReason) {
+		return tx.Commit()
+	}
+	if integrityPause(cfg.PausedReason) {
 		// Recovered connectivity cannot prove that the target's data is current.
 		return nil
-	} else {
-		cfg.PausedReason = pausedReason
 	}
+	cfg.PausedReason = pausedReason
 	if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
 		return err
 	}
-	if checkedAt != nil {
-		if err = s.enqueueAvailableImageAccountsTx(ctx, tx, cfg); err != nil {
-			return err
+	return tx.Commit()
+}
+
+func (s *Store) completeImageSupplySyncTx(ctx context.Context, tx *sql.Tx, cfg *imageConfig, at time.Time, seen map[int64]string, block string) error {
+	if seen != nil {
+		if cfg.LastReconciledAt != nil && !at.After(*cfg.LastReconciledAt) {
+			return ErrImageStale
 		}
-		if err = s.enqueueImageAccountReviewsTx(ctx, tx, cfg); err != nil {
+		if err := cfg.checkImageCoverage(ctx, tx, seen, block); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	cfg.LastReconciledAt = &at
+	switch cfg.PausedReason {
+	case "configuration", "integration_auth", "target_instance_mismatch", "target_unavailable":
+		cfg.PausedReason = ""
+	}
+	if err := s.saveImageSettings(ctx, tx, *cfg); err != nil {
+		return err
+	}
+	if err := s.enqueueAvailableImageAccountsTx(ctx, tx, *cfg); err != nil {
+		return err
+	}
+	return s.enqueueImageAccountReviewsTx(ctx, tx, *cfg)
 }
 
 // Reuse the Free list's current availability evidence to enroll existing
 // accounts. Only unbound accounts are considered so active work and explicit
 // pause/remove decisions survive repeated synchronization.
 func (s *Store) enqueueAvailableImageAccountsTx(ctx context.Context, tx *sql.Tx, cfg imageConfig) error {
-	if !cfg.Configured || !cfg.Enabled || imagePausedReason(cfg) != "" {
+	if !cfg.Configured || !cfg.Enabled || cfg.InventoryEpochPending || imagePausedReason(cfg) != "" {
 		return nil
 	}
 	rows, err := tx.QueryContext(ctx, freeAccountQuery+` WHERE cur.observed='free'
@@ -495,29 +507,38 @@ type ImageObservation struct {
 
 type ImageRemoteAccount struct {
 	ImageUsageSnapshot
-	SourceInstance        string            `json:"source_instance"`
-	OperationID           string            `json:"operation_id"`
-	DesiredState          string            `json:"desired_state"`
-	State                 string            `json:"state"`
-	AccountID             int64             `json:"account_id"`
-	AcceptedRevision      int64             `json:"accepted_revision"`
-	ActiveRevision        int64             `json:"active_revision"`
-	CredentialRevision    int64             `json:"credential_revision"`
-	Permanent             bool              `json:"permanent"`
-	TerminalBlocked       bool              `json:"terminal_blocked"`
-	WebUserID             *string           `json:"web_user_id"`
-	WorkspaceID           *string           `json:"workspace_id"`
-	PlanType              *string           `json:"plan_type"`
-	QuotaRemaining        *int              `json:"quota_remaining"`
-	QuotaMode             string            `json:"quota_mode,omitempty"`
-	QuotaResetAt          *time.Time        `json:"quota_reset_at"`
-	QuotaCheckedAt        *time.Time        `json:"quota_checked_at,omitempty"`
-	QuotaRecheckNotBefore *time.Time        `json:"quota_recheck_not_before,omitempty"`
-	DispatchBlockReason   string            `json:"dispatch_block_reason,omitempty"`
-	CooldownUntil         *time.Time        `json:"cooldown_until,omitempty"`
-	CheckedAt             *time.Time        `json:"checked_at"`
-	NextCheckAt           *time.Time        `json:"next_check_at"`
-	Observation           *ImageObservation `json:"observation"`
+	InventoryEpoch         string            `json:"_inventory_epoch,omitempty"`
+	RowRevision            *int64            `json:"row_revision,omitempty"`
+	ProjectionAt           *time.Time        `json:"_projection_at,omitempty"`
+	ProjectionStale        bool              `json:"_projection_stale,omitempty"`
+	InventoryRowDigest     string            `json:"_row_digest,omitempty"`
+	InventoryUsageDigest   string            `json:"_usage_digest,omitempty"`
+	InventoryUsageRevision *int64            `json:"_usage_revision,omitempty"`
+	ProjectionRowRevision  int64             `json:"_projection_row_revision,omitempty"`
+	QuotaUncertain         bool              `json:"quota_uncertain,omitempty"`
+	SourceInstance         string            `json:"source_instance"`
+	OperationID            string            `json:"operation_id"`
+	DesiredState           string            `json:"desired_state"`
+	State                  string            `json:"state"`
+	AccountID              int64             `json:"account_id"`
+	AcceptedRevision       int64             `json:"accepted_revision"`
+	ActiveRevision         int64             `json:"active_revision"`
+	CredentialRevision     int64             `json:"credential_revision"`
+	Permanent              bool              `json:"permanent"`
+	TerminalBlocked        bool              `json:"terminal_blocked"`
+	WebUserID              *string           `json:"web_user_id"`
+	WorkspaceID            *string           `json:"workspace_id"`
+	PlanType               *string           `json:"plan_type"`
+	QuotaRemaining         *int              `json:"quota_remaining"`
+	QuotaMode              string            `json:"quota_mode,omitempty"`
+	QuotaResetAt           *time.Time        `json:"quota_reset_at"`
+	QuotaCheckedAt         *time.Time        `json:"quota_checked_at,omitempty"`
+	QuotaRecheckNotBefore  *time.Time        `json:"quota_recheck_not_before,omitempty"`
+	DispatchBlockReason    string            `json:"dispatch_block_reason,omitempty"`
+	CooldownUntil          *time.Time        `json:"cooldown_until,omitempty"`
+	CheckedAt              *time.Time        `json:"checked_at"`
+	NextCheckAt            *time.Time        `json:"next_check_at"`
+	Observation            *ImageObservation `json:"observation"`
 }
 
 type imageBinding struct {
@@ -969,7 +990,7 @@ func noImageRetry(actions []string) []string {
 
 func imageActions(cfg imageConfig, a imageSource, b imageBinding, backfill, operatorRetry bool) []string {
 	actions := []string{}
-	if !cfg.Configured || b.Permanent || b.TerminalBlocked || (Account{Status: a.Status, Sub2Policy: a.Policy}).IsTerminalUnavailable() {
+	if !cfg.Configured || cfg.InventoryEpochPending || b.Permanent || b.TerminalBlocked || (Account{Status: a.Status, Sub2Policy: a.Policy}).IsTerminalUnavailable() {
 		return actions
 	}
 	if b.ID == 0 {
@@ -1033,7 +1054,7 @@ func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid in
 			QuotaRemaining: b.Remote.QuotaRemaining, QuotaResetAt: b.Remote.QuotaResetAt, CheckedAt: b.Remote.CheckedAt,
 			DispatchBlockReason: b.dispatchBlockReason(cfg.Source, aid),
 			UpdatedAt:           time.UnixMilli(b.UpdatedAt).UTC(),
-			Stale:               cfg.snapshotStale(now) || cfg.MissingReceipts[aid]}
+			Stale:               cfg.snapshotStale(now) || cfg.MissingReceipts[aid] || b.Remote.ProjectionStale}
 		status.Schedulable = !status.Stale && b.snapshotAvailable(cfg.Source, aid, now)
 		status.QuotaMode = b.quotaDiagnostic(cfg.Source, aid, now)
 		if b.currentActiveRemote(cfg.Source, aid) && (b.State != "ready" || b.Remote.State == "ready") {
@@ -1370,6 +1391,9 @@ func (s *Store) ApplyImageSupplyAction(ctx context.Context, req ImageSupplyActio
 		if !cfg.Configured {
 			return receipt, false, ErrImageUnconfigured
 		}
+		if cfg.InventoryEpochPending {
+			return receipt, false, ErrImagePaused
+		}
 		b, err := imageBindingFor(ctx, tx, cfg, req.AccountID)
 		if err != nil {
 			return receipt, false, err
@@ -1482,7 +1506,7 @@ type ImageTask struct {
 	ID, BindingID, AccountID, ManagedRevision, SourceVersion, ClaimGeneration int64
 	SourceInstance, TargetInstance, OperationID, DesiredState, Reason, Phase  string
 	Permanent, Automatic, Sent, BreakerTrial                                  bool
-	EnrollmentSource                                                          string
+	EnrollmentSource, InventoryEpoch                                          string
 	InputCredentialRevision                                                   int64
 	Credentials                                                               *ImageCredentials
 	Attempts                                                                  int
@@ -1525,7 +1549,7 @@ func (s *Store) ClaimImageTask(ctx context.Context, lane string) (*ImageTask, er
 	}
 	defer tx.Rollback()
 	cfg, err := s.imageSettings(ctx, tx)
-	if err != nil || !cfg.Configured {
+	if err != nil || !cfg.Configured || cfg.InventoryEpochPending {
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
@@ -1568,6 +1592,7 @@ func (s *Store) ClaimImageTask(ctx context.Context, lane string) (*ImageTask, er
 		return nil, err
 	}
 	task.ClaimGeneration++
+	task.InventoryEpoch = cfg.InventoryEpoch
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -1610,7 +1635,10 @@ func (s *Store) validateImageTaskTx(ctx context.Context, tx *sql.Tx, task ImageT
 	if !cfg.Configured || cfg.Source != task.SourceInstance || cfg.Target != task.TargetInstance {
 		return ErrImageUnconfigured
 	}
-	if activeWrite && cfg.PausedReason != "" {
+	if cfg.InventoryEpoch != task.InventoryEpoch {
+		return ErrImageInventoryEpochChanged
+	}
+	if activeWrite && (cfg.PausedReason != "" || cfg.InventoryEpochPending) {
 		return ErrImagePaused
 	}
 	if source != task.EnrollmentSource {
@@ -1661,9 +1689,27 @@ func (s *Store) CheckImageTask(ctx context.Context, task ImageTask) error {
 
 // CheckImagePointMissing fences off replays when the target has lost an
 // already accepted binding. Absence before the first receipt is expected.
-func (s *Store) CheckImagePointMissing(ctx context.Context, task ImageTask) error {
+func (s *Store) CheckImagePointMissing(ctx context.Context, task ImageTask, epoch ...string) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.checkImageTaskTx(ctx, tx, task, false); err != nil {
+		if errors.Is(err, ErrImageStale) {
+			return ErrImageInventoryEpochChanged
+		}
+		return err
+	}
+	cfg, err := s.imageSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if err = cfg.checkInventoryResponse(responseEpoch(epoch), &task); err != nil {
+		return err
+	}
 	var accepted, active int64
-	err := s.db.QueryRowContext(ctx, `SELECT accepted_revision,active_revision FROM image_bindings WHERE id=?`, task.BindingID).Scan(&accepted, &active)
+	err = tx.QueryRowContext(ctx, `SELECT accepted_revision,active_revision FROM image_bindings WHERE id=?`, task.BindingID).Scan(&accepted, &active)
 	if errors.Is(err, sql.ErrNoRows) || accepted > 0 || active > 0 {
 		return ErrImageStale
 	}
@@ -1891,7 +1937,7 @@ func (s *Store) settleImageTaskTx(ctx context.Context, tx *sql.Tx, task ImageTas
 // Upgrade old unresolved Web logins, including pre-upgrade failures. A binding
 // gets one normal AUTH review until it has actually become usable again.
 func (s *Store) enqueueImageAccountReviewsTx(ctx context.Context, tx *sql.Tx, cfg imageConfig) error {
-	if !cfg.Configured || !cfg.Enabled || imagePausedReason(cfg) != "" {
+	if !cfg.Configured || !cfg.Enabled || cfg.InventoryEpochPending || imagePausedReason(cfg) != "" {
 		return nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT b.auth_account_id FROM image_bindings b
@@ -1980,10 +2026,7 @@ func ImageReconcileConflictReason(err error) string {
 	return ""
 }
 
-func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row ImageRemoteAccount) error {
-	if row.AccountID <= 0 || row.ActiveRevision < 0 || row.ActiveRevision > row.AcceptedRevision || row.CredentialRevision < 0 {
-		return ErrImageInvalid
-	}
+func (s *Store) reconcileImageAccount(ctx context.Context, target string, row ImageRemoteAccount, guard *ImageSyncGuard, task *ImageTask) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1993,11 +2036,52 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 	if err != nil {
 		return err
 	}
+	if guard != nil && !guard.matches(cfg) {
+		return ErrImageInventoryEpochChanged
+	}
 	if cfg.Target != target || cfg.Source != row.SourceInstance || !cfg.Configured {
 		return &imageReconcileError{ErrImageConflict, "configuration_mismatch"}
 	}
-	b, err := imageBindingFor(ctx, tx, cfg, row.AccountID)
+	if task != nil {
+		if task.AccountID != row.AccountID {
+			return ErrImageInvalid
+		}
+		if err = s.checkImageTaskTx(ctx, tx, *task, false); err != nil {
+			if errors.Is(err, ErrImageStale) {
+				return ErrImageInventoryEpochChanged
+			}
+			return err
+		}
+	}
+	if err = cfg.checkInventoryResponse(row.InventoryEpoch, task); err != nil {
+		return err
+	}
+	if err = s.reconcileImageAccountTx(ctx, tx, &cfg, row); err != nil {
+		if errors.Is(err, ErrImageInventoryProtocol) {
+			if markErr := markImageInventoryRowStale(ctx, tx, cfg, row.AccountID); markErr != nil {
+				return markErr
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				return commitErr
+			}
+		}
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *imageConfig, row ImageRemoteAccount) error {
+	if row.AccountID <= 0 || row.ActiveRevision < 0 || row.ActiveRevision > row.AcceptedRevision || row.CredentialRevision < 0 {
+		return ErrImageInvalid
+	}
+	if err := row.validateInventoryRevision(); err != nil {
+		return err
+	}
+	b, err := imageBindingFor(ctx, tx, *cfg, row.AccountID)
 	if err != nil || b.ID == 0 {
+		return err
+	}
+	if err = row.mergeInventoryRow(b.Remote); err != nil {
 		return err
 	}
 	if row.AcceptedRevision < b.AcceptedRevision || row.ActiveRevision < b.ActiveRevision || row.CredentialRevision < b.CredentialRevision {
@@ -2041,7 +2125,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 					if err = recordImageLoginAcceptanceTx(ctx, tx, receiptID, time.Now().UTC()); err != nil {
 						return err
 					}
-					return tx.Commit()
+					return saveImageVersionOnlyTx(ctx, tx, b, row)
 				}
 				return &imageReconcileError{ErrImageConflict, "pending_receipt_mismatch"}
 			case "done":
@@ -2061,7 +2145,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 				if b.Permanent {
 					// Let permanent removal deliver after its point read without writing the old active receipt.
 					if b.DesiredState == "removed" && row.AcceptedRevision < b.ManagedRevision {
-						return nil
+						return saveImageVersionOnlyTx(ctx, tx, b, row)
 					}
 					return &imageReconcileError{ErrImageConflict, "permanent_binding"}
 				}
@@ -2081,7 +2165,9 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 		}
 	}
 	now := time.Now().UnixMilli()
-	row.mergeUsage(b.Remote)
+	if row.RowRevision == nil {
+		row.mergeUsage(b.Remote)
+	}
 	raw, err := json.Marshal(row)
 	if err != nil {
 		return err
@@ -2117,7 +2203,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 			if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET observation_id=? WHERE id=?`, ob.ID, b.ID); err != nil {
 				return err
 			}
-			return tx.Commit()
+			return nil
 		}
 	}
 	state, reason := "", ""
@@ -2156,7 +2242,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 				}
 				if completed == 1 && len(cfg.BreakerAccounts) > 0 && (cfg.BreakerOpened == nil || breakerTrial && cfg.PausedReason == "" && receiptCreated > cfg.BreakerOpened.UnixMilli()) {
 					cfg.BreakerReason, cfg.BreakerAccounts, cfg.BreakerWindow, cfg.BreakerOpened = "", nil, nil, nil
-					if err = s.saveImageSettings(ctx, tx, cfg); err != nil {
+					if err = s.saveImageSettings(ctx, tx, *cfg); err != nil {
 						return err
 					}
 				}
@@ -2181,7 +2267,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 	}
 	// Retain the installed revision for the independent integrity check. Once
 	// recovered, the next scan can enqueue reauthorization through this same path.
-	if !integrityPause(cfg.PausedReason) && confirmedInvalid && !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && row.State == "reauth_required" &&
+	if (!cfg.InventoryEpochPending || row.InventoryEpoch == cfg.InventoryEpochCandidate) && !integrityPause(cfg.PausedReason) && confirmedInvalid && !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && row.State == "reauth_required" &&
 		b.ManagedRevision == row.ActiveRevision && row.AcceptedRevision == row.ActiveRevision {
 		a, err := imageSourceFor(ctx, tx, row.AccountID)
 		if err != nil {
@@ -2219,7 +2305,7 @@ func (s *Store) ReconcileImageAccount(ctx context.Context, target string, row Im
 			}
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) enqueueImageReviewTx(ctx context.Context, tx *sql.Tx, b imageBinding, a imageSource, id, reason string) error {

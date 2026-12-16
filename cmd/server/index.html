@@ -2061,10 +2061,10 @@
         }
         #freePanel .qs-window { background: var(--surface); border: 1px solid var(--edge); border-radius: 18px; overflow: clip; }
         #freePanel button { font: inherit; color: inherit; border: 0; cursor: pointer; background: none; width: auto; }
-        #freePanel button:disabled { opacity: .5; cursor: default; }
+        #freePanel button:is(:disabled,[aria-disabled="true"]) { opacity: .5; cursor: default; }
         #freePanel :is(button,input,select):focus-visible, #imageSupplyToggle:focus-within { outline: 2px solid var(--mint); outline-offset: 2px; }
         #freePanel .btn-secondary, #freePanel select { color: var(--ink); background: #22262e; border: 1px solid var(--edge); border-radius: 7px; padding: 5px 10px; font-size: 12px; }
-        #freePanel .btn-secondary:hover:not(:disabled) { background: #31383e; }
+        #freePanel .btn-secondary:hover:not(:disabled,[aria-disabled="true"]) { background: #31383e; }
         .qs-top, .qs-hero, .qs-tools { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 12px 24px; }
         .qs-top { border-bottom: 1px solid var(--edge); flex-wrap: wrap; }
         .qs-brand { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; letter-spacing: .03em; }
@@ -2538,13 +2538,13 @@
                         <div class="qs-setting" id="imageSupplyCardSetting">
                             <label id="imageSupplyToggle">
                                 <input id="imageSupplyEnabled" type="checkbox" aria-label="自动供应 Free 到生图" aria-describedby="imageSupplyEnabledState imageSupplySettings" disabled>
-                                <span class="qs-dot" aria-hidden="true"></span>自动供应<span id="imageSupplyEnabledState">待核对</span>
+                                <span class="qs-dot" aria-hidden="true"></span>自动供应<span id="imageSupplyEnabledState">设置待确认</span>
                             </label>
                             <span id="imageSupplySettings" role="status"></span>
                         </div>
                         <div class="qs-actions">
                             <span id="imageSupplyRefreshStatus" class="qs-meta" role="status"></span>
-                            <button class="btn-secondary" id="freeRefresh" type="button">刷新</button>
+                            <button class="btn-secondary" id="freeRefresh" type="button" aria-label="刷新图服统计和清单" aria-busy="false">刷新</button>
                             <button class="btn-secondary" id="freeBack" type="button">返回账号表</button>
                         </div>
                     </div>
@@ -2553,6 +2553,7 @@
                             <h2 id="freeTitle" tabindex="-1">生图供应</h2>
                             <div id="imageSupplyOverviewCount" class="qs-meta">正在读取账号…</div>
                             <div id="imageSupplyFreeCoverage" class="qs-meta"></div>
+                            <div id="imageSupplyStatistics" class="qs-meta" role="status" aria-live="polite">正在读取图服统计…</div>
                         </div>
                         <div class="qs-metrics">
                             <div class="qs-total">

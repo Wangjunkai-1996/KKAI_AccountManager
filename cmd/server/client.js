@@ -1461,6 +1461,12 @@ credentialsDialog.addEventListener('close', () => { if (!credentialsDialog.open)
 credentialsForm.addEventListener('submit', async event => {
     event.preventDefault();
     if (!credentialsAccountID || credentialsSaving) return;
+    if (credentialsContinuation?.target === 'image' && credentialsTrigger?.imageActionAvailable &&
+        !credentialsTrigger.imageActionAvailable()) {
+        credentialsStatus.textContent = '供应状态已变化或暂不可核实，请关闭窗口并刷新清单。';
+        credentialsStatus.classList.add('error');
+        return;
+    }
     const changes = {};
     if (credentialsPassword.value) changes.password = credentialsPassword.value;
     if (credentialsClearTotp.checked) changes.clear_totp = true;

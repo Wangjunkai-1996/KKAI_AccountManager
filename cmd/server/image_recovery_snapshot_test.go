@@ -32,9 +32,10 @@ func TestImageRecoverySnapshot(t *testing.T) {
 		count     int
 	}{
 		{"legacy_single", []string{page(1, 25, "null", "")}, "", 25},
+		{"single_with_revision", []string{page(1, 25, "null", version)}, "", 25},
 		{"empty", []string{page(1, 0, "null", version)}, "evidence_incomplete", 0},
-		{"multiple", []string{first, last, first}, "", 26},
-		{"replanned", []string{first, last, replanned}, "", 26},
+		{"multiple", []string{first, last, first}, "snapshot_unavailable", 0},
+		{"replanned", []string{first, last, replanned}, "snapshot_unavailable", 0},
 		{"legacy_first", []string{page(1, 25, "25", "")}, "snapshot_unavailable", 0},
 		{"legacy_final", []string{first, page(26, 26, "null", "")}, "snapshot_unavailable", 0},
 		{"invalid_version", []string{first, page(26, 26, "null", `,"snapshot_revision":"bad value"`)}, "snapshot_unavailable", 0},
@@ -133,8 +134,12 @@ func TestImageRecoverySnapshotRestart(t *testing.T) {
 	if rows, code := client.recoverySnapshot(ctx); rows != nil || code != "evidence_incomplete" || calls != 2 {
 		t.Fatal("canceled read retained evidence")
 	}
-	rows, code := client.recoverySnapshot(context.Background())
-	if code != "" || len(rows) != 3 || rows[3].AccountID != 3 || rows[4].AccountID != 4 || rows[5].AccountID != 5 || calls != len(reads) {
+	view := client.readRecoveryView(context.Background())
+	rows := view.rows
+	if view.block != "" || len(rows) != 3 || rows[3].AccountID != 3 || rows[4].AccountID != 4 || rows[5].AccountID != 5 || calls != len(reads) {
 		t.Fatal("new read did not return exactly the new snapshot")
+	}
+	if evidence, code := view.evidence(); evidence != nil || code != "snapshot_unavailable" {
+		t.Fatal("short pages were mistaken for a single page after restart")
 	}
 }

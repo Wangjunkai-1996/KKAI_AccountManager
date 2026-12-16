@@ -70,6 +70,11 @@
         }
     }
 
+    function hasQuotaRecord(supply) {
+        return validCount(supply?.quota_remaining) || supply?.quota_remaining === null &&
+            (Number.isFinite(milliseconds(supply.quota_checked_at)) || supply.quota_mode === 'unreported');
+    }
+
     function describe(event) {
         const at = milliseconds(event.at);
         const parts = [Number.isFinite(at) ? fullDate.format(at) : '时间未知'];
@@ -97,6 +102,7 @@
 
     function renderRow(row, {expanded = false, details = [], status = '', canDispatch = true, usageStale = false} = {}) {
         const supply = row.image_supply || {};
+        canDispatch = canDispatch && !usageStale;
         const total = validCount(supply.quota_total) ? supply.quota_total : null;
         const remaining = validCount(supply.quota_remaining) ? supply.quota_remaining : null;
         const spent = total !== null && remaining !== null && remaining <= total ? total - remaining : null;
@@ -164,11 +170,14 @@
         const meter = el('div', 'qs-meter');
         const count = el('div', 'qs-meter-top');
         const previousBalance = remaining > 0 && !canDispatch;
-        count.append(el('span', '', previousBalance ? '上次余额' : '剩余'), el('strong', '', remaining === null ? '未知' : String(remaining)),
+        const quotaRecorded = hasQuotaRecord(supply);
+        const balanceLabel = usageStale ? (quotaRecorded ? '上次记录' : '额度') : previousBalance ? '上次余额' : '剩余';
+        const balanceValue = usageStale && !quotaRecorded ? '暂无记录' : remaining === null ? '未知' : String(remaining);
+        count.append(el('span', '', balanceLabel), el('strong', '', balanceValue),
             el('span', '', total === null ? '总额待确认' : '/ ' + total));
         const rail = el('div', 'qs-rack');
         rail.setAttribute('role', 'group');
-        rail.setAttribute('aria-label', total === null ? '本地用量和剩余额度' : '本周期额度槽位');
+        rail.setAttribute('aria-label', usageStale ? '上次记录的额度槽位' : total === null ? '本地用量和剩余额度' : '本周期额度槽位');
         meter.append(count);
         const quotaAt = milliseconds(supply.quota_checked_at);
         if (row.image_supply) meter.append(el('small', 'qs-gap', Number.isFinite(quotaAt) ? '额度核验 ' + fullDate.format(quotaAt) : '额度核验时间未知'));
@@ -177,9 +186,9 @@
         const hasUsageTime = Number.isFinite(usedAt);
         const when = el('div', 'qs-time', hasUsageTime ? clock.format(usedAt) : '—');
         if (hasUsageTime) {
-            when.append(el('small', '', day.format(usedAt) + (usageStale ? ' · 待同步' : '')));
+            when.append(el('small', '', day.format(usedAt) + (usageStale ? ' · 上次记录' : '')));
             when.title = '北京时间 ' + fullDate.format(usedAt);
-        } else when.append(el('small', '', usageStale ? '使用记录待同步' : '暂无使用记录'));
+        } else when.append(el('small', '', '暂无使用记录'));
         const detail = el('div', 'qs-detail');
         detail.id = 'quota-detail-' + row.account_id;
         detail.setAttribute('role', 'region');
@@ -281,9 +290,9 @@
                 message = '此份额度已消耗，暂无逐次使用记录';
             } else if (!canDispatch) {
                 tone = 'qs-unverified';
-                message = '当前暂不可派单';
+                message = usageStale ? '当前可用性未知' : '当前暂不可派单';
             }
-            return mark('第 ' + position + ' 格', 'slot-' + cycleKey + '-' + position, tone, message,
+            return mark((usageStale ? '上次记录 · ' : '') + '第 ' + position + ' 格', 'slot-' + cycleKey + '-' + position, tone, message,
                 failed && !success ? history.slice(0, -1) : history, failed);
         }
         function balanceUnit(position) {
@@ -298,10 +307,10 @@
             }
             const available = position - observedUsed.length;
             const failure = available === 1 ? pendingFailures.at(-1) : null;
-            return mark((canDispatch ? '可用额度' : '上次余额') + ' · 第 ' + available + ' 份',
+            return mark((usageStale ? '上次记录' : canDispatch ? '可用额度' : '上次余额') + ' · 第 ' + available + ' 份',
                 'slot-' + cycleKey + (failure ? '-retry-' + failure.seq : '-available-' + available),
                 failure ? 'qs-failed' : canDispatch ? 'qs-open' : 'qs-unverified',
-                failure ? describe(failure) : canDispatch ? '当前可用' : '当前暂不可派单',
+                failure ? describe(failure) : usageStale ? '当前可用性未知' : canDispatch ? '当前可用' : '当前暂不可派单',
                 failure ? pendingFailures.slice(0, -1) : [], !!failure);
         }
         const perPage = 50;
@@ -412,5 +421,5 @@
         }
     }
 
-    window.imageSupplyQuota = {renderRow, capture, restore, updateCountdowns, estimatedReset};
+    window.imageSupplyQuota = {renderRow, capture, restore, updateCountdowns, estimatedReset, hasQuotaRecord};
 })();

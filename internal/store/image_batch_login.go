@@ -368,7 +368,7 @@ func retryImageLogin(cfg imageConfig, a imageSource, b imageBinding, op imageLog
 	if _, blocked := op.stopStatus(); blocked {
 		return false
 	}
-	if !cfg.Configured || imagePausedReason(cfg) != "" || b.Permanent || b.TerminalBlocked ||
+	if !cfg.Configured || cfg.InventoryEpochPending || imagePausedReason(cfg) != "" || b.Permanent || b.TerminalBlocked ||
 		b.DesiredState != "active" || op.ManagedRevision != b.ManagedRevision || op.DesiredState != "active" ||
 		op.State != "review_required" || !a.imageEligible(b) {
 		return false
@@ -382,7 +382,7 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 		Disposition: disposition, ManagedRevision: op.ManagedRevision, TaskState: op.State, OperationOutcome: "unknown",
 		ControlRevision: b.ControlRevision, BindingManagedRevision: b.ManagedRevision, Relation: "current",
 		RequiredAction: "none", ImageActions: imageActions(cfg, a, b, false, current.operatorRemoval),
-		Stale: cfg.snapshotStale(now) || cfg.MissingReceipts[b.AccountID]}
+		Stale: cfg.snapshotStale(now) || cfg.MissingReceipts[b.AccountID] || b.Remote.ProjectionStale}
 	if a.Email != "" {
 		out.Email = &a.Email
 	}
@@ -558,7 +558,7 @@ func (s *Store) submitImageLoginRequest(ctx context.Context, req ImageLoginReque
 	if !cfg.Configured {
 		return out, false, false, ErrImageUnconfigured
 	}
-	if imagePausedReason(cfg) != "" {
+	if cfg.InventoryEpochPending || imagePausedReason(cfg) != "" {
 		return out, false, false, ErrImagePaused
 	}
 	if b.ID != 0 && (b.DesiredState != "active" || !a.imageEligible(b)) {

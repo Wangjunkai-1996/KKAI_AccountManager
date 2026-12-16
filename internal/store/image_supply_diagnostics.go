@@ -121,13 +121,19 @@ func (cfg *imageConfig) checkImageCoverage(ctx context.Context, tx *sql.Tx, seen
 
 // ImageSyncGuard identifies the local state at the beginning of a read.
 type ImageSyncGuard struct {
-	generation, revision  int64
-	source, target, pause string
-	at                    time.Time
+	generation, revision     int64
+	source, target, pause    string
+	at                       time.Time
+	InventoryEpoch           string
+	InventoryEpochPending    bool
+	InventoryEpochCandidate  string
+	inventoryEpochGeneration int64
 }
 
 func imageSyncGuard(cfg imageConfig) ImageSyncGuard {
-	g := ImageSyncGuard{generation: cfg.ConflictGeneration, revision: cfg.Revision, source: cfg.Source, target: cfg.Target, pause: cfg.PausedReason}
+	g := ImageSyncGuard{generation: cfg.ConflictGeneration, revision: cfg.Revision, source: cfg.Source, target: cfg.Target, pause: cfg.PausedReason,
+		InventoryEpoch: cfg.InventoryEpoch, InventoryEpochPending: cfg.InventoryEpochPending,
+		InventoryEpochCandidate: cfg.InventoryEpochCandidate, inventoryEpochGeneration: cfg.InventoryEpochGeneration}
 	if cfg.LastReconciledAt != nil {
 		g.at = cfg.LastReconciledAt.UTC()
 	}
@@ -171,13 +177,13 @@ func (s *Store) SetImageRecoveryBlock(ctx context.Context, reason string, guard 
 
 func (cfg imageConfig) snapshotStale(at time.Time) bool {
 	stamp := cfg.LastReconciledAt
-	return !cfg.Configured || stamp == nil || stamp.IsZero() || stamp.After(at) || at.Sub(*stamp) > 3*time.Minute
+	return !cfg.Configured || cfg.InventoryEpochPending || stamp == nil || stamp.IsZero() || stamp.After(at) || at.Sub(*stamp) > 3*time.Minute
 }
 
 // These fields describe local evidence for the UI only.
 func (b imageBinding) snapshotAvailable(source string, id int64, at time.Time) bool {
 	r := b.Remote
-	if b.State != "ready" || r.State != "ready" || r.Permanent || !b.currentActiveRemote(source, id) ||
+	if r.ProjectionStale || b.State != "ready" || r.State != "ready" || r.Permanent || !b.currentActiveRemote(source, id) ||
 		r.DispatchBlockReason != "" || (r.CooldownUntil != nil && r.CooldownUntil.After(at)) {
 		return false
 	}

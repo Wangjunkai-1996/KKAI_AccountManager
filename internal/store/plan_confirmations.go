@@ -514,7 +514,7 @@ func (s *Store) ClaimPlanConfirmationWithInspectionGate(ctx context.Context, aut
  AND i.state IN ('queued','retry_wait') AND (i.next_retry_at IS NULL OR i.next_retry_at<=?) AND b.state='active'
  AND (CASE WHEN b.request_key LIKE 'image-%' THEN ? AND `+imagePlanCurrent+`
  WHEN b.request_key LIKE 'inspection-%' THEN ? AND `+inspectionPlanCurrent+`
- ELSE (b.trigger='manual' OR ?) END) ORDER BY i.id LIMIT 1`, time.Now().UnixMilli(), imageCfg.Enabled && imageCfg.Configured && imagePausedReason(imageCfg) == "", autoEnabled && inspectionDispatchAllowed, autoEnabled).Scan(&work.ID, &work.AccountID, &work.SourceVersion, &work.AttemptID, &work.RetryCount, &work.WorkspaceEventID, &work.BatchID, &work.Trigger)
+ ELSE (b.trigger='manual' OR ?) END) ORDER BY i.id LIMIT 1`, time.Now().UnixMilli(), imageCfg.Enabled && imageCfg.Configured && !imageCfg.InventoryEpochPending && imagePausedReason(imageCfg) == "", autoEnabled && inspectionDispatchAllowed, autoEnabled).Scan(&work.ID, &work.AccountID, &work.SourceVersion, &work.AttemptID, &work.RetryCount, &work.WorkspaceEventID, &work.BatchID, &work.Trigger)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, tx.Commit()
 	}
@@ -561,7 +561,7 @@ func (s *Store) BeginPlanConfirmation(ctx context.Context, lease *AccountRecover
 		if err != nil {
 			return Attempt{}, err
 		}
-		if !cfg.Configured || !cfg.Enabled || imagePausedReason(cfg) != "" {
+		if !cfg.Configured || !cfg.Enabled || cfg.InventoryEpochPending || imagePausedReason(cfg) != "" {
 			return Attempt{}, ErrImagePaused
 		}
 	}

@@ -587,9 +587,18 @@ func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
 			makeCandidate := func(operation string, revision int64) *store.ImageRemoteAccount {
 				user, workspace, plan := "fixture-user", "fixture-workspace", "free"
 				recheck := time.Now().UTC().Add(time.Minute)
-				return &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: candidateID.Load(), OperationID: operation,
+				rowRevision, usageRevision := int64(1), int64(0)
+				return &store.ImageRemoteAccount{RowRevision: &rowRevision,
+					ImageUsageSnapshot: store.ImageUsageSnapshot{UsageRevision: &usageRevision}, SourceInstance: "auth-test", AccountID: candidateID.Load(), OperationID: operation,
 					AcceptedRevision: revision, ActiveRevision: revision, CredentialRevision: 1, State: "quota_wait", DesiredState: "active",
 					WebUserID: &user, WorkspaceID: &workspace, PlanType: &plan, DispatchBlockReason: "quota_unknown", QuotaRecheckNotBefore: &recheck}
+			}
+			respond := func(w http.ResponseWriter, fields map[string]any) {
+				fields["target_instance"] = "image-test"
+				fields["inventory_revision"] = imageSyncTestEpoch + ":1"
+				fields["snapshot_revision"] = "content"
+				fields["as_of"] = time.Now().UTC()
+				_ = json.NewEncoder(w).Encode(fields)
 			}
 			target := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPut {
@@ -598,7 +607,7 @@ func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
 					candidate.Store(makeCandidate(cmd.OperationID, cmd.Revision))
 				}
 				if r.Method == http.MethodPut || r.URL.Query().Has("account_id") {
-					_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: candidate.Load()})
+					respond(w, map[string]any{"row": candidate.Load()})
 					return
 				}
 				if r.URL.Query().Get("limit") != "25" || !wantPagination.Load() {
@@ -609,7 +618,7 @@ func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
 				cursor := r.URL.Query().Get("after_account_id")
 				if cursor == "0" {
 					row := candidate.Load()
-					_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{row}, "next_after_account_id": row.AccountID})
+					respond(w, map[string]any{"rows": []*store.ImageRemoteAccount{row}, "next_after_account_id": row.AccountID})
 					return
 				}
 				if cursor == fmt.Sprint(candidateID.Load()) {
@@ -619,7 +628,7 @@ func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
 					if failLastPage.Load() {
 						next = &row.AccountID
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "rows": []*store.ImageRemoteAccount{row}, "next_after_account_id": next})
+					respond(w, map[string]any{"rows": []*store.ImageRemoteAccount{row}, "next_after_account_id": next})
 					return
 				}
 				if !failLastPage.Load() {
@@ -628,6 +637,7 @@ func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			})
 			s, h, _ := newBatchLoginFixture(t, target)
+			establishImageSyncTestEpoch(t, s)
 			candidateID.Store(batchAdmit(t, h).AccountID)
 			s.executeLogin(claimBatchWork(t, s, "login"))
 			control := claimBatchWork(t, s, "control")
@@ -697,6 +707,8 @@ func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
 			checkPending()
 
 			blocked := secondReceipt
+			blockedRevision, blockedUsage := int64(2), int64(1)
+			blocked.RowRevision, blocked.UsageRevision = &blockedRevision, &blockedUsage
 			blocked.State, blocked.QuotaRemaining = "quota_wait", nil
 			blocked.DispatchBlockReason, blocked.QuotaCheckedAt = "quota_unknown", &checked
 			installed.Store(&blocked)
@@ -710,6 +722,8 @@ func TestImageDirectPendingQuotaDuringControlAndPagedSync(t *testing.T) {
 			checkPending()
 
 			failLastPage.Store(false)
+			restoredRevision, restoredUsage := int64(3), int64(2)
+			secondReceipt.RowRevision, secondReceipt.UsageRevision = &restoredRevision, &restoredUsage
 			installed.Store(&secondReceipt)
 			s.reconcile()
 			after, err = s.store.ImageSupplySettings(s.ctx)

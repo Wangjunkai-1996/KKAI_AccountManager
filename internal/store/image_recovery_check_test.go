@@ -3,10 +3,58 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
+
+// Measure only the local transactions, with no accounts, credentials or workers.
+// The final binding is deliberately missing from the observed set.
+func TestImageRecoveryS6CommitAssessment(t *testing.T) {
+	if os.Getenv("KKAI_RUN_S6_ASSESSMENT") != "1" {
+		t.Skip("opt-in synthetic SQLite assessment")
+	}
+	for _, count := range []int{1154, 2308} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			s, ctx, _ := directImageStore(t)
+			if err := s.RecordImageConflict(ctx, "reconcile_conflict", ErrImageConflict, NewImageConflictEvent()); err != nil {
+				t.Fatal(err)
+			}
+			_, err := s.db.ExecContext(ctx, `WITH RECURSIVE ids(id) AS (
+ SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id < ?
+)
+INSERT INTO image_bindings(source_instance,target_instance,auth_account_id,accepted_revision,remote_json,updated_at)
+SELECT 'auth','image',id,1,json_object('operation_id','synthetic-'||id),1 FROM ids`, count)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen := make(map[int64]string, count-1)
+			for i := 1; i < count; i++ {
+				seen[int64(i)] = "synthetic-" + strconv.Itoa(i)
+			}
+			guard, err := s.BeginImageSync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now().UTC()
+			start := time.Now()
+			if err := s.CompleteImageSupplySync(ctx, at, seen, "", guard); err != nil {
+				t.Fatal(err)
+			}
+			elapsed := time.Since(start)
+			cfg, err := s.imageSettings(ctx, s.db)
+			if err != nil || cfg.PausedReason != "reconcile_conflict" || cfg.RecoveryBlockReason != "evidence_incomplete" ||
+				cfg.LastReconciledAt == nil || !cfg.LastReconciledAt.Equal(at) ||
+				len(cfg.MissingReceipts) != 1 || !cfg.MissingReceipts[int64(count)] {
+				t.Fatalf("commit lost pause, timestamp or final coverage gap: %v", err)
+			}
+			t.Logf("bindings=%d missing=1 paused=true sync_commit_ms=%.3f", count, float64(elapsed)/float64(time.Millisecond))
+		})
+	}
+}
 
 func TestImageRecoveryCheckFences(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
@@ -23,7 +71,10 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 		{"workspace", "evidence_incomplete"}, {"accepted_revision", "evidence_incomplete"},
 		{"active_revision", "evidence_incomplete"}, {"credential_revision", "evidence_incomplete"},
 		{"permanent", "evidence_incomplete"}, {"terminal", "evidence_incomplete"},
-		{"audit_failure", ""},
+		{"stale_scan", "evidence_incomplete"}, {"new_pending", "snapshot_changed"},
+		{"remote_unavailable", "snapshot_unavailable"}, {"remote_changed", "snapshot_changed"},
+		{"remote_incomplete", "evidence_incomplete"}, {"remote_timeout", "check_timeout"},
+		{"audit_failure", ""}, {"settings_failure_after_audit", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, ctx, _ := directImageStore(t)
@@ -70,6 +121,9 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 					t.Fatal(err)
 				}
 				now := time.Now().UTC()
+				if tc.name == "stale_scan" {
+					now = now.Add(-4 * time.Minute)
+				}
 				if err = s.CompleteImageSupplySync(ctx, now, seen, "", g); err != nil {
 					t.Fatal(err)
 				}
@@ -89,6 +143,8 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			switch tc.name {
 			case "exact", "quota_wait_to_ready", "review_to_ready", "legacy_exact", "contradictory_history", "null_history":
 				r.State = "ready"
+			case "remote_unavailable", "remote_changed", "remote_incomplete", "remote_timeout":
+				r.State, block = "ready", tc.want
 			case "ready_to_review", "quota_wait_to_review":
 				r.State = "review_required"
 			case "review_to_quota_wait":
@@ -120,6 +176,14 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			case "audit_failure":
 				_, err = s.db.ExecContext(ctx, `CREATE TRIGGER reject_recovery_audit BEFORE INSERT ON store_meta
  WHEN NEW.key LIKE 'image_supply_recovery_v1:%' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END`)
+			case "settings_failure_after_audit":
+				// Fail only after the same transaction has inserted its recovery audit.
+				_, err = s.db.ExecContext(ctx, `CREATE TRIGGER reject_recovery_settings BEFORE INSERT ON store_meta
+ WHEN NEW.key='image_supply_settings_v1'
+ AND EXISTS(SELECT 1 FROM store_meta WHERE key LIKE 'image_supply_recovery_v1:%')
+ BEGIN SELECT RAISE(ABORT, 'settings unavailable'); END`)
+			case "new_pending":
+				_, err = s.db.ExecContext(ctx, "UPDATE image_tasks SET state='retry_wait' WHERE operation_id=?", r.OperationID)
 			case "changed":
 				_, err = s.db.ExecContext(ctx, "UPDATE image_bindings SET control_revision=control_revision+1")
 			case "conflict":
@@ -133,12 +197,29 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			before, err := s.ImageSupplySettings(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFailure := tc.name == "audit_failure" || tc.name == "settings_failure_after_audit"
 			remote := map[int64]ImageRemoteAccount{r.AccountID: r}
-			if err = s.FinishImageRecoveryCheck(ctx, check, remote, block); (err != nil) != (tc.name == "audit_failure") {
+			if err = s.FinishImageRecoveryCheck(ctx, check, remote, block); (err != nil) != writeFailure {
 				t.Fatalf("unexpected recovery error: %v", err)
 			}
+			if tc.name == "settings_failure_after_audit" && !strings.Contains(err.Error(), "settings unavailable") {
+				t.Fatalf("recovery failed before the injected settings save: %v", err)
+			}
 			cfg, err := s.ImageSupplySettings(ctx)
-			cleared := tc.want == "" && tc.name != "conflict" && tc.name != "audit_failure"
+			if writeFailure && !reflect.DeepEqual(cfg, before) {
+				t.Fatal("failed recovery changed persisted settings")
+			}
+			if strings.HasPrefix(tc.name, "remote_") {
+				before.RecoveryBlockReason = tc.want
+				if !reflect.DeepEqual(cfg, before) {
+					t.Fatal("blocked remote evidence changed settings beyond the diagnostic")
+				}
+			}
+			cleared := tc.want == "" && tc.name != "conflict" && !writeFailure
 			wantCount := count
 			if cleared {
 				wantCount = 0
@@ -183,6 +264,11 @@ func TestImageRecoveryCheckFences(t *testing.T) {
 			var audits int
 			if err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM store_meta WHERE key LIKE 'image_supply_recovery_v1:%'").Scan(&audits); err != nil || audits != wantAudits {
 				t.Fatalf("unexpected audit count %d: %v", audits, err)
+			}
+			if tc.name == "new_pending" {
+				if pending, err := s.InspectImageStorage(ctx); err != nil || !pending {
+					t.Fatalf("rejected recovery changed the new pending write: %v", err)
+				}
 			}
 			if tc.name == "later_scan" || tc.name == "conflict" {
 				if err = s.CompleteImageSupplySync(ctx, now.Add(time.Second), map[int64]string{}, block, &check.guard); !errors.Is(err, ErrImageStale) {

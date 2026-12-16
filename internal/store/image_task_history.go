@@ -150,10 +150,10 @@ func (s *Store) NextSupersededImageTask(ctx context.Context) (*ImageTask, error)
 	}
 	defer tx.Rollback()
 	cfg, err := s.imageSettings(ctx, tx)
-	if err != nil || !cfg.Configured {
+	if err != nil || !cfg.Configured || cfg.InventoryEpochPending {
 		return nil, err
 	}
-	var t ImageTask
+	t := ImageTask{InventoryEpoch: cfg.InventoryEpoch}
 	err = tx.QueryRowContext(ctx, `SELECT t.id,t.binding_id,b.auth_account_id,t.managed_revision,b.source_instance,
  b.target_instance,t.operation_id,t.desired_state,t.permanent FROM image_tasks t JOIN image_bindings b ON b.id=t.binding_id
  WHERE t.state='superseded_pending' AND t.sent=1 AND t.phase IN ('apply','verify')
@@ -166,7 +166,7 @@ func (s *Store) NextSupersededImageTask(ctx context.Context) (*ImageTask, error)
 	return &t, err
 }
 
-func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask, row *ImageRemoteAccount, next time.Time) error {
+func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask, row *ImageRemoteAccount, next time.Time, epoch ...string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -179,6 +179,16 @@ func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask
 	if !cfg.Configured || task.SourceInstance != cfg.Source || task.TargetInstance != cfg.Target {
 		return ErrImageStale
 	}
+	actualEpoch := responseEpoch(epoch)
+	if row != nil {
+		if len(epoch) > 0 && actualEpoch != row.InventoryEpoch {
+			return ErrImageInventoryProtocol
+		}
+		actualEpoch = row.InventoryEpoch
+	}
+	if err = cfg.checkInventoryResponse(actualEpoch, &task); err != nil {
+		return err
+	}
 	b, err := imageBindingFor(ctx, tx, cfg, task.AccountID)
 	if err != nil {
 		return err
@@ -186,14 +196,7 @@ func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask
 	if b.ID != task.BindingID {
 		return ErrImageStale
 	}
-	var created int64
-	err = tx.QueryRowContext(ctx, `SELECT created_at FROM image_tasks
- WHERE id=? AND binding_id=? AND operation_id=? AND managed_revision=? AND desired_state=? AND permanent=?
- AND sent=1 AND phase IN ('apply','verify') AND state='superseded_pending'`,
-		task.ID, task.BindingID, task.OperationID, task.ManagedRevision, task.DesiredState, task.Permanent).Scan(&created)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrImageStale
-	}
+	created, err := imageSupersededTaskCreated(ctx, tx, task)
 	if err != nil {
 		return err
 	}
@@ -204,6 +207,11 @@ func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask
 			row.ActiveRevision > row.AcceptedRevision || row.CredentialRevision < 0 {
 			return ErrImageInvalid
 		}
+		checked := *row
+		if err = checked.mergeInventoryRow(b.Remote); err != nil {
+			return err
+		}
+		row = &checked
 		if row.AcceptedRevision >= task.ManagedRevision {
 			// Require a known local sent operation, even when a higher revision
 			// only serves as evidence that an earlier write can no longer land.
@@ -245,6 +253,18 @@ func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask
 		return err
 	}
 	return tx.Commit()
+}
+
+func imageSupersededTaskCreated(ctx context.Context, tx *sql.Tx, task ImageTask) (int64, error) {
+	var created int64
+	err := tx.QueryRowContext(ctx, `SELECT created_at FROM image_tasks
+ WHERE id=? AND binding_id=? AND operation_id=? AND managed_revision=? AND desired_state=? AND permanent=?
+ AND sent=1 AND phase IN ('apply','verify') AND state='superseded_pending'`,
+		task.ID, task.BindingID, task.OperationID, task.ManagedRevision, task.DesiredState, task.Permanent).Scan(&created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrImageStale
+	}
+	return created, err
 }
 
 func imageResult(row ImageRemoteAccount, outcome string, reason *string, observedAt time.Time) imageOperationResult {

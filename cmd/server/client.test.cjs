@@ -1331,6 +1331,13 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     window.imageBatchHost.edit({account_id: 9002, email: 'second@example.test', operation_id: 'img-op', control_revision: 4}, imageTrigger, 'image');
     assert.equal(el('credentialsSave').textContent, '保存并继续生图');
     el('credentialsPassword').value = 'image replacement';
+    const beforeStaleSave = requests.length;
+    imageTrigger.imageActionAvailable = () => false;
+    await el('credentialsForm').emit('submit');
+    assert.equal(requests.length, beforeStaleSave);
+    assert.match(el('credentialsStatus').textContent, /状态已变化或暂不可核实/);
+    assert.equal(el('credentialsDialog').open, true);
+    delete imageTrigger.imageActionAvailable;
     await el('credentialsForm').emit('submit');
     assert.deepEqual(JSON.parse(requests.filter(item => item.url.endsWith('/credentials')).at(-1).options.body),
         {password: 'image replacement', continuation_target: 'image', expected_image_operation_id: 'img-op', expected_image_revision: 4});

@@ -155,7 +155,10 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 				s.pause()
 				return
 			}
-			enabled = settings.Enabled && settings.Configured && settings.PausedReason == ""
+			enabled = settings.Enabled && settings.Configured && settings.PausedReason == "" && !settings.InventoryEpochPending
+			if image := accountImageSupplyService; image != nil && image.store == s.store {
+				enabled = enabled && !image.loginAdmissionUnavailable()
+			}
 		} else {
 			var switchErr error
 			enabled, switchErr = s.autoEnabled(ctx)
@@ -223,7 +226,10 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 				s.pause()
 				return
 			}
-			enabled = settings.Enabled && settings.Configured && settings.PausedReason == ""
+			enabled = settings.Enabled && settings.Configured && settings.PausedReason == "" && !settings.InventoryEpochPending
+			if image := accountImageSupplyService; image != nil && image.store == s.store {
+				enabled = enabled && !image.loginAdmissionUnavailable()
+			}
 		} else {
 			var switchErr error
 			enabled, switchErr = s.autoEnabled(ctx)

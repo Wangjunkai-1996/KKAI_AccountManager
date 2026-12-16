@@ -4,11 +4,12 @@
     const names = ['Enabled', 'Settings', 'Notice', 'Retry', 'Progress', 'Search', 'ListNotice', 'Rows',
         'PageInfo', 'PageSize', 'Prev', 'Next', 'OverviewCount', 'FreeCoverage', 'RefreshStatus', 'Generated', 'GeneratedLabel', 'DirectoryTabs', 'EnabledState',
         'BoundTab', 'BoundLabel', 'BoundCount', 'UnboundTab', 'UnboundCount', 'Total', 'TotalValue', 'TotalLimit',
-        'Pending', 'ListBody', 'Sort', 'GeneratedSort', 'RecentSort'];
+        'Pending', 'ListBody', 'Sort', 'GeneratedSort', 'RecentSort', 'Statistics'];
     const ui = Object.fromEntries(names.map(name => [name, document.getElementById('imageSupply' + name)]));
     if (!ui.Rows) return;
     const quota = window.imageSupplyQuota;
     const entry = document.getElementById('openFreeAccounts');
+    const panel = document.getElementById('freePanel');
     const refreshButton = document.getElementById('freeRefresh');
     const base = '/api/image-supply/';
     const storageKey = 'auth-free-image-supply-pending';
@@ -59,7 +60,7 @@
         unexpected_receipt_state: '回执状态异常'
     };
     const recoveryReasons = {
-        cursor_invalid: '分页游标无效，本轮核对未完成', snapshot_unavailable: '无法确认各页属于同一份快照',
+        cursor_invalid: '分页游标无效，本轮核对未完成', snapshot_unavailable: '无法确认跨页期间关键数据未变，保留暂停',
         snapshot_changed: '核对期间快照已变化', evidence_incomplete: '核对所需的记录不完整',
         pending_write: '仍有写入结果待确认', check_timeout: '本轮自动核对超时'
     };
@@ -87,18 +88,20 @@
     };
     const validNumber = value => Number.isSafeInteger(value) && value >= 0;
     const own = (object, key) => Object.hasOwn(object, key);
-    const isOpen = () => location.hash === '#free-accounts' && !document.hidden;
+    const isOpen = () => location.hash === '#free-accounts' && !panel.hidden && !document.hidden;
     const formatDate = value => value && Number.isFinite(Date.parse(value))
         ? new Date(value).toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short'}) : '暂无记录';
     const diagnosticClock = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23'});
     const refreshClock = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', timeStyle: 'medium', hourCycle: 'h23'});
     const syncMaxAge = 180000;
-    const diagnosticTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? diagnosticClock.format(new Date(value)) : '';
+    const diagnosticTime = value => snapshotTime(value) ? diagnosticClock.format(new Date(value)) : '';
     let settings, settingsFresh = false, settingsSaving = false, settingsRead, listRead, listFresh = false;
-    let opening = false, sending = false, page = 1, pages = 1, timer, countdownTimer, searchTimer, lastHash = location.hash;
+    let opening = false, sending = false, page = 1, pages = 1, timer, countdownTimer, searchTimer;
+    let lastHash = location.hash, lastPanelHidden = panel.hidden;
+    let statisticsTimer, statisticsRead, lastStatistics, manualStatisticsRead;
     let pending = null;
     let overview = null, overviewStale, showUnbound = false, listSort = '';
-    let displayedRows = [], displayedUsageCurrent = false;
+    let displayedRows = [], displayedUsageCurrent = false, displayedSyncAge;
     let lastListRefresh = '', lastListAsOf = '', listEmpty = false, listSearch = '';
 
     function snapshot(row, action) {
@@ -109,17 +112,33 @@
     }
 
     const retryBlocked = task => task && own(task, 'stopped') && task.stopped !== false;
+    function currentRow(row) {
+        return listFresh && usageSnapshotCurrent() && (!row.image_supply || row.image_supply.stale === false);
+    }
+
     function canAct(row, action) {
         const supply = row.image_supply;
-        if (action === 'retry' && retryBlocked(supply?.current_task)) return false;
+        if (!listFresh || settingsSaving || settings?.inventory_epoch_pending) return false;
+        if (!['pause', 'remove'].includes(action) && (!currentRow(row) || retryBlocked(supply?.current_task))) return false;
         return (!supply || own(states, supply.state)) && Array.isArray(row.image_actions) && row.image_actions.includes(action) &&
-            (!supply?.stale || ['pause', 'remove'].includes(action)) && !!snapshot(row, action);
+            !!snapshot(row, action);
+    }
+
+    function pendingAllowed() {
+        const request = pending?.remaining[0];
+        if (!request || !listFresh || settingsSaving) return false;
+        const row = displayedRows.find(item => item.account_id === request.account_id);
+        if (!row) return false;
+        if (canAct(row, request.action)) return true;
+        // The server can only return the original receipt or a conflict once the revision has advanced.
+        return pending.uncertain && currentRow(row) && validNumber(row.image_supply?.revision) &&
+            row.image_supply.revision > request.expected_revision;
     }
 
     function credentialRepairSource(row) {
         const supply = row.image_supply;
         const task = supply?.current_task;
-        if (!window.imageBatchHost || !own(states, supply?.state) || supply.stale || retryBlocked(task) ||
+        if (!window.imageBatchHost || !own(states, supply?.state) || supply.stale !== false || retryBlocked(task) ||
             task?.required_action !== 'edit_credentials' || task.state !== 'review_required' ||
             !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(task.operation_id || '') ||
             !validNumber(row.account_id) || row.account_id === 0 || !validNumber(supply.revision)) return null;
@@ -175,86 +194,119 @@
         return label + reason + '。当前供应状态见账号列表。';
     }
 
+    const refreshBusy = () => Boolean(settingsRead || listRead || searchTimer || settingsSaving || manualStatisticsRead);
+
     function showRefreshStatus() {
-        const busy = Boolean(settingsRead || listRead || searchTimer || settingsSaving);
-        refreshButton.disabled = busy;
+        const busy = refreshBusy();
+        refreshButton.setAttribute('aria-disabled', String(busy));
+        refreshButton.setAttribute('aria-busy', String(busy));
         let message = '';
         if (isOpen()) {
             if (settingsSaving) message = '供应设置待确认…';
             else if (busy) message = '刷新中…';
             else if (!listFresh && !settingsFresh) message = '账号清单和供应设置刷新失败，请重试。';
             else if (!listFresh) message = '账号清单刷新失败，请重试。';
-            else message = '清单读取于 ' + lastListRefresh + (settingsFresh ? '' : ' · 供应设置刷新失败，请重试。');
+            else message = '本页读取于 ' + lastListRefresh + (settingsFresh ? '' : ' · 供应设置刷新失败，请重试。');
         }
         if (ui.RefreshStatus.textContent !== message) ui.RefreshStatus.textContent = message;
     }
 
     function controls() {
         showRefreshStatus();
-        ui.Enabled.checked = settings?.enabled === true;
+        ui.Enabled.checked = settingsFresh && settings?.enabled === true;
+        ui.Enabled.indeterminate = !settingsFresh;
         ui.Enabled.disabled = settingsSaving || !settingsFresh || !settings || (!settings.configured && !settings.enabled);
         const paused = settings?.worker_paused || settings?.paused_reason;
-        const running = settings?.enabled === true && !paused && syncCurrent();
+        const running = settings?.enabled === true && !paused && usageSnapshotCurrent();
         ui.Enabled.dataset.running = String(running);
-        ui.EnabledState.textContent = !settingsFresh ? '待核对' : !settings.enabled ? '已关闭'
-            : paused ? '已暂停' : running ? '已开启' : '待同步';
+        ui.EnabledState.textContent = !settingsFresh ? '设置待确认' : settings.enabled ? '已开启' : '已关闭';
         ui.Retry.hidden = !pending;
-        ui.Retry.disabled = sending;
+        ui.Retry.disabled = sending || !pendingAllowed();
+        ui.Retry.title = pending && !sending && ui.Retry.disabled
+            ? '请核对账号 ' + pending.remaining[0].account_id + ' 的最新清单后再试。' : '';
         ui.Retry.textContent = pending?.uncertain ? '重试原提交' : '继续提交剩余账号';
         ui.Prev.disabled = !listFresh || page <= 1;
         ui.Next.disabled = !listFresh || page >= pages;
         for (const button of document.querySelectorAll('[data-image-supply-action]')) button.disabled = !button.imageActionAvailable();
     }
 
+    function syncAge() {
+        const value = settings?.last_reconciled_at;
+        if (value == null) return 'missing';
+        if (!snapshotTime(value)) return 'invalid';
+        const age = Date.now() - Date.parse(value);
+        if (age < 0) return 'invalid';
+        return age > syncMaxAge ? 'expired' : 'current';
+    }
+
     function syncCurrent() {
-        const age = Date.now() - Date.parse(settings?.last_reconciled_at);
-        return settingsFresh && settings?.configured === true && !settings.worker_paused && !settings.sync_error &&
-            typeof settings.last_reconciled_at === 'string' && age >= 0 && age <= syncMaxAge;
+        return settingsFresh && settings.configured && !settings.worker_paused && !settings.inventory_epoch_pending &&
+            !settings.sync_error && syncAge() === 'current';
     }
 
     function listPredatesSync(asOf) {
-        return Date.parse(asOf) < Date.parse(settings.last_reconciled_at);
+        return snapshotTime(asOf) < snapshotTime(settings.last_reconciled_at);
     }
 
     function usageSnapshotCurrent() {
-        return Boolean((listFresh || listRead) && overviewStale !== true && lastListAsOf && syncCurrent() && !listPredatesSync(lastListAsOf));
+        // A refresh may preserve a valid view, but a settings response alone cannot revive it.
+        return Boolean((listFresh || (listRead && displayedUsageCurrent)) && overviewStale !== true &&
+            lastListAsOf && syncCurrent() && !listPredatesSync(lastListAsOf));
     }
 
     function showSettings() {
         const labels = [];
-        if (!settings) labels.push('生图供应设置暂不可用');
-        else {
+        displayedSyncAge = syncAge();
+        const syncAt = displayedSyncAge === 'invalid' ? '' : diagnosticTime(settings?.last_reconciled_at);
+        if (!settingsFresh) {
+            labels.push('运行状态未知');
+            if (syncAt) labels.push('上次记录的完整同步 · ' + syncAt + '（北京时间）');
+        } else {
             if (!settings.configured) labels.push('生图服务尚未配置');
-            if (settings.paused_reason) labels.push((own(reasons, settings.paused_reason) && reasons[settings.paused_reason]) || '自动生图接入暂停，等待核对');
-            if (['reconcile_conflict', 'target_state_regressed'].includes(settings.paused_reason)) {
+            const integrityPause = ['reconcile_conflict', 'target_state_regressed'].includes(settings.paused_reason);
+            if (integrityPause) {
+                labels.push(reasons[settings.paused_reason] + (settings.worker_paused ? '' : '，系统自动核对'));
                 const pausedAt = diagnosticTime(settings.paused_at);
                 if (pausedAt) labels.push('暂停于 ' + pausedAt + '（北京时间）');
                 if (own(conflictReasons, settings.conflict_reason)) labels.push('最近冲突 · ' + conflictReasons[settings.conflict_reason]);
                 if (validNumber(settings.conflict_count) && settings.conflict_count > 0) labels.push('本次暂停期间冲突事件 ' + settings.conflict_count + ' 次');
                 if (own(recoveryReasons, settings.recovery_block_reason)) labels.push('恢复核对 · ' + recoveryReasons[settings.recovery_block_reason]);
-            }
-            const syncAt = diagnosticTime(settings.last_reconciled_at);
-            labels.push('生图服务最近完整同步 · ' + (syncAt || '尚未完成同步'));
+            } else if (settings.paused_reason) {
+                labels.push('自动接入已暂停' + (own(reasons, settings.paused_reason) ? ' · ' + reasons[settings.paused_reason] : ''));
+            } else if (!settings.worker_paused) labels.push('接入和后台同步均未报告暂停');
             if (settings.worker_paused) labels.push('后台同步已暂停');
-            else if (settings.sync_error === 'snapshot_incomplete') labels.push('同步快照不完整');
-            else if (settings.sync_error) labels.push(settings.sync_error === 'deadline_exceeded' ? '同步超时，将自动重试' : '同步未完成，将自动重试');
-            else if (syncAt && Date.now() - Date.parse(settings.last_reconciled_at) > syncMaxAge) labels.push('供应状态可能过期');
+            if (displayedSyncAge === 'invalid') labels.push('最近完整同步时间无效');
+            else labels.push('生图服务最近完整同步 · ' + (syncAt ? syncAt + '（北京时间）' : '尚未完成同步'));
+            if (settings.inventory_epoch_pending) labels.push('号池更新待同步，仅显示上次记录');
+            else if (settings.sync_error === 'snapshot_incomplete') {
+                if (displayedSyncAge !== 'missing') labels.push('同步快照不完整');
+            } else if (settings.sync_error) labels.push(settings.sync_error === 'deadline_exceeded' ? '同步超时' : '同步未完成');
+            if (displayedSyncAge === 'expired') labels.push('数据已过期');
         }
-        if (!settingsFresh && settings) labels.push('设置可能过期');
         ui.Settings.textContent = labels.join(' · ');
-        if (listFresh) showListNotice();
+        if (listFresh || (listRead && lastListAsOf)) showListNotice();
         if (overview) drawOverview(overview);
         if (displayedUsageCurrent !== usageSnapshotCurrent()) renderRows(displayedRows);
         else controls();
     }
 
     function settingsValid(data) {
-        return typeof data?.enabled === 'boolean' && typeof data.configured === 'boolean' && validNumber(data.revision);
+        return typeof data?.enabled === 'boolean' && typeof data.configured === 'boolean' && validNumber(data.revision) &&
+            (!own(data, 'worker_paused') || typeof data.worker_paused === 'boolean') &&
+            (!own(data, 'inventory_epoch_pending') || typeof data.inventory_epoch_pending === 'boolean') &&
+            (!own(data, 'sync_error') || typeof data.sync_error === 'string') &&
+            (data.paused_reason == null || typeof data.paused_reason === 'string');
     }
 
     function fetchJSON(path, options = {}) {
         return window.adminFetch(base + path, {cache: 'no-store', signal: AbortSignal.timeout(15000), ...options,
             headers: {Accept: 'application/json', ...options.headers}});
+    }
+
+    function readDeadline(read) {
+        const deadline = setTimeout(() => read.abort(), 15000);
+        read.signal.addEventListener('abort', () => clearTimeout(deadline), {once: true});
+        return deadline;
     }
 
     async function loadSettings() {
@@ -263,7 +315,7 @@
         const read = new AbortController();
         settingsRead = read;
         showRefreshStatus();
-        const deadline = setTimeout(() => read.abort(), 15000);
+        const deadline = readDeadline(read);
         try {
             const response = await fetchJSON('settings', {signal: read.signal});
             if (!response.ok) throw Error();
@@ -293,9 +345,10 @@
         const before = settings;
         if (!before || !settingsFresh || settingsSaving || enabled === before.enabled) return showSettings();
         settingsSaving = true;
-        controls();
         settingsRead?.abort();
-        settingsRead = null;
+        listRead?.abort();
+        settingsRead = listRead = null;
+        controls();
         const title = enabled ? '启用自动供应' : '关闭自动供应';
         try {
             if (!await confirmAction({title, confirmLabel: title, message: enabled
@@ -304,6 +357,7 @@
             const response = await fetchJSON('settings', {method: 'PUT', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({enabled, expected_revision: before.revision})});
             if (response.status === 409) {
+                settingsFresh = false;
                 ui.Notice.textContent = '设置已更新，请核对当前设置。';
                 return;
             }
@@ -312,12 +366,13 @@
             settings = data;
             ui.Notice.textContent = '自动供应设置已保存。';
         } catch (_) {
+            settingsFresh = false;
             ui.Notice.textContent = '设置结果待核对，正在重新读取当前状态。';
         } finally {
             settingsSaving = false;
+            refresh();
             showSettings();
             ui.Enabled.focus({preventScroll: true});
-            await loadSettings();
         }
     }
 
@@ -402,7 +457,7 @@
         if (ui.GeneratedLabel) ui.GeneratedLabel.textContent = current || !data ? '已生成图片 · 有记录以来'
             : !listFresh ? '累计出图 · 上次清单' : '累计出图 · 已记录';
         ui.Total.dataset.stale = String(!current);
-        ui.TotalValue.textContent = !data ? '—' : !current ? '待同步' : data.quota_unknown
+        ui.TotalValue.textContent = !data ? '—' : !current ? '暂不可用' : data.quota_unknown
             ? (data.ready === data.quota_unknown ? '未知' : data.quota_remaining + '（已知）') : data.quota_remaining;
         ui.TotalLimit.textContent = current && validNumber(data?.quota_total) && data.quota_total_unknown === 0
             ? '/ ' + data.quota_total : '';
@@ -469,7 +524,7 @@
         return actionMessages.retry;
     }
 
-    function taskDetails(supply) {
+    function taskDetails(supply, stale) {
         const lines = [];
         const task = supply.current_task;
         const trigger = task?.reauthorization && task.trigger;
@@ -488,16 +543,19 @@
         }
         if (['review_required', 'reauth_required', 'retry_wait', 'paused', 'removed', 'removing'].includes(supply.state)) {
             const loginStopped = task?.phase === 'login' && task?.attempts > 0 && ['review_required', 'retry_wait'].includes(task.state);
-            const label = loginStopped ? '当前网页登录问题' : '当前状态原因';
+            const label = stale ? '上次状态原因' : loginStopped ? '当前网页登录问题' : '当前状态原因';
             lines.push(label + ' · ' + reasonText(supply.reason));
         } else if ((supply.state === 'ready' || supply.state === 'quota_wait') && supply.quota_observation_code && own(reasons, supply.quota_observation_code)) {
             lines.push('最近额度观察 · ' + reasonText(supply.quota_observation_code));
         } else if (supply.state === 'quota_wait' && !supply.dispatch_block_reason && own(reasons, supply.reason)) {
-            lines.push('当前状态原因 · ' + reasonText(supply.reason));
+            lines.push((stale ? '上次状态原因 · ' : '当前状态原因 · ') + reasonText(supply.reason));
         }
         if (retryBlocked(task)) {
             const when = diagnosticTime(task.updated_at);
             lines.push(task.stopped === true ? '已自动结束' + (when ? ' · 任务更新于 ' + when : '') : '结果未知');
+        } else if (stale) {
+            const next = diagnosticTime(task ? task.next_retry_at : supply.next_retry_at);
+            if (next && !task?.blocked_by_settings) lines.push('上次重试计划 · ' + next);
         } else if (task?.blocked_by_settings) {
             lines.push('任务受生图供应设置限制，恢复后继续。');
         } else if (task?.state === 'review_required') {
@@ -512,32 +570,44 @@
         return lines.map(detail);
     }
 
-    function accountContent(row, format, readable, status, canDispatch, state) {
+    function checkPlan(supply, stale) {
+        const earliest = snapshotTime(supply.quota_recheck_not_before);
+        const planned = !supply.current_task && supply.state === 'quota_wait' && snapshotTime(supply.next_check_at);
+        const asOf = snapshotTime(lastListAsOf);
+        if (planned && (!earliest || planned >= earliest) && (stale || planned > asOf)) {
+            return (stale ? '上次检查计划 · ' : '计划检查 · ') + diagnosticTime(supply.next_check_at);
+        }
+        if (earliest && (stale || earliest > asOf)) {
+            const when = diagnosticTime(supply.quota_recheck_not_before);
+            return stale ? '上次计划最早复核 · ' + when : '最早可复核 · ' + when + ' · 排队时可能推后';
+        }
+        return planned || earliest ? '已到复查时间' : '';
+    }
+
+    function accountContent(row, readable, status, canDispatch, state, stale) {
         const children = [detail('生图供应 · ' + status)];
         const supply = row.image_supply;
         if (supply) {
-            if (state !== states.ready && state !== status) children.push(detail('供应状态 · ' + state));
+            if (state !== states.ready && state !== status) children.push(detail((stale ? '上次供应状态 · ' : '供应状态 · ') + state));
             if (supply.enrollment_source === 'direct_image') {
                 children.push(detail('生图直登' + ((row.source_version ?? row.credential_version) === 0 ? ' · 尚未进行 Codex 登录' : '')));
             } else if (supply.enrollment_source === 'auth_free') children.push(detail('普通 Free 供应'));
             const balance = validNumber(supply.quota_remaining) ? String(supply.quota_remaining) : '未知';
             const cooldown = supply.dispatch_block_reason === 'image_poll_cooldown';
-            const quotaLabel = cooldown && supply.quota_remaining > 0 ? '最近核验余额'
+            const quotaLabel = stale ? '额度上次记录' : cooldown && supply.quota_remaining > 0 ? '最近核验余额'
                 : !canDispatch && supply.quota_remaining > 0 ? '上次余额' : '剩余额度';
-            const reset = displayedUsageCurrent && quota.estimatedReset?.(supply);
-            children.push(detail(quotaLabel + ' ' + balance + (reset ? ' · 预计重置 ' + format(reset) : '')));
+            const reset = !stale && quota.estimatedReset?.(supply);
+            children.push(detail(stale && !quota.hasQuotaRecord(supply) ? '额度暂无记录'
+                : quotaLabel + ' ' + balance + (reset ? ' · 预计重置 ' + formatDate(reset) : '')));
             if (canDispatch && supply.quota_mode === 'unreported') children.push(detail(unreportedLabel));
-            children.push(detail('额度最近核验 · ' + (diagnosticTime(supply.quota_checked_at) || '时间未知')));
+            children.push(detail('该账号额度最近核验 · ' + (diagnosticTime(supply.quota_checked_at) || '时间未知')));
             const cooldownUntil = diagnosticTime(supply.cooldown_until);
-            if (cooldownUntil) children.push(detail('冷却至 · ' + cooldownUntil));
-            else if (cooldown) children.push(detail('冷却结束时间待确认'));
-            const recheck = diagnosticTime(supply.quota_recheck_not_before);
-            const planned = diagnosticTime(supply.next_check_at);
-            if (recheck) children.push(detail('最早可复核 · ' + recheck + ' · 排队时可能推后'));
-            else if (!supply.current_task && supply.state === 'quota_wait' && planned) children.push(detail('计划检查 · ' + planned));
-            children.push(detail('最近生图检查 ' + format(supply.checked_at) +
-                (supply.stale ? ' · 状态可能过期 · 上次更新 ' + format(supply.updated_at) : '')));
-            children.push(...taskDetails(supply));
+            if (cooldownUntil) children.push(detail((stale ? '上次冷却记录至 · ' : '冷却至 · ') + cooldownUntil));
+            else if (cooldown && !stale) children.push(detail('冷却结束时间待确认'));
+            const plan = checkPlan(supply, stale);
+            if (plan) children.push(detail(plan));
+            children.push(detail('最近生图检查 · ' + (diagnosticTime(supply.checked_at) || '时间未知')));
+            children.push(...taskDetails(supply, stale));
         }
         const actions = Object.keys(actionMessages).filter(action => Array.isArray(row.image_actions) && row.image_actions.includes(action) &&
             !(action === 'retry' && retryBlocked(supply?.current_task)));
@@ -553,12 +623,13 @@
             const message = action === 'retry' ? retryDescription(supply) : actionMessages[action];
             if (action === 'retry') button.title = message;
             button.dataset.imageSupplyAction = action;
-            button.imageActionAvailable = () => isOpen() && readable() && canAct(row, action) && !opening && !sending && !pending;
+            const allowed = () => isOpen() && readable() && canAct(row, action) && !sending && !pending;
+            button.imageActionAvailable = () => !opening && allowed();
             button.disabled = !button.imageActionAvailable();
             button.addEventListener('click', () => {
                 if (!button.imageActionAvailable()) return;
                 return prepare([snapshot(row, action)], {title: actionLabels[action], confirmLabel: actionLabels[action],
-                    message: `账号 ${row.account_id}。` + message, danger: action === 'remove'}, button);
+                    message: `账号 ${row.account_id}。` + message, danger: action === 'remove'}, button, allowed);
             });
             toolbar.append(button);
         }
@@ -566,7 +637,8 @@
             const button = element('button', 'btn-secondary', '更新登录资料');
             button.type = 'button';
             button.dataset.imageSupplyAction = 'credentials';
-            button.imageActionAvailable = () => isOpen() && readable() && !opening && !sending && !pending;
+            button.imageActionAvailable = () => isOpen() && readable() && currentRow(row) && !settingsSaving &&
+                !retryBlocked(supply.current_task) && !opening && !sending && !pending;
             button.disabled = !button.imageActionAvailable();
             button.addEventListener('click', () => {
                 if (button.imageActionAvailable()) window.imageBatchHost.edit(repair, button, 'image');
@@ -585,9 +657,10 @@
             const state = statusLabel(row);
             const usageStale = !displayedUsageCurrent || row.image_supply?.stale !== false;
             const canDispatch = !usageStale && state === states.ready;
-            const status = usageStale ? '待同步' : canDispatch ? states.ready : '暂不可调度';
+            const status = usageStale ? (quota.hasQuotaRecord(row.image_supply) ? '上次记录' : '暂无记录')
+                : canDispatch ? states.ready : '暂不可调度';
             return quota.renderRow(row, {
-                details: accountContent(row, formatDate, () => listFresh && displayedRows === rows, status, canDispatch, state),
+                details: accountContent(row, () => displayedRows === rows, status, canDispatch, state, usageStale),
                 status, canDispatch, usageStale
             });
         });
@@ -599,37 +672,63 @@
     function showListNotice() {
         let empty = '';
         if (listEmpty) {
-            if (settings?.configured === false) empty = '生图服务尚未配置。';
+            if (settingsFresh && !settings.configured) empty = '生图服务尚未配置。';
             else empty = listSearch ? '没有符合条件的账号。' : '暂无供应账号。';
         }
         const older = syncCurrent() && listPredatesSync(lastListAsOf);
-        ui.ListNotice.textContent = empty + '清单更新时间 ' + formatDate(lastListAsOf) +
-            (older ? ' · 早于最近完整同步，等待刷新' : '');
+        let note = '';
+        if (older) note = listFresh ? ' · 早于最近完整同步，等待刷新' : ' · 早于最近完整同步，刷新中';
+        else if (!usageSnapshotCurrent()) note = ' · 全池数据暂不可核实，仅显示上次记录';
+        else if (overviewStale !== false) note = ' · 全池汇总暂不可用';
+        ui.ListNotice.textContent = empty + '清单数据读取于 ' + formatDate(lastListAsOf) + note;
     }
 
-    async function loadList({settingsReady, retryOlder = false} = {}) {
+    // While settings are pending, only withdraw conclusions. Never add availability from half a refresh.
+    function withdrawStaleUsage(data) {
+        if (!displayedUsageCurrent) return;
+        if (data.overview_stale === true || (syncCurrent() && listPredatesSync(data.as_of))) {
+            overviewStale = true;
+            showSettings();
+            return;
+        }
+        const stale = new Set(data.rows.filter(row => row.image_supply?.stale !== false).map(row => row.account_id));
+        const affected = displayedRows.some(row => row.image_supply?.stale === false && stale.has(row.account_id));
+        if (affected || data.overview_stale !== false) {
+            // The previous total may include withdrawn rows. Only the server can supply the new total.
+            overviewStale = undefined;
+            drawOverview(overview);
+            if (affected) renderRows(displayedRows.map(row => stale.has(row.account_id) && row.image_supply
+                ? {...row, image_supply: {...row.image_supply, stale: true}} : row));
+        }
+    }
+
+    async function loadList({settingsReady, retryOlder = true} = {}) {
         clearTimeout(searchTimer);
         searchTimer = null;
         listRead?.abort();
-        if (!isOpen()) return;
+        if (!isOpen() || settingsSaving) return;
+        settingsReady ??= loadSettings();
         const read = new AbortController();
         listRead = read;
         listFresh = false;
         controls();
-        const deadline = setTimeout(() => read.abort(), 15000);
+        const deadline = readDeadline(read);
         const query = new URLSearchParams({view: 'bindings', page: String(page), page_size: ui.PageSize.value, q: ui.Search.value.trim()});
         if (listSort) query.set('sort', listSort);
         try {
             const response = await fetchJSON('accounts?' + query, {signal: read.signal});
             if (!response.ok) throw Error();
             const data = await response.json();
-            if (settingsReady) await settingsReady;
             if (listRead !== read || !isOpen()) return;
             if (read.signal.aborted) throw read.signal.reason;
             if (!validNumber(data?.total) || !validNumber(data.overview?.bindings) || !validNumber(data.overview?.ready) ||
-                typeof data.as_of !== 'string' || !Number.isFinite(Date.parse(data.as_of)) ||
+                !snapshotTime(data.as_of) ||
                 !Array.isArray(data.rows) ||
                 !data.rows.every(row => validNumber(row?.account_id) && row.account_id > 0)) throw Error();
+            if (settingsRead) withdrawStaleUsage(data);
+            await settingsReady;
+            if (listRead !== read || !isOpen()) return;
+            if (read.signal.aborted) throw read.signal.reason;
             pages = Math.max(1, Math.ceil(data.total / Number(ui.PageSize.value)));
             if (page > pages) {
                 page = pages;
@@ -637,9 +736,8 @@
             }
             if (retryOlder && syncCurrent() && listPredatesSync(data.as_of)) {
                 overviewStale = true;
-                if (overview) drawOverview(overview);
-                if (displayedUsageCurrent) renderRows(displayedRows);
-                return loadList({settingsReady});
+                showSettings();
+                return loadList({settingsReady, retryOlder: false});
             }
             overviewStale = data.overview_stale;
             lastListRefresh = refreshClock.format(new Date());
@@ -655,7 +753,7 @@
             if (listRead === read && isOpen()) {
                 listFresh = false;
                 ui.ListNotice.textContent = '清单读取失败，请刷新后重试。' +
-                    (lastListRefresh ? '已显示清单可能过期 · 清单更新时间 ' + formatDate(lastListAsOf) : '');
+                    (lastListRefresh ? '额度刷新失败，保留上次记录 · 清单数据读取于 ' + formatDate(lastListAsOf) : '');
                 controls();
             }
         } finally {
@@ -673,13 +771,13 @@
     }
 
     async function sendPending() {
-        if (!pending || sending || !isOpen()) return;
+        if (sending || !isOpen() || !pendingAllowed()) return;
         const batch = pending;
         sending = true;
         controls();
         let receiptNotice = '';
         try {
-            while (batch.remaining.length && isOpen()) {
+            while (batch.remaining.length && isOpen() && pendingAllowed()) {
                 const request = batch.remaining[0];
                 batch.uncertain = true;
                 persist();
@@ -715,7 +813,7 @@
         }
     }
 
-    async function prepare(snapshots, confirmation, trigger) {
+    async function prepare(snapshots, confirmation, trigger, allowed) {
         if (opening || sending || pending || !isOpen() || !snapshots.length) return;
         opening = true;
         controls();
@@ -723,6 +821,10 @@
         try {
             accepted = await confirmAction(confirmation);
             if (!accepted) return;
+            if (!allowed()) {
+                ui.Notice.textContent = '清单已更新或状态暂不可核实，未提交操作。请刷新后重新选择。';
+                return;
+            }
             pending = {remaining: snapshots.map(request => ({...request, request_key: crypto.randomUUID()})),
                 accepted: 0, conflicts: 0, rejected: 0, uncertain: false};
             ui.Notice.textContent = '';
@@ -738,40 +840,109 @@
 
     function resetList(delay = 0) {
         listRead?.abort();
-        listRead = null;
+        settingsRead?.abort();
+        listRead = settingsRead = null;
         listFresh = false;
         page = 1;
         clearTimeout(searchTimer);
-        searchTimer = setTimeout(loadList, delay);
+        searchTimer = isOpen() ? setTimeout(loadList, delay) : null;
         controls();
     }
 
-    function refresh() {
+    // Ledger totals are descriptive only. Never feed them to drawOverview or currentRow.
+    function showStatistics(failed) {
+        if (!lastStatistics) {
+            const message = '图服统计暂不可用，稍后重试';
+            if (ui.Statistics.textContent !== message) ui.Statistics.textContent = message;
+            return;
+        }
+        const {as_of, accounts, recorded_quota, unknown_quota} = lastStatistics;
+        let quotaText = '暂无账面额度记录';
+        if (accounts && accounts === unknown_quota) quotaText = '额度均未知';
+        else if (accounts) quotaText = '已记录余额合计 ' + recorded_quota +
+            (unknown_quota ? ' · 另有 ' + unknown_quota + ' 个账号额度未知' : '');
+        const note = failed ? '图服统计刷新失败，保留上次记录 · ' : '图服账面统计 · ';
+        const label = note + '非移除账号 ' + accounts + ' 个 · ' + quotaText + ' · 统计读取于北京时间 ';
+        const timestamp = diagnosticTime(as_of);
+        if (ui.Statistics.textContent === label + timestamp) {
+            const time = ui.Statistics.lastElementChild;
+            if (time.dateTime !== as_of) time.dateTime = as_of;
+            return;
+        }
+        const time = document.createElement('time');
+        time.dateTime = as_of;
+        time.textContent = timestamp;
+        ui.Statistics.replaceChildren(document.createTextNode(label), time);
+    }
+
+    async function loadStatistics() {
+        if (!isOpen() || !ui.Statistics || statisticsRead) return;
+        clearTimeout(statisticsTimer);
+        statisticsTimer = null;
+        const read = new AbortController();
+        statisticsRead = read;
+        let delay = 30000;
+        const deadline = readDeadline(read);
+        try {
+            const response = await fetchJSON('statistics', {signal: read.signal});
+            if (!response.ok) throw Error();
+            const {snapshot, refresh_failed, refresh_after_ms} = await response.json();
+            if (statisticsRead !== read || !isOpen()) return;
+            if (read.signal.aborted) throw read.signal.reason;
+            if (validNumber(refresh_after_ms)) delay = Math.min(3600000, Math.max(1000, refresh_after_ms));
+            const {as_of, accounts, recorded_quota, unknown_quota} = snapshot || {};
+            if (refresh_failed !== false || !snapshotTime(as_of) || ![accounts, recorded_quota, unknown_quota].every(validNumber) ||
+                unknown_quota > accounts || (accounts === unknown_quota && recorded_quota !== 0)) throw Error();
+            lastStatistics = snapshot;
+            showStatistics(false);
+        } catch {
+            if (statisticsRead === read && isOpen()) showStatistics(true);
+        } finally {
+            clearTimeout(deadline);
+            if (statisticsRead === read) {
+                statisticsRead = null;
+                if (manualStatisticsRead === read) {
+                    manualStatisticsRead = null;
+                    showRefreshStatus();
+                }
+                if (isOpen()) statisticsTimer = setTimeout(loadStatistics, delay);
+            }
+        }
+    }
+
+    function refresh(event) {
+        if (event?.type === 'click' && refreshBusy()) return;
         clearTimeout(timer);
         clearInterval(countdownTimer);
         if (!isOpen()) {
+            clearTimeout(statisticsTimer);
+            statisticsTimer = null;
+            statisticsRead?.abort();
+            statisticsRead = manualStatisticsRead = null;
             clearTimeout(searchTimer);
             searchTimer = null;
             listRead?.abort();
             settingsRead?.abort();
             listRead = settingsRead = null;
             listFresh = settingsFresh = false;
-            controls();
+            showSettings();
             return;
         }
-        const settingsReady = loadSettings();
         quota.updateCountdowns(ui.Rows);
         countdownTimer = setInterval(() => {
-            if (displayedUsageCurrent && !syncCurrent()) showSettings();
+            if (displayedSyncAge !== syncAge()) showSettings();
             quota.updateCountdowns(ui.Rows);
         }, 1000);
-        void loadList({settingsReady, retryOlder: true});
+        if (!statisticsTimer || event?.type === 'click') void loadStatistics();
+        if (event?.type === 'click') manualStatisticsRead = statisticsRead;
+        void loadList();
         timer = setTimeout(refresh, 60000);
     }
 
     function navigate() {
-        if (location.hash === lastHash) return;
+        if (location.hash === lastHash && panel.hidden === lastPanelHidden) return;
         lastHash = location.hash;
+        lastPanelHidden = panel.hidden;
         if (isOpen()) document.getElementById('freeTitle').focus();
         refresh();
     }

@@ -73,16 +73,69 @@ test('blocked rows show the prior balance while no unspent slot is presented as 
     }
 });
 
-test('recent usage keeps the recorded timestamp and marks the display when synchronization is pending', () => {
+test('stale balances distinguish recorded values from missing evidence without presenting available quota', () => {
+    const checkedAt = '2026-11-29T11:55:00Z';
+    const cases = [
+        [{quota_remaining: 3}, '上次记录3', true],
+        [{quota_remaining: 0}, '上次记录0', true],
+        [{quota_remaining: null, quota_checked_at: checkedAt}, '上次记录未知', true],
+        [{quota_remaining: null, quota_mode: 'unreported'}, '上次记录未知', true],
+        [{}, '额度暂无记录', false],
+        [{quota_remaining: null}, '额度暂无记录', false],
+        [{quota_remaining: null, checked_at: checkedAt, updated_at: checkedAt}, '额度暂无记录', false],
+        [{quota_remaining: null, quota_checked_at: 'invalid'}, '额度暂无记录', false],
+        [{quota_remaining: -1}, '额度暂无记录', false],
+        [{quota_remaining: '3'}, '额度暂无记录', false]
+    ];
+    for (const quota_total of [null, 5]) {
+        for (const [fields, label, recorded] of cases) {
+            const supply = {quota_total, quota_reset_at: reset, ...fields};
+            const row = window.imageSupplyQuota.renderRow({account_id: 5, image_supply: supply},
+                {usageStale: true, canDispatch: true, status: '上次记录'});
+            assert.equal(window.imageSupplyQuota.hasQuotaRecord(supply), recorded);
+            assert.equal(row.byClass('qs-meter-top')[0].text, label + (quota_total === null ? '总额待确认' : '/ 5'));
+            assert.equal(row.byClass('qs-open').length, 0);
+            assert.equal(row.byClass('qs-countdown')[0].tagName, 'span');
+            for (const slot of row.byClass('qs-unit')) {
+                assert.match(slot['aria-label'], /^上次记录/);
+                assert.doesNotMatch(slot['aria-label'], /可用额度|本周期可用|当前暂不可派单/);
+            }
+            for (const slot of row.byClass('qs-unverified')) {
+                if (fields.quota_remaining === 3) assert.match(slot['aria-label'], /当前可用性未知/);
+            }
+            assert.match(row.byClass('qs-meter')[0].text, fields.quota_checked_at === checkedAt
+                ? /额度核验.*19:55:00/ : /额度核验时间未知/);
+        }
+    }
+    const absent = window.imageSupplyQuota.renderRow({account_id: 5}, {usageStale: true});
+    assert.match(absent.byClass('qs-meter-top')[0].text, /额度暂无记录/);
+    assert.equal(window.imageSupplyQuota.hasQuotaRecord(undefined), false);
+});
+
+test('stale quota retains confirmed generation history while withdrawing available slots', () => {
+    for (const quota_total of [null, 5]) {
+        const row = window.imageSupplyQuota.renderRow({account_id: 5, image_supply: {
+            quota_total, quota_remaining: 3, quota_reset_at: reset, recent_usage: recent
+        }}, {usageStale: true, canDispatch: true, status: '上次记录'});
+        assert.equal(row.byClass('qs-open').length, 0);
+        const success = row.byClass('qs-good')[0];
+        assert.ok(success);
+        success.dispatchEvent(new Event('click'));
+        assert.match(row.byClass('qs-detail')[0].text, /成功出图/);
+        assert.match(row.byClass('qs-rack')[0]['aria-label'], /上次记录/);
+    }
+});
+
+test('recent usage keeps its recorded timestamp and distinguishes history from no usage records', () => {
     const lastUsedAt = '2026-11-29T12:05:00Z';
     const recentUsage = (usageStale, last_used_at) => window.imageSupplyQuota.renderRow({
         account_id: 5, image_supply: {last_used_at}
     }, {usageStale, canDispatch: false}).byClass('qs-time')[0];
     const cached = recentUsage(true, lastUsedAt);
-    assert.match(cached.text, /20:05.*待同步/);
+    assert.match(cached.text, /20:05.*上次记录/);
     assert.match(cached.title, /20:05:00/);
-    assert.doesNotMatch(recentUsage(false, lastUsedAt).text, /待同步/);
-    assert.match(recentUsage(true).text, /使用记录待同步/);
+    assert.doesNotMatch(recentUsage(false, lastUsedAt).text, /上次记录/);
+    assert.match(recentUsage(true).text, /暂无使用记录/);
     assert.match(recentUsage(false).text, /暂无使用记录/);
 });
 

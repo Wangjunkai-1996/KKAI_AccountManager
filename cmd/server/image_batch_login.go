@@ -54,7 +54,7 @@ func imageLoginString(values map[string]json.RawMessage, key string, out *string
 }
 
 func (s *imageSupplyService) loginAdmissionUnavailable() bool {
-	return s.storageFailed.Load() || s.ctx != nil && s.ctx.Err() != nil
+	return s.storageFailed.Load() || s.startupSync.Load() || s.ctx != nil && s.ctx.Err() != nil
 }
 
 func (s *imageSupplyService) applyLoginAvailability(receipt *store.ImageLoginReceipt) {

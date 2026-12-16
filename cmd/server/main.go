@@ -241,6 +241,8 @@ func runServer() error {
 	})
 	mux.HandleFunc("/api/free-accounts", corsMiddleware(confirmationService.handleFreeAccounts))
 	mux.HandleFunc("/api/image-supply/settings", corsMiddleware(imageService.handleSettings))
+	reports := &imageStatistics{client: imageService.client}
+	mux.HandleFunc("/api/image-supply/statistics", corsMiddleware(reports.handle))
 	mux.HandleFunc("/api/image-supply/accounts", corsMiddleware(imageService.handleAccounts))
 	mux.HandleFunc("/api/image-supply/actions", corsMiddleware(imageService.handleActions))
 	registerImageLoginRequests(mux, imageService)

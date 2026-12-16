@@ -151,7 +151,7 @@ func (s *Store) PatchAccountCredentials(ctx context.Context, id int64, patch Cre
 		if !cfg.Configured {
 			return CredentialRepair{}, ErrImageUnconfigured
 		}
-		if imagePausedReason(cfg) != "" {
+		if cfg.InventoryEpochPending || imagePausedReason(cfg) != "" {
 			return CredentialRepair{}, ErrImagePaused
 		}
 		binding, err = imageBindingFor(ctx, tx, cfg, id)
