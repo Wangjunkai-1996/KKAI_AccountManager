@@ -24,7 +24,7 @@
 3. `inventory_revision` 可识别 A→B→A。正常重启保留持久版本，恢复备份或版本无法证明连续时先切换 epoch。
 4. `row_revision` 保护单账号持久回执。额度和用量账本变化同时推进该账号的 `usage_revision`。AUTH 在同一 epoch 内拒绝低修订覆盖新状态，并继续校验身份、管理修订和额度周期。列表 `as_of` 标记投影观察时间，实际操作仍核对当前服务端状态。
 5. 新 epoch 的回执先暂存。持久门禁生效、旧任务安全收尾、完整扫描验过末页后，AUTH 用一个本地事务应用候选对账、处理未见成员、提升 epoch 和清除门禁。失败时整体回滚并保留门禁。
-6. `snapshot_revision` 保留完整回执摘要语义，供旧客户端和独立恢复核查使用。解除完整性暂停须满足独立恢复的证据和本地复核条件。
+6. `snapshot_revision` 保留完整回执摘要语义，兼容旧客户端。独立恢复用普通完整扫描作为基线，再比较一次全池恢复读取中的库存代次和恢复相关字段。
 7. `usage_balance_uncertain` 所标记的账号计入人群和未知额度数，其旧余额不进入已知合计。额度核验看行级 `quota_checked_at`，账面汇总的 `as_of` 只标记统计读取时间。
 
 ## 部署与兼容顺序
@@ -35,7 +35,7 @@
 
 ## 本地实现状态
 
-AUTH 普通同步使用库存代次校验覆盖。列表、点读和 PUT 回执使用单账号修订保护持久状态，PUT 同时校验写入前的库存 epoch。新代次在持久门禁下重新从首页读取，旧任务结算后一次提交。跨页完整性恢复仍要求独立的强证据。[普通同步](../../cmd/server/image_supply.go) · [原子对账](../../internal/store/image_inventory.go) · [恢复读取](../../cmd/server/image_recovery_snapshot.go)
+AUTH 普通同步使用库存代次校验覆盖。列表、点读和 PUT 回执使用单账号修订保护持久状态，PUT 同时校验写入前的库存 epoch。新代次在持久门禁下重新从首页读取，旧任务结算后一次提交。完整性恢复使用普通扫描基线和一遍独立恢复读取，额度及用量变化不会单独挡住暂停解除。[普通同步](../../cmd/server/image_supply.go) · [原子对账](../../internal/store/image_inventory.go) · [恢复读取](../../cmd/server/image_recovery_snapshot.go)
 
 图服 SQLite 版本升至 12。发布准备使用离线副本生成新账本身份和 epoch，保留原账本。图服仓内的 `python -m cgimg.http_inventory_maintenance` 提供 SQLite 升级及恢复副本准备，也提供停服状态下的 JSON 版本初始化和轮换。
 

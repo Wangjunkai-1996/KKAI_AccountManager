@@ -495,7 +495,7 @@ func TestImageSupplySyncPaginationDiagnostics(t *testing.T) {
 		{"repeated_cursor", second + `,"next_after_account_id":1` + imageSyncTestVersion + `}`, "invalid_response", "cursor_invalid"},
 		{"version_changed", second + `,"next_after_account_id":null` + changed + `}`, "snapshot_incomplete", "snapshot_changed"},
 		{"legacy_version", `{"target_instance":"image-test","rows":[{"source_instance":"auth-test","account_id":2}],"next_after_account_id":null}`, "snapshot_incomplete", "snapshot_unavailable"},
-		{"stable_content_only", second + `,"next_after_account_id":null` + imageSyncTestVersion + `}`, "", "snapshot_unavailable"},
+		{"stable_content_only", second + `,"next_after_account_id":null` + imageSyncTestVersion + `}`, "", "evidence_incomplete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, _ := newBatchLoginFixture(t, http.NotFoundHandler())
@@ -507,8 +507,8 @@ func TestImageSupplySyncPaginationDiagnostics(t *testing.T) {
 			s.syncFailure(s.ctx, "account", store.ErrImageConflict)
 			cursors := []string{"0", "1"}
 			if tc.name == "stable_content_only" {
-				// A complete ordinary scan triggers a separate check and a final reread.
-				cursors = append(cursors, "0", "1", "0")
+				// A complete ordinary scan supplies the baseline for one recovery read.
+				cursors = append(cursors, "0", "1")
 			}
 			calls := 0
 			s.client.http.Transport = recoveryConcurrencyTransport(func(r *http.Request) (*http.Response, error) {

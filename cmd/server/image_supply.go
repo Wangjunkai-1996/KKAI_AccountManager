@@ -659,6 +659,10 @@ func (s *imageSupplyService) reconcileImageInventory() (restart bool) {
 		return
 	}
 	seen := make(map[int64]string)
+	var recoveryBaseline map[int64]store.ImageRemoteAccount
+	if guard.IntegrityPaused() {
+		recoveryBaseline = make(map[int64]store.ImageRemoteAccount)
+	}
 	var revision string
 	var candidate []store.ImageRemoteAccount
 	var legacy bool
@@ -725,6 +729,9 @@ func (s *imageSupplyService) reconcileImageInventory() (restart bool) {
 		for _, row := range rows {
 			stage = "account"
 			seen[row.AccountID] = row.OperationID
+			if recoveryBaseline != nil {
+				recoveryBaseline[row.AccountID] = row
+			}
 			s.syncMu.Lock()
 			if scanStopped() {
 				s.syncMu.Unlock()
@@ -794,7 +801,7 @@ func (s *imageSupplyService) reconcileImageInventory() (restart bool) {
 	// This summary describes the ordinary scan, not its independent recovery check.
 	summary()
 	if err == nil && len(seen) > 0 && guard.IntegrityPaused() {
-		s.checkRecovery(round, now)
+		s.checkRecovery(round, now, recoveryBaseline, revision)
 	}
 	return false
 }
@@ -828,7 +835,7 @@ func imageSyncSummaryReason(stage string, err error, code string) string {
 	}
 }
 
-func (s *imageSupplyService) checkRecovery(round uint64, at time.Time) {
+func (s *imageSupplyService) checkRecovery(round uint64, at time.Time, baseline map[int64]store.ImageRemoteAccount, revision string) {
 	if !s.recoveryMu.TryLock() {
 		return
 	}
@@ -840,7 +847,7 @@ func (s *imageSupplyService) checkRecovery(round uint64, at time.Time) {
 		s.storageError(err)
 		return
 	}
-	rows, block := s.client.recoverySnapshot(ctx)
+	rows, block := s.client.recoverySnapshot(ctx, baseline, revision)
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 	if s.ctx.Err() != nil || s.storageFailed.Load() || round != s.syncRound {

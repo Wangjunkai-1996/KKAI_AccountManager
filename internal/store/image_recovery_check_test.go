@@ -3,58 +3,11 @@ package store
 import (
 	"encoding/json"
 	"errors"
-	"os"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
-
-// Measure only the local transactions, with no accounts, credentials or workers.
-// The final binding is deliberately missing from the observed set.
-func TestImageRecoveryS6CommitAssessment(t *testing.T) {
-	if os.Getenv("KKAI_RUN_S6_ASSESSMENT") != "1" {
-		t.Skip("opt-in synthetic SQLite assessment")
-	}
-	for _, count := range []int{1154, 2308} {
-		t.Run(strconv.Itoa(count), func(t *testing.T) {
-			s, ctx, _ := directImageStore(t)
-			if err := s.RecordImageConflict(ctx, "reconcile_conflict", ErrImageConflict, NewImageConflictEvent()); err != nil {
-				t.Fatal(err)
-			}
-			_, err := s.db.ExecContext(ctx, `WITH RECURSIVE ids(id) AS (
- SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id < ?
-)
-INSERT INTO image_bindings(source_instance,target_instance,auth_account_id,accepted_revision,remote_json,updated_at)
-SELECT 'auth','image',id,1,json_object('operation_id','synthetic-'||id),1 FROM ids`, count)
-			if err != nil {
-				t.Fatal(err)
-			}
-			seen := make(map[int64]string, count-1)
-			for i := 1; i < count; i++ {
-				seen[int64(i)] = "synthetic-" + strconv.Itoa(i)
-			}
-			guard, err := s.BeginImageSync(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			at := time.Now().UTC()
-			start := time.Now()
-			if err := s.CompleteImageSupplySync(ctx, at, seen, "", guard); err != nil {
-				t.Fatal(err)
-			}
-			elapsed := time.Since(start)
-			cfg, err := s.imageSettings(ctx, s.db)
-			if err != nil || cfg.PausedReason != "reconcile_conflict" || cfg.RecoveryBlockReason != "evidence_incomplete" ||
-				cfg.LastReconciledAt == nil || !cfg.LastReconciledAt.Equal(at) ||
-				len(cfg.MissingReceipts) != 1 || !cfg.MissingReceipts[int64(count)] {
-				t.Fatalf("commit lost pause, timestamp or final coverage gap: %v", err)
-			}
-			t.Logf("bindings=%d missing=1 paused=true sync_commit_ms=%.3f", count, float64(elapsed)/float64(time.Millisecond))
-		})
-	}
-}
 
 func TestImageRecoveryCheckFences(t *testing.T) {
 	for _, tc := range []struct{ name, want string }{
