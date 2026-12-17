@@ -18,8 +18,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 var (
@@ -155,7 +153,7 @@ type Sub2Import struct {
 }
 
 type Store struct {
-	db                  *sql.DB
+	db                  *timedDB
 	aead                cipher.AEAD
 	imageRequestHMACKey []byte
 
@@ -193,7 +191,7 @@ func Open(dbPath, keyPath string) (*Store, error) {
 	if dbPath == ":memory:" {
 		dsn = "file:openai-login-memory?mode=memory&cache=shared"
 	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openTimedDB(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}

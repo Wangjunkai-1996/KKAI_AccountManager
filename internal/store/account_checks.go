@@ -811,7 +811,30 @@ func (s *Store) ListAccountCheckSummaries(ctx context.Context, destinations ...s
 	if err != nil {
 		return nil, err
 	}
-	items, err := readChecks(ctx, tx, ` WHERE c.id IN (SELECT MAX(filtered.id) FROM account_checks filtered JOIN account_check_batches filtered_batch ON filtered_batch.id=filtered.batch_id WHERE filtered.account_id IS NOT NULL AND (?='' OR filtered_batch.destination_key=? OR (filtered_batch.destination_key='' AND (SELECT COUNT(DISTINCT legacy_dest.destination_key) FROM sub2_imports legacy_dest WHERE legacy_dest.account_id=filtered.account_id AND legacy_dest.state='imported' AND legacy_dest.sub2_account_id>0)=1 AND EXISTS(SELECT 1 FROM sub2_imports legacy_match WHERE legacy_match.account_id=filtered.account_id AND legacy_match.destination_key=? AND legacy_match.state='imported' AND legacy_match.sub2_account_id>0))) GROUP BY filtered.account_id) OR c.id IN (SELECT MAX(filtered.id) FROM account_checks filtered JOIN account_check_batches filtered_batch ON filtered_batch.id=filtered.batch_id WHERE filtered.account_id IS NOT NULL AND filtered.state='finished' AND (?='' OR filtered_batch.destination_key=? OR (filtered_batch.destination_key='' AND (SELECT COUNT(DISTINCT legacy_dest.destination_key) FROM sub2_imports legacy_dest WHERE legacy_dest.account_id=filtered.account_id AND legacy_dest.state='imported' AND legacy_dest.sub2_account_id>0)=1 AND EXISTS(SELECT 1 FROM sub2_imports legacy_match WHERE legacy_match.account_id=filtered.account_id AND legacy_match.destination_key=? AND legacy_match.state='imported' AND legacy_match.sub2_account_id>0))) GROUP BY filtered.account_id)`, destination, destination, destination, destination, destination, destination)
+	// Resolve legacy bindings once. The existing (account_id, id DESC) index
+	// lets each account stop at its latest matching row instead of aggregating
+	// its entire history twice. Keep one transaction for a consistent snapshot.
+	items, err := readChecks(ctx, tx, ` WHERE c.id IN (
+ WITH legacy_accounts AS (
+   SELECT account_id FROM sub2_imports
+   WHERE state='imported' AND sub2_account_id>0
+   GROUP BY account_id HAVING COUNT(DISTINCT destination_key)=1 AND MIN(destination_key)=?
+ ), check_accounts AS MATERIALIZED (
+   SELECT DISTINCT account_id FROM account_checks WHERE account_id IS NOT NULL
+ ), latest AS MATERIALIZED (
+   SELECT
+     (SELECT filtered.id FROM account_checks filtered JOIN account_check_batches batch ON batch.id=filtered.batch_id
+      WHERE filtered.account_id=a.account_id AND
+        (?='' OR batch.destination_key=? OR (batch.destination_key='' AND a.account_id IN (SELECT account_id FROM legacy_accounts)))
+      ORDER BY filtered.id DESC LIMIT 1) AS latest_id,
+     (SELECT filtered.id FROM account_checks filtered JOIN account_check_batches batch ON batch.id=filtered.batch_id
+      WHERE filtered.account_id=a.account_id AND filtered.state='finished' AND
+        (?='' OR batch.destination_key=? OR (batch.destination_key='' AND a.account_id IN (SELECT account_id FROM legacy_accounts)))
+      ORDER BY filtered.id DESC LIMIT 1) AS finished_id
+   FROM check_accounts a
+ )
+ SELECT latest_id FROM latest UNION SELECT finished_id FROM latest
+ )`, destination, destination, destination, destination, destination)
 	if err != nil {
 		return nil, err
 	}
@@ -834,7 +857,14 @@ func (s *Store) ListAccountCheckSummaries(ctx context.Context, destinations ...s
 	}
 	// Checks use the same upstream credential across destinations. Mirror the
 	// claim guard's global cooldown without exposing another target's result.
-	rows, err = tx.QueryContext(ctx, `SELECT c.account_id,c.finished_at,c.retry_after_seconds FROM account_checks c WHERE c.id IN (SELECT MAX(prior.id) FROM account_checks prior WHERE prior.account_id IS NOT NULL AND prior.state='finished' AND prior.credential_attempt_id=COALESCE((SELECT MAX(la.id) FROM login_attempts la WHERE la.account_id=prior.account_id AND la.status='success'),0) GROUP BY prior.account_id)`)
+	rows, err = tx.QueryContext(ctx, `WITH versions AS MATERIALIZED (
+ SELECT a.id AS account_id, COALESCE((SELECT MAX(id) FROM login_attempts
+   WHERE account_id=a.id AND status='success'),0) AS version FROM accounts a
+ )
+ SELECT c.account_id,c.finished_at,c.retry_after_seconds FROM account_checks c WHERE c.id IN (
+ SELECT (SELECT prior.id FROM account_checks prior
+   WHERE prior.account_id=v.account_id AND prior.state='finished' AND prior.credential_attempt_id=v.version
+   ORDER BY prior.id DESC LIMIT 1) FROM versions v)`)
 	if err != nil {
 		return nil, err
 	}

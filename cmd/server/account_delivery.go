@@ -57,13 +57,23 @@ func (s *accountDeliveryService) runOnce() {
 	defer s.importer.workerMu.Unlock()
 	_, err := s.importer.deliveryTurn(s.ctx, 0)
 	if err != nil {
-		s.recovery.pauseRecovery(0, err)
+		s.recovery.stopRecoveryRead(0, err)
 	}
 }
 func (s *accountDeliveryService) update(task store.AccountDelivery, state, message, manual string, next *time.Time, recoveryID int64) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := s.store.UpdateAccountDeliveryForOperation(ctx, task, state, message, manual, next, recoveryID); err != nil {
+	write := func(ctx context.Context) error {
+		_, err := s.store.UpdateAccountDeliveryForOperation(ctx, task, state, message, manual, next, recoveryID)
+		return err
+	}
+	var err error
+	if s.recovery != nil {
+		err = s.recovery.persistRecoveryState(write)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = write(ctx)
+		cancel()
+	}
+	if err != nil {
 		if s.recovery != nil && !errors.Is(err, store.ErrAccountNotFound) && !errors.Is(err, store.ErrAccountDeliveryNotFound) && !errors.Is(err, store.ErrAccountDeliverySettled) {
 			s.recovery.pauseRecovery(task.RecoveryTaskID, err)
 		}

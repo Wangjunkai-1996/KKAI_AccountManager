@@ -27,9 +27,11 @@ func storageErrorCode(err error) string {
 	return "storage_error"
 }
 
+// SQLite can return INTERRUPT instead of ctx.Err() when a query's deadline
+// expires inside the driver. It is retryable only at a known read boundary.
 func temporaryStorageRead(err error) bool {
 	switch storageErrorCode(err) {
-	case "deadline_exceeded", "canceled", "sqlite_5", "sqlite_6":
+	case "deadline_exceeded", "canceled", "sqlite_5", "sqlite_6", "sqlite_9":
 		return true
 	}
 	return false
@@ -84,4 +86,18 @@ func retryStorageRead(ctx context.Context, err error) bool {
 		return true
 	}
 	return false
+}
+
+// Retry only an unstarted, single local checkpoint operation. Never include
+// remote calls or several independent writes in write: a failed commit or a
+// read after commit has an uncertain result and must retain the storage fence.
+func (s *sub2RecoveryService) persistRecoveryState(write func(context.Context) error) error {
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := write(ctx)
+		cancel()
+		if !errors.Is(err, store.ErrStorageNotStarted) || !retryStorageRead(s.ctx, err) || s.ctx.Err() != nil {
+			return err
+		}
+	}
 }

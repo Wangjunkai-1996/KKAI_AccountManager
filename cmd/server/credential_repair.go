@@ -181,15 +181,23 @@ func (s *sub2RecoveryService) processNextCredentialRepair() bool {
 }
 
 func (s *sub2RecoveryService) finishCredentialRepair(repair store.CredentialRepair, state, message string, next *time.Time) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := s.store.FinishCredentialRepair(ctx, repair, state, message, next); err != nil {
+	if err := s.persistRecoveryState(func(ctx context.Context) error {
+		return s.store.FinishCredentialRepair(ctx, repair, state, message, next)
+	}); err != nil {
 		s.pauseRecovery(0, err)
 	}
 }
 
 func (s *sub2RecoveryService) failCredentialRepair(repair store.CredentialRepair, err error) {
 	failure := classifyRecoveryError(err)
+	var localRead *recoveryStorageReadError
+	if errors.As(err, &localRead) {
+		if !temporaryStorageRead(localRead) {
+			s.pauseRecovery(0, localRead)
+			return
+		}
+		failure = &recoveryOperationError{Code: "storage_read_deferred"}
+	}
 	if errors.Is(err, store.ErrAccountBusy) {
 		failure = &recoveryOperationError{Code: "account_busy"}
 	}
@@ -220,7 +228,7 @@ func (s *sub2RecoveryService) processCredentialRepair(repair store.CredentialRep
 	if s.configured() {
 		missing, err := s.store.Sub2AccountMissing(ctx, s.sub2.destinationKey, repair.AccountID)
 		if err != nil {
-			s.pauseRecovery(0, err)
+			s.failCredentialRepair(repair, &recoveryStorageReadError{err})
 			return
 		}
 		if missing {
@@ -230,7 +238,7 @@ func (s *sub2RecoveryService) processCredentialRepair(repair store.CredentialRep
 	}
 	latestRepair, err := s.store.GetCredentialRepair(ctx, repair.AccountID)
 	if err != nil {
-		s.pauseRecovery(0, err)
+		s.failCredentialRepair(repair, &recoveryStorageReadError{err})
 		return
 	}
 	if latestRepair.Revision != repair.Revision || latestRepair.State != "checking" || latestRepair.ContinuationTarget != "sub2" {

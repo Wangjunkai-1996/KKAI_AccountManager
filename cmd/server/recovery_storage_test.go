@@ -15,7 +15,7 @@ func (e recoveryTestSQLiteError) Error() string { return "test SQLite error" }
 func (e recoveryTestSQLiteError) Code() int     { return int(e) }
 
 func TestRecoveryVersionReadErrors(t *testing.T) {
-	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, recoveryTestSQLiteError(5), recoveryTestSQLiteError(262)} {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, recoveryTestSQLiteError(5), recoveryTestSQLiteError(262), recoveryTestSQLiteError(9)} {
 		err := recoveryVersionError(cause)
 		var read *recoveryStorageReadError
 		if !errors.As(err, &read) || !errors.Is(err, cause) || !temporaryStorageRead(err) {

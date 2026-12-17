@@ -301,7 +301,7 @@ func TestWrongKeyLeavesDatabaseUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	assertState(reopened.db, "wal", 1, sql.NullString{String: "legacy_oauth_login", Valid: true})
+	assertState(reopened.db.DB, "wal", 1, sql.NullString{String: "legacy_oauth_login", Valid: true})
 }
 
 func TestOpenWithMissingEncryptionMarker(t *testing.T) {

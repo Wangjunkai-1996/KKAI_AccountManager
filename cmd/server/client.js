@@ -254,6 +254,7 @@ let historyLoadError = '';
 let historyHasSnapshot = false;
 let historySub2Configured = true;
 let historyImportsAvailable = true;
+let historyChecksAvailable = true;
 let historyChecks = new Map();
 let historyRecoveries = new Map();
 let historyDeliveries = new Map();
@@ -844,6 +845,7 @@ async function loadHistorySnapshot() {
         oldestDueDeliveryMS = Number.isFinite(payload.oldest_due_delivery_wait_ms) ? payload.oldest_due_delivery_wait_ms : 0;
         historySub2Configured = payload.sub2_configured !== false;
         historyImportsAvailable = payload.imports_available !== false;
+        historyChecksAvailable = payload.checks_available !== false;
         historyHasSnapshot = true;
         historyLoadError = '';
         if (typeof payload.sub2_configured === 'boolean') {
@@ -1631,9 +1633,17 @@ function normalizeLifecycleEvents(value) {
     }).filter(event => event.email || event.source || event.status || event.reason || event.code || event.httpStatus || event.observedAt);
 }
 
-function localAuthFailure(account) {
+function currentHistoryCheck(account) {
     const result = historyChecks.get(account.id)?.last_result;
-    if (!result || result.freshness !== 'current') return false;
+    if (!historyChecksAvailable || !result || result.freshness !== 'current') return null;
+    if (account.credentialVersion > 0 && result.credential_attempt_id != null &&
+        Number(result.credential_attempt_id) !== account.credentialVersion) return null;
+    return result;
+}
+
+function localAuthFailure(account) {
+    const result = currentHistoryCheck(account);
+    if (!result) return false;
     if (Number(result.http_status) === 401) return true;
     const outcomes = ['credential_missing', 'credential_incomplete', 'access_token_expired', 'token_expired', 'token_revoked', 'credential_revoked', 'unauthorized', 'auth_failed', 'authentication_failed'];
     return [result.outcome, result.error_code, result.stream_error_code]
@@ -1696,13 +1706,33 @@ function renderHistoryPlanFilter() {
     historyPlanFilter.value = values.includes(current) ? current : 'all';
 }
 
+function pendingHistoryDelivery(task) {
+    return Boolean(task && !task.superseded_by && !task.requires_action && !task.manual_action &&
+        ['queued', 'checking', 'importing', 'verifying', 'working', 'retry_wait'].includes(task.state));
+}
+
 function sub2AutomationBlock(account) {
     const state = account?.sub2Status || {};
     if (discardedHistoryAccount(account)) return { code: 'discarded', label: '账号已废弃', at: account.updatedAt };
     if (state.associationStatus === 'cleanup_quarantined' || historyImportState(account) === 'cleanup_quarantined') return { code: 'cleanup_quarantined', label: '原 Sub2 绑定已隔离', at: state.checkedAt };
     if (account?.sub2Policy === 'free_local') return { code: 'free_local', label: 'Free 账号 · 自动供应到生图号池', at: account.updatedAt };
+    // Keep actions blocked while the remote observation is stale, without
+    // presenting an old association label as a current account failure.
+    if (historyImportState(account) !== 'remote_missing' &&
+        (!historyImportsAvailable || state.stale) &&
+        (state.associationStatus === 'missing' || state.remoteMissing || state.associationStatus === 'unmatched')) {
+        return { code: 'unverified', label: 'Sub2 关联待刷新确认', at: state.checkedAt };
+    }
     if (state.associationStatus === 'missing' || state.remoteMissing || historyImportState(account) === 'remote_missing') return { code: 'missing', label: 'Sub2 关联账号不存在 · 已停止自动检测和恢复', at: state.checkedAt };
-    if (state.associationStatus === 'unmatched') return { code: 'unmatched', label: '未找到 Sub2 关联 · 不参与自动恢复', at: state.checkedAt };
+    if (state.associationStatus === 'unmatched') {
+        // A pending delivery explains the absent link, but never authorizes recovery.
+        const { delivery } = historyAccountTasks(account);
+        const pendingDelivery = account.status === 'active' && pendingHistoryDelivery(delivery) &&
+            !delivery.reconcile_only && !deterministicStopReason(delivery) &&
+            (!deliveryVersion(delivery) || deliveryVersion(delivery) === account.credentialVersion);
+        return { code: 'unmatched', pendingDelivery, at: state.checkedAt,
+            label: pendingDelivery ? '待关联' : '未找到 Sub2 关联 · 不参与自动恢复' };
+    }
     return null;
 }
 
@@ -1731,7 +1761,7 @@ function automationStopped(account) {
     if (reason) return { code: 'login', label: `自动处理已暂停 · ${reason}`, at: account.lastAttemptAt || account.updatedAt };
     const tasks = historyAccountTasks(account);
     for (const task of Object.values(tasks)) {
-        if (!task || ['completed', 'success', 'canceled'].includes(task.state)) continue;
+        if (!task || ['completed', 'success', 'passed', 'canceled', 'superseded'].includes(task.state)) continue;
         const taskReason = deterministicStopReason(task);
         if (taskReason) return { code: 'login', label: `自动处理已暂停 · ${taskReason}`, at: task.updated_at };
     }
@@ -1780,7 +1810,9 @@ function sub2StatusName(status) {
 function historyPoolState(account) {
     const state = account.sub2Status;
     const block = sub2AutomationBlock(account);
+    if (block?.code === 'unverified') return { kind: 'unknown', label: 'Sub2 关联待刷新确认' };
     if (block?.code === 'cleanup_quarantined') return { kind: 'unknown', label: '原绑定待人工核对' };
+    if (block?.pendingDelivery) return { kind: 'absent', label: '暂不可调度' };
     if (block) return { kind: 'absent', label: block.code === 'free_local' ? '可用后按供应设置接入 · 进度见 Free 号池' : block.code === 'missing' ? 'Sub2 关联不存在' : '未找到 Sub2 关联' };
     if (!historySub2Configured || !historyImportsAvailable || !state.present || !state.configured || state.stale ||
         ['ambiguous', 'conflict'].includes(state.associationStatus)) return { kind: 'unknown', label: 'Sub2 待核对' };
@@ -2083,8 +2115,7 @@ function discardReason(account) {
 
 function officialAccountStatus(account) {
     if (discardedHistoryAccount(account)) return '';
-    const result = historyChecks.get(account.id)?.last_result;
-    const currentResult = result?.freshness === 'current' ? result : null;
+    const currentResult = currentHistoryCheck(account);
     const values = [account.status, currentResult?.outcome, currentResult?.error_code, currentResult?.stream_error_code]
         .map(value => String(value || '').toLowerCase());
     if (values.some(value => ['deleted', 'account_deleted', 'user_deleted'].includes(value))) return 'deleted';
@@ -2101,8 +2132,10 @@ function renderAccountStatusSource(account) {
     else if (official === 'deactivated') labels.push('<span class="history-source official">官方停用</span>');
     else if (official === 'deleted_or_deactivated') labels.push('<span class="history-source official">官方删除或停用</span>');
     const state = account.sub2Status || {};
-    if (sub2AutomationBlock(account)?.code === 'missing') labels.push('<span class="history-source sub2">Sub2 关联不存在</span>');
+    const block = sub2AutomationBlock(account);
+    if (block?.code === 'missing') labels.push('<span class="history-source sub2">Sub2 关联不存在</span>');
     if (labels.length) return labels.join('');
+    if (block?.pendingDelivery) return '<span class="history-source neutral">本地交付记录</span>';
     if (state.stale || state.unknown || state.associationStatus === 'ambiguous' || state.associationStatus === 'conflict') return '<span class="history-source unknown">来源待核对</span>';
     if (state.associationStatus === 'unmatched' || (!state.imported && !state.sub2AccountID)) return '<span class="history-source neutral">未交付 Sub2</span>';
     return '<span class="history-source neutral">未发现删除</span>';
@@ -2111,6 +2144,7 @@ function renderAccountStatusSource(account) {
 function renderSub2Status(account) {
     const state = account.sub2Status || normalizeSub2Status(null);
     const block = sub2AutomationBlock(account);
+    if (block?.pendingDelivery) return `<span class="history-status">${escapeHTML(block.label)}</span>`;
     if (block) return `<span class="history-status sub2-unknown">${escapeHTML(block.label)}</span>`;
     if (!historySub2Configured) return '<span class="history-status sub2-unknown">Sub2 未配置</span>';
     if (!state.present) return '<span class="history-status sub2-unknown">Sub2 状态待核对</span>';
@@ -2199,8 +2233,8 @@ function isGroupConflictTask(task) {
 
 function groupConflictTaskForAccount(account) {
     if (!account) return null;
-    const candidates = [historyDeliveries.get(account.id), historyRecoveries.get(account.id), historyRechecks.get(account.id)];
-    return candidates.find(isGroupConflictTask) || null;
+    const { delivery, recovery, recheck } = historyAccountTasks(account);
+    return [delivery, recovery, recheck].find(task => historyTaskNeedsAction(task) && isGroupConflictTask(task)) || null;
 }
 
 function recoveryDiagnosticParts(task) {
@@ -2297,7 +2331,12 @@ function deliveryStatusText(task, account) {
     if (!['completed', 'canceled'].includes(task.state) && deterministicStopReason(task)) return `自动处理已暂停 · ${deterministicStopReason(task)}`;
     const version = Number(task.result_credential_attempt_id || task.source_credential_attempt_id || task.credential_version);
     if (task.state === 'completed' && version > 0 && version < account?.credentialVersion) return '上一版凭据已交付 Sub2';
-    if (task.blocked_reason && !['completed', 'canceled'].includes(task.state)) return `自动交付已暂停 · ${task.blocked_reason}`;
+    if (task.blocked_reason && !['completed', 'canceled'].includes(task.state)) {
+        if (task.blocked_reason === '后台服务已暂停，需要恢复服务后继续') {
+            return task.state === 'verifying' ? '自动交付已暂停 · 结果待确认' : '自动交付已暂停';
+        }
+        return `自动交付已暂停 · ${task.blocked_reason}`;
+    }
     const stages = { associating: '正在关联账号', importing: '正在导入 Sub2', applying: '正在写回凭据', verifying: '正在验证 Sub2 可用性', enabling: '正在恢复调度' };
     const states = { queued: task.allow_create ? '首次交付排队中' : '等待自动交付', checking: '正在核对 Sub2 账号', importing: '正在导入 Sub2', verifying: '正在验证 Sub2 可用性', working: stages[task.stage] || '正在自动交付', retry_wait: '等待自动重试', completed: 'Sub2 交付完成', requires_action: '交付需要处理', canceled: '交付已取消' };
     const reconciling = (task.reconcile_only || account && ['sending', 'unknown', 'confirming'].includes(historyImportState(account))) &&
@@ -2400,10 +2439,11 @@ function reconcileStoppedAccounts() {
 
 function loginManualAction(account) {
     const blocked = automationStopped(account);
-    if (blocked) return blocked.label;
+    if (blocked && !blocked.pendingDelivery && blocked.code !== 'unverified') return blocked.label;
     if (historyRepairs.get(account.id)?.state === 'recovery_queued') return '';
     if (account.requiresAction && ['error', 'failed'].includes(account.status)) return account.manualAction || account.lastError || '请查看账号详情';
     if (!['error', 'failed'].includes(account.status)) return '';
+    if (deterministicStopReason(account)) return deterministicStopReason(account);
     if (['invalid_password', 'incorrect_password'].includes(account.lastErrorCode)) return '请更新账号密码后重新登录';
     if (['invalid_mfa', 'invalid_totp'].includes(account.lastErrorCode)) return '验证码被拒绝，验证类型待确认';
     return '';
@@ -2421,22 +2461,40 @@ function repairStatusText(task) {
     return `${labels[task.state] || '资料更新任务状态待核对'}${task.next_retry_at ? ` · 下次继续：${formatHistoryTime(task.next_retry_at)}` : ''}`;
 }
 
+function historyTaskNeedsAction(task) {
+    return Boolean(task && !task.superseded_by && !['completed', 'success', 'passed', 'canceled', 'superseded'].includes(task.state) &&
+        (task.requires_action === true || task.retry_action === 'manual' || task.state === 'requires_action'));
+}
+
+function historyAttentionReasons(account) {
+    if (terminalHistoryAccount(account) || account.sub2Policy === 'free_local') return [];
+    const { recovery, delivery, recheck, repair } = historyAccountTasks(account);
+    const tasks = [recovery?.purpose === 'delivery' && delivery ? null : recovery, delivery, recheck, repair].filter(historyTaskNeedsAction);
+    const loginReason = supersededByRepair({ updated_at: account.updatedAt }, repair) ? '' : loginManualAction(account);
+    const reasons = [...tasks.flatMap(task => [task.manual_action || task.last_error || '请查看任务详情', ...recoveryDiagnosticParts(task)]), loginReason].filter(Boolean);
+    const required = historyCheckAction(account);
+    if (required) reasons.push(required.label);
+    else if (localAuthFailure(account) && repair?.state !== 'recovery_queued' && !historyAccountMatches(account, 'working')) reasons.push('当前凭据检测未通过，请核对');
+    const state = account.sub2Status;
+    const pause = sub2RuntimePause(state);
+    if (historyPoolState(account).kind === 'present' && !historyAccountMatches(account, 'working') &&
+        !['temporary', 'rate_limit', 'overload'].includes(pause?.kind) && ['error', 'inactive', 'disabled', 'deleted'].includes(state.status)) {
+        reasons.push(`Sub2 ${state.errorMessage || sub2StatusName(state.status)}`);
+    }
+    return [...new Set(reasons)];
+}
+
 function renderHistoryAttention() {
     if (!historyAttention) return;
-    const notices = historyAccounts.filter(account => !terminalHistoryAccount(account) && account.sub2Policy !== 'free_local').map(account => {
-        const { recovery, delivery, recheck, repair } = historyAccountTasks(account);
-        const tasks = [recovery?.purpose === 'delivery' && delivery ? null : recovery, delivery, recheck]
-            .filter(task => !supersededByRepair(task, repair)).concat(repair)
-            .filter(task => task?.requires_action === true && !['completed', 'success', 'canceled'].includes(task.state));
-        const loginReason = supersededByRepair({ updated_at: account.updatedAt }, repair) ? '' : loginManualAction(account);
-        const reasons = [...new Set([...tasks.flatMap(task => [task.manual_action || task.last_error || '请查看任务详情', ...recoveryDiagnosticParts(task)]), loginReason].filter(Boolean))];
+    const notices = historyAccounts.map(account => {
+        const reasons = historyAttentionReasons(account);
         const groupTask = groupConflictTaskForAccount(account);
         return { account, reasons, groupTask, stopped: automationStopped(account) };
     }).filter(item => item.reasons.length);
     const focusedID = document.activeElement?.dataset?.attentionAccount;
     const focusedEditID = document.activeElement?.dataset?.attentionEdit;
     historyAttention.hidden = notices.length === 0;
-    historyAttentionSummary.textContent = `需要处理 ${notices.length} 个账号${historyLoadError ? '（上次记录，待刷新）' : ''}`;
+    historyAttentionSummary.textContent = historyLoadError ? `上次待处理记录 ${notices.length} 个账号（待刷新确认）` : `需要处理 ${notices.length} 个账号`;
     historyAttentionList.innerHTML = notices.map(({ account, reasons, groupTask, stopped }) => `<li><div><strong>${escapeHTML(historyAccountName(account))}</strong><p>${reasons.map(escapeHTML).join('；')}</p></div><div class="history-attention-actions">${stopped ? '' : `<button class="btn-secondary" type="button" data-attention-edit="${escapeHTML(account.id)}" ${historyActionsLocked() ? 'disabled' : ''}>更新资料</button>`}<button class="btn-secondary" type="button" data-attention-account="${escapeHTML(account.id)}">查看账号</button></div>${stopped ? '' : renderGroupConflictActions(account, groupTask)}</li>`).join('');
     if (focusedEditID) historyAttentionList.querySelector(`[data-attention-edit="${CSS.escape(focusedEditID)}"]`)?.focus({ preventScroll: true });
     if (focusedID) historyAttentionList.querySelector(`[data-attention-account="${CSS.escape(focusedID)}"]`)?.focus({ preventScroll: true });
@@ -2445,10 +2503,10 @@ function renderHistoryAttention() {
 function renderHistoryAutomation(account) {
     const stopped = automationStopped(account);
     const { repair, delivery, recovery, recheck } = historyAccountTasks(account);
-    if (stopped && !(stopped.code === 'unmatched' && delivery && account.status === 'active')) return `<div class="history-automation requires-action">${escapeHTML(stopped.label)}${stopped.at ? ` · ${formatHistoryTime(stopped.at)}` : ''}</div>`;
+    if (stopped && !(stopped.code === 'unmatched' && delivery && account.status === 'active')) return `<div class="history-automation${stopped.code === 'unverified' ? '' : ' requires-action'}">${escapeHTML(stopped.label)}${stopped.at ? ` · ${formatHistoryTime(stopped.at)}` : ''}</div>`;
     const lines = [];
     if (repair && !['completed', 'canceled'].includes(repair.state)) lines.push(`<div class="history-automation${repair.requires_action ? ' requires-action' : ''}">${escapeHTML(repairStatusText(repair))}</div>`);
-    if (delivery) lines.push(`<div class="history-automation${delivery.requires_action ? ' requires-action' : ''}">交付：${escapeHTML(deliveryStatusText(delivery, account))}</div>`);
+    if (delivery) lines.push(`<div class="history-automation${historyTaskNeedsAction(delivery) ? ' requires-action' : ''}">交付：${escapeHTML(deliveryStatusText(delivery, account))}</div>`);
     const policy = recovery?.purpose === 'delivery' && delivery ? '' : automaticTaskPolicy(recovery);
     if (policy) lines.push(`<div class="history-automation${recovery.requires_action ? ' requires-action' : ''}">${escapeHTML(policy)}</div>`);
     if (recheck && !['passed', 'canceled'].includes(recheck.state)) {
@@ -2511,6 +2569,7 @@ function historyRecoveryAction(account) {
 
 function historyCheckAction(account) {
     const action = historyChecks.get(account.id)?.required_action;
+    if (!currentHistoryCheck(account)) return null;
     if (action !== 'reauthorize' && action !== 'verify_remote_refresh') return null;
     const state = account.sub2Status;
     if (historyPoolState(account).kind !== 'present') return { label: '原 Sub2 绑定待核对', detail: '请刷新账号历史，核对对应的 Sub2 ID 和关联状态。' };
@@ -2541,13 +2600,13 @@ function renderHistoryRecovery(account) {
         lines.push(`${names[latest.state] || '检测状态待确认'}${reason ? `：${reason}` : ''}`);
     }
     if (result && !['queued', 'running'].includes(latest?.state)) {
-        const names = { ok: result.freshness === 'stale' ? '上次凭据调用正常' : '当前凭据调用正常，无需重新登录', unauthorized: '凭据鉴权失败', credential_revoked: '凭据已失效',
+        const names = { ok: currentHistoryCheck(account) ? '当前凭据调用正常，无需重新登录' : '上次凭据调用正常', unauthorized: '凭据鉴权失败', credential_revoked: '凭据已失效',
             access_token_expired: '访问令牌已过期', credential_missing: '缺少访问令牌', credential_incomplete: '凭据信息不完整',
             account_disabled: '账号已停用', account_deleted: '账号已删除', rate_limited: '请求限流，暂不重新登录',
             quota_exhausted: '额度不足，暂不重新登录', network_error: '网络异常，未确认凭据失效',
             proxy_error: '代理异常，未确认凭据失效', timeout: '检测超时，未确认凭据失效' };
         const resultText = names[result.outcome] || result.message || '检测结束，详见检测详情';
-        lines.push(`检测：${resultText}${result.http_status ? `（HTTP ${result.http_status}）` : ''}${result.freshness === 'stale' ? ' · 旧凭据结果' : ''}${result.finished_at ? ` · ${formatHistoryTime(result.finished_at)}` : ''}`);
+        lines.push(`${currentHistoryCheck(account) ? '检测' : '历史检测（非当前结果）'}：${resultText}${result.http_status ? `（HTTP ${result.http_status}）` : ''}${result.freshness === 'stale' ? ' · 旧凭据结果' : ''}${result.finished_at ? ` · ${formatHistoryTime(result.finished_at)}` : ''}`);
     }
     if (recovery) lines.push(`${required && ['completed', 'success'].includes(recovery.state) ? '历史记录 · ' : ''}${historyRecoveryNames[recovery.state] || '恢复状态待确认'}${recovery.last_error ? `：${recovery.last_error}` : ''}${recovery.updated_at ? ` · ${formatHistoryTime(recovery.updated_at)}` : ''}${recovery.requires_action ? ` · ${recoveryDiagnosticParts(recovery).join(' · ')}` : ''}`);
     if (delivery?.last_error && delivery.state !== 'completed') lines.push(`交付：${delivery.last_error}`);
@@ -2649,8 +2708,9 @@ function getFilteredHistoryAccounts() {
 }
 
 function historyAccountTasks(account) {
-    const repair = historyRepairs.get(account.id);
-    const current = task => supersededByRepair(task, repair) || loginTaskSuperseded(account, task) ? null : task;
+    const retained = task => task?.superseded_by || task?.state === 'superseded' ? null : task;
+    const repair = retained(historyRepairs.get(account.id));
+    const current = task => supersededByRepair(task, repair) || loginTaskSuperseded(account, task) ? null : retained(task);
     return { repair, delivery: current(historyDeliveries.get(account.id)), recovery: current(historyRecoveries.get(account.id)), recheck: current(historyRechecks.get(account.id)) };
 }
 
@@ -2663,18 +2723,13 @@ function historyAccountMatches(account, filter) {
     const { delivery, recovery, recheck, repair } = historyAccountTasks(account);
     const check = historyChecks.get(account.id)?.latest_task;
     const stopped = automationStopped(account);
-    if (filter === 'working' && stopped) return stopped.code === 'unmatched' && account.status === 'active' &&
-        ['queued', 'checking', 'importing', 'verifying', 'retry_wait'].includes(delivery?.state);
+    if (filter === 'working' && stopped && stopped.code !== 'unverified') return Boolean(stopped.pendingDelivery);
     if (filter === 'working') return ['running', 'pending'].includes(account.status) ||
         ['queued', 'running'].includes(check?.state) || historyRecoveryActive(recovery) || historyRecoveryRetrying(recovery) ||
         ['pending', 'checking', 'recovery_queued'].includes(recheck?.state) ||
         ['queued', 'checking', 'recovery_queued', 'image_queued', 'image_waiting_receipt', 'retry_wait'].includes(repair?.state) ||
         ['queued', 'checking', 'importing', 'verifying', 'working', 'retry_wait'].includes(delivery?.state);
-    if (filter === 'attention') return Boolean(sub2AutomationBlock(account)) || [delivery, recovery, recheck, repair]
-        .some(task => task?.requires_action && !['completed', 'success', 'canceled'].includes(task.state)) ||
-        (repair?.state !== 'recovery_queued' && !supersededByRepair({ updated_at: account.updatedAt }, repair) &&
-            (['error', 'failed', 'deleted', 'deactivated', 'deleted_or_deactivated'].includes(account.status) || localAuthFailure(account))) ||
-        (historyPoolState(account).kind === 'present' && account.sub2Status.status === 'error');
+    if (filter === 'attention') return !historyLoadError && historyAttentionReasons(account).length > 0;
     const pool = historyPoolState(account);
     if (filter === 'unknown') return pool.kind === 'unknown';
     const state = account.sub2Status;
@@ -2743,7 +2798,7 @@ function canReimportRemoteMissing(account) {
 
 function canReloginAndDeliver(account) {
     if (historyDeliveries.get(account.id)?.reconcile_only || ['sending', 'unknown', 'confirming'].includes(historyImportState(account))) return false;
-    return !['missing', 'free_local', 'cleanup_quarantined'].includes(sub2AutomationBlock(account)?.code) && !terminalHistoryAccount(account) && !historyCheckAction(account) && historyDeliveries.get(account.id)?.requires_action === true &&
+    return !['missing', 'free_local', 'cleanup_quarantined', 'unverified'].includes(sub2AutomationBlock(account)?.code) && !terminalHistoryAccount(account) && !historyCheckAction(account) && historyDeliveries.get(account.id)?.requires_action === true &&
         (historyImportState(account) !== 'imported' || Boolean(historyBindingForUpdate(account)));
 }
 
@@ -2859,7 +2914,10 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
         historyCheckNowBtn.title = selected.length ? '检测当前选中且已关联 Sub2 的账号' : '按当前筛选条件检测已关联 Sub2 的账号';
     }
     if (historyCheckNowStatus && !checkCandidates) historyCheckNowStatus.textContent = selected.length ? '选中账号没有可检测项' : '当前筛选没有可检测项';
-    const blockedCount = selected.filter(account => automationStopped(account)).length;
+    const blockedCount = selected.filter(account => {
+        const stopped = automationStopped(account);
+        return stopped && !stopped.pendingDelivery && stopped.code !== 'unverified';
+    }).length;
     historySelectionStatus.textContent = `已选 ${selected.length} 个${hiddenCount ? ` · ${hiddenCount} 个不在当前页` : ''}${blockedCount ? ` · ${blockedCount} 个已暂停自动处理，手动操作按账号状态判断` : ''}`;
     historyPageInfo.textContent = visibleAccounts.length
         ? `第 ${historyPage} / ${pageCount} 页 · ${visibleAccounts.length} 个账号`
@@ -2905,11 +2963,16 @@ function renderHistory() {
             if (!commonHistoryAccount(account)) historySelectedIDs.delete(account.id);
         }
     }
+    const summaryAccounts = common ? visibleAccounts : historyAccounts;
+    const paused = summaryAccounts
+        .filter(account => historyDeliveries.get(account.id)?.blocked_reason && historyAccountMatches(account, 'working'))
+        .map(account => historyAccountTasks(account).delivery)
+        .filter(pendingHistoryDelivery);
     if (accountTableSummary) {
         const counts = { schedulable: 0, attention: 0, working: 0 };
-        const summaryAccounts = common ? visibleAccounts : historyAccounts;
         summaryAccounts.forEach(account => Object.keys(counts).forEach(state => { if (historyAccountMatches(account, state)) counts[state]++; }));
-        accountTableSummary.textContent = `${common ? '常用' : '全部'} ${summaryAccounts.length} · 可调度 ${counts.schedulable} · 需处理 ${counts.attention} · 处理中 ${counts.working}`;
+        accountTableSummary.textContent = `${common ? '常用' : '全部'} ${summaryAccounts.length} · 可调度 ${counts.schedulable} · 需处理 ${historyLoadError ? '待确认' : counts.attention} · 处理中 ${counts.working}`;
+        if (paused.length) accountTableSummary.textContent += '（含暂停）';
         accountTableSummary.title = '按各项条件独立统计；处理中或需处理的账号仍可能在 Sub2 可调度';
     }
     const pageAccounts = getHistoryPageAccounts(visibleAccounts);
@@ -2920,6 +2983,11 @@ function renderHistory() {
         : (filtered
             ? `匹配 ${visibleAccounts.length} / 共 ${historyAccounts.length} 个账号`
             : `共 ${historyAccounts.length} 个账号`);
+    if (paused.length) {
+        const queued = paused.filter(task => task.state === 'queued').length;
+        const verifying = paused.filter(task => task.state === 'verifying').length;
+        historyRefreshStatus.textContent += ' · ' + ['自动交付已暂停', queued && `${queued} 个排队中`, verifying && `${verifying} 个结果待确认`].filter(Boolean).join(' · ');
+    }
     if (!historyLoadError && !historyLoading && oldestDueDeliveryMS > 0) {
         historyRefreshStatus.textContent += ` · 到期交付最长等待 ${formatDuration(oldestDueDeliveryMS / 1000)}`;
     }
@@ -2984,7 +3052,7 @@ function renderHistory() {
         const primaryProblem = displayDelivery ? delivery.manual_action || delivery.last_error || delivery.blocked_reason || importError || account.sub2Status.errorMessage : discarded ? `废弃原因：${errorSummary}` : official ? `官方账号${lifecycleStatusName(official)}，已停止登录` : stopped
             ? [stopped.label, recentLoginFailure].filter(Boolean).join('；') : errorSummary || importError || account.sub2Status.errorMessage;
         const checkState = historyChecks.get(account.id)?.latest_task?.state;
-        const workflow = displayDelivery ? deliveryStatusText(delivery, account) : official ? (importState === 'cleanup_pending' ? '后台清理 Sub2 中' : '已终止') : stopped?.code === 'free_local' ? '生图自动供应' : stopped ? '自动处理已暂停' : requiredAction ? requiredAction : [delivery, recovery, repair, recheck].some(task => task?.requires_action && !['completed', 'success', 'canceled'].includes(task.state)) ? '需处理'
+        const workflow = historyLoadError ? '等待刷新确认' : displayDelivery ? deliveryStatusText(delivery, account) : official ? (importState === 'cleanup_pending' ? '后台清理 Sub2 中' : '已终止') : stopped?.code === 'free_local' ? '生图自动供应' : stopped?.code === 'unverified' ? '等待状态刷新' : stopped ? '自动处理已暂停' : requiredAction ? requiredAction : [delivery, recovery, repair, recheck].some(historyTaskNeedsAction) ? '需处理'
             : ['queued', 'checking', 'recovery_queued', 'image_queued', 'image_waiting_receipt', 'retry_wait'].includes(repair?.state) ? '资料更新处理中'
             : ['queued', 'running'].includes(checkState) ? (checkState === 'queued' ? '检测排队中' : '检测中')
             : ['running', 'pending'].includes(account.status) ? historyStatusName(account.status)

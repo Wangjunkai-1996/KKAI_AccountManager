@@ -1932,19 +1932,50 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.match(costRow('9202'), /首次交付至 Sub2/);
     assert.equal(run('historyRecoveryAction(historyAccounts.find(a => a.id === "9202")).visible'), false, 'unmatched remains excluded from automatic recovery');
     assert.doesNotMatch(costRow('9202'), /Sub2 已删除|官方删除/);
+    const unmatchedNeedsAttention = () => run('historyAccountMatches(historyAccounts.find(a => a.id === "9202"), "attention")');
+    assert.equal(unmatchedNeedsAttention(), true, 'unmatched without an active delivery still needs review');
     deliveries[9202] = { id: 730, account_id: 9202, credential_version: 8, intent_revision: 0, allow_create: true,
         state: 'queued', created_at: new Date(Date.now() - 60000).toISOString() };
     rows[1].credential_version = 8;
     await run('loadHistory()');
     assert.match(costRow('9202'), /class="history-workflow-state">首次交付排队中/);
     assert.match(costRow('9202'), /交付 #730 · 已排队 1分钟/);
-    assert.match(costRow('9202'), /未找到 Sub2 关联/);
+    assert.match(costRow('9202'), />待关联</);
+    assert.doesNotMatch(costRow('9202'), /未找到 Sub2 关联|不参与自动恢复/);
     assert.doesNotMatch(costRow('9202'), /data-history-action="import"/);
     assert.equal(run('historyAccountMatches(historyAccounts.find(a => a.id === "9202"), "working")'), true);
+    assert.equal(unmatchedNeedsAttention(), false);
+    assert.match(el('historyAttentionList').innerHTML, /data-attention-account="9201"/);
+    assert.doesNotMatch(el('historyAttentionList').innerHTML, /data-attention-account="9202"/);
+    deliveries[9202].blocked_reason = '后台服务已暂停，需要恢复服务后继续';
+    await run('loadHistory()');
+    assert.match(el('historyRefreshStatus').textContent, /自动交付已暂停 · 1 个排队中/);
+    assert.match(el('accountTableSummary').textContent, /处理中 \d+（含暂停）/);
+    assert.equal(unmatchedNeedsAttention(), false, 'a service pause is not an account fault');
+    assert.match(costRow('9202'), /history-workflow-state">自动交付已暂停</);
+    assert.equal(run('historyRecoveryAction(historyAccounts.find(a => a.id === "9202")).visible'), false);
+    historyFailure = true;
+    await run('loadHistory()');
+    assert.match(el('historyRefreshStatus').textContent, /上次记录，待刷新.*自动交付已暂停/);
+    assert.doesNotMatch(el('historyAttentionList').innerHTML, /data-attention-account="9202"/);
+    historyFailure = false;
+    delete deliveries[9202].blocked_reason;
+    deliveries[9202].credential_version = 7;
+    await run('loadHistory()');
+    assert.equal(unmatchedNeedsAttention(), true, 'an older delivery cannot explain a current missing link');
+    assert.doesNotMatch(el('historyRefreshStatus').textContent, /自动交付已暂停/);
+    deliveries[9202].credential_version = 8;
+    rechecks[9202] = { state: 'requires_action', requires_action: true, manual_action: '复检待人工核对' };
+    await run('loadHistory()');
+    assert.equal(unmatchedNeedsAttention(), true);
+    assert.match(el('historyAttentionList').innerHTML, /复检待人工核对/);
+    delete rechecks[9202];
     Object.assign(deliveries[9202], { state: 'requires_action', requires_action: true, last_error: '核对绑定 <fixture>',
         created_at: '2026-11-30T07:25:26Z', first_claimed_at: '2026-11-30T07:25:30Z', checking_started_at: '2026-11-30T07:25:34Z', account_busy_count: 2 });
     await run('loadHistory()');
     assert.match(costRow('9202'), /交付需要处理/);
+    assert.equal(unmatchedNeedsAttention(), true);
+    assert.match(el('historyAttentionList').innerHTML, /data-attention-account="9202"/);
     assert.match(costRow('9202'), /核对绑定 &lt;fixture&gt;/);
     assert.match(costRow('9202'), /首次领取 .*开始核对/);
     assert.match(costRow('9202'), /领取前等待 4秒.*账号占用延期 2 次/);
@@ -2210,6 +2241,83 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     repairs = {}; rows[0].status = 'running';
     await run('loadHistory()');
     assert.equal(run('automationStopped(historyAccounts[0])'), null, 'an in-progress new attempt is not paused by historical last_error_code');
+
+    // Current attention is distinct from temporary work and historical evidence.
+    // All payloads below are synthetic and fetch stays inside this VM fixture.
+    rows = Array.from({ length: 44 }, (_, i) => ({ id: 9400 + i, email: `waiting-${i}@example.test`, status: 'active', credential_version: 20 }));
+    sub2Statuses = Object.fromEntries(rows.map(row => [row.id, { association_status: 'unmatched', imported: false, exists: false }]));
+    deliveries = Object.fromEntries(rows.map((row, i) => [row.id, { id: 10000 + i, account_id: row.id, credential_version: 20,
+        state: i % 2 ? 'retry_wait' : 'queued', next_retry_at: new Date(Date.now() + 60000).toISOString(),
+        blocked_reason: '后台服务已暂停，需要恢复服务后继续', error_code: 'storage_read_deferred' }]));
+    checks = {}; recoveries = {}; repairs = {}; rechecks = {}; imports = [];
+    await change('historyStatusFilter', 'all');
+    await change('historySearchInput', '');
+    await run('loadHistory()');
+    assert.equal(el('historyAttention').hidden, true);
+    assert.match(el('accountTableSummary').textContent, /需处理 0 · 处理中 44（含暂停）/);
+    assert.equal(run('historyAccounts.filter(a => historyAccountMatches(a, "attention")).length'), 0);
+
+    rows = Array.from({ length: 13 }, (_, i) => ({ id: 9500 + i, email: `attention-${i}@example.test`, status: 'active', credential_version: 20 }));
+    sub2Statuses = Object.fromEntries(rows.map(row => [row.id, { association_status: 'imported', imported: true, exists: true,
+        sub2_account_id: row.id, status: 'active', schedulable: true }]));
+    imports = []; deliveries = {}; recoveries = {}; repairs = {}; rechecks = {}; checks = {};
+    rows[0].status = 'error'; rows[0].last_error_code = 'timeout'; rows[0].retryable = true;
+    recoveries[9500] = { state: 'unknown', next_retry_at: new Date(Date.now() + 60000).toISOString(), error_code: 'storage_read_deferred' };
+    checks[9501] = { required_action: 'reauthorize', last_result: { freshness: 'stale', outcome: 'unauthorized', http_status: 401, credential_attempt_id: 19 } };
+    checks[9502] = { required_action: 'reauthorize', last_result: { freshness: 'current', outcome: 'unauthorized', http_status: 401, credential_attempt_id: 19 } };
+    rechecks[9503] = { state: 'passed', requires_action: true, manual_action: '旧复检告警', error_code: 'password_rejected' };
+    deliveries[9504] = { state: 'requires_action', requires_action: true, superseded_by: 12345, manual_action: '已被替代的交付' };
+    sub2Statuses[9505] = { association_status: 'missing', remote_missing: true, stale: true, unknown: true };
+    sub2Statuses[9506].status = 'error'; sub2Statuses[9506].stale = true;
+    sub2Statuses[9507].status = 'error'; sub2Statuses[9507].rate_limit_reset_at = new Date(Date.now() + 60000).toISOString();
+    rows[8].expires_at = Math.floor(Date.now() / 1000) - 60;
+    // The three current problems must remain visible, including an uncertain
+    // write which intentionally requires manual review despite a timeout code.
+    deliveries[9509] = { state: 'requires_action', requires_action: true, error_code: 'identity_changed', manual_action: '当前绑定身份冲突' };
+    recoveries[9510] = { state: 'unknown', failure_stage: 'applying_credentials', requires_action: true, retry_action: 'manual',
+        error_code: 'storage_read_deferred', manual_action: '写入结果待人工确认' };
+    checks[9511] = { required_action: 'reauthorize', last_result: { freshness: 'current', outcome: 'unauthorized', http_status: 401, credential_attempt_id: 20 } };
+    sub2Statuses[9512] = { association_status: 'unmatched', stale: true, unknown: true };
+    await run('loadHistory()');
+    const attentionIDs = () => Array.from(run('historyAccounts.filter(a => historyAccountMatches(a, "attention")).map(a => a.id)')).sort();
+    assert.deepEqual(attentionIDs(), ['9509', '9510', '9511']);
+    assert.equal(el('historyAttentionSummary').textContent, '需要处理 3 个账号');
+    assert.equal((el('historyAttentionList').innerHTML.match(/data-attention-account=/g) || []).length, 3);
+    assert.match(el('accountTableSummary').textContent, /需处理 3/);
+    assert.match(el('historyAttentionList').innerHTML, /当前绑定身份冲突/);
+    assert.match(el('historyAttentionList').innerHTML, /写入结果待人工确认/);
+    assert.doesNotMatch(el('historyAttentionList').innerHTML, /旧复检告警|已被替代的交付/);
+    assert.equal(run('historyCheckAction(historyAccounts.find(a => a.id === "9502"))'), null);
+    assert.match(costRow('9501'), /历史检测（非当前结果）/);
+    assert.doesNotMatch(costRow('9501'), /需要重新授权/);
+    for (const id of ['9505', '9512']) {
+        assert.match(costRow(id), /等待状态刷新/);
+        assert.equal(run(`historyAccountMatches(historyAccounts.find(a => a.id === "${id}"), 'unknown')`), true);
+        assert.equal(run(`historyRecoveryAction(historyAccounts.find(a => a.id === "${id}")).disabled`), true);
+    }
+    await change('historyStatusFilter', 'attention');
+    assert.equal((el('historyGrid').innerHTML.match(/data-history-card=/g) || []).length, 3);
+    historyFailure = true;
+    await run('loadHistory()');
+    assert.match(el('accountTableSummary').textContent, /需处理 待确认/);
+    assert.equal(el('historyAttentionSummary').textContent, '上次待处理记录 3 个账号（待刷新确认）');
+    assert.deepEqual(attentionIDs(), [], 'an unavailable snapshot cannot assert current attention');
+    assert.match(el('historyAttentionList').innerHTML, /data-attention-edit="9509" disabled/);
+    historyFailure = false;
+    await change('historyStatusFilter', 'all');
+    await run('loadHistory()');
+    // Partial source failure invalidates only evidence from that source.
+    historyReply = response({ success: true, data: rows, sub2_configured: true, sub2_statuses: sub2Statuses,
+        imports, imports_available: true, checks, checks_available: false, recoveries, deliveries, repairs, rechecks });
+    await run('loadHistory()');
+    assert.deepEqual(attentionIDs(), ['9509', '9510']);
+    historyReply = null;
+    await run('loadHistory()');
+    rows[5].status = 'error'; rows[5].requires_action = true; rows[5].last_error_code = 'password_rejected';
+    imports = [{ account_id: 9512, state: 'remote_missing' }];
+    await run('loadHistory()');
+    assert.deepEqual(attentionIDs(), ['9505', '9509', '9510', '9511', '9512'], 'current local manual failures and persisted missing bindings remain actionable');
+    console.log('Attention checks passed: 44 waiting accounts, stale/versioned checks, superseded/passed tasks, temporary limits, expired token, source failures and current manual safeguards.');
 
     // Single-field reveal is isolated from polling and discarded on close/switch/hide.
     rows = [{ id: 9301, email: 'secret-a@example.test', status: 'active' }, { id: 9302, email: 'secret-b@example.test', status: 'active' }];

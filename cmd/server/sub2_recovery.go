@@ -573,7 +573,7 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		} else if errors.Is(err, store.ErrAccountBusy) {
 			fail(store.RecoveryValidating, &recoveryOperationError{Code: "account_busy"})
 		} else {
-			s.pauseRecovery(task.ID, err)
+			fail(store.RecoveryValidating, &recoveryStorageReadError{err})
 		}
 		return
 	}
@@ -1397,9 +1397,11 @@ func (s *sub2RecoveryService) applyCredentials(ctx context.Context, task store.A
 }
 
 func (s *sub2RecoveryService) setState(id int64, state, message string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := s.store.UpdateAccountRecoveryTask(ctx, id, state, message); err != nil {
+	err := s.persistRecoveryState(func(ctx context.Context) error {
+		_, err := s.store.UpdateAccountRecoveryTask(ctx, id, state, message)
+		return err
+	})
+	if err != nil {
 		// Account deletion cascades the recovery task. Its worker is already
 		// obsolete; do not turn that expected race into a global storage pause.
 		if recoveryTaskGone(err) {
@@ -1551,14 +1553,27 @@ func (s *sub2RecoveryService) recordRecoveryFailure(task store.AccountRecoveryTa
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	current, readErr := s.store.GetAccountRecoveryTaskByID(ctx, task.ID)
-	if readErr != nil {
-		if !recoveryTaskGone(readErr) {
-			s.pauseRecovery(task.ID, readErr)
+	var current store.AccountRecoveryTask
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		var readErr error
+		current, readErr = s.store.GetAccountRecoveryTaskByID(ctx, task.ID)
+		cancel()
+		if readErr == nil {
+			break
 		}
-		return
+		if recoveryTaskGone(readErr) {
+			return
+		}
+		// Preserve this round until the failure can be fenced against a fresh
+		// snapshot. Retrying this read must not latch the global storage pause.
+		if !retryStorageRead(s.ctx, readErr) {
+			s.pauseRecovery(task.ID, readErr)
+			return
+		}
+		if s.ctx.Err() != nil {
+			return
+		}
 	}
 	// A retry worker may have spent time in a remote request while an operator
 	// manually requeued the same task. Never let that old response classify the
@@ -1612,7 +1627,10 @@ func (s *sub2RecoveryService) recordRecoveryFailure(task store.AccountRecoveryTa
 	record.ExpectedState = current.State
 	record.ExpectedUpdatedAt = current.UpdatedAt.UnixMilli()
 	record.ExpectedRetryCount = current.RetryCount
-	if _, err := s.store.RecordAccountRecoveryFailure(ctx, task.ID, record); err != nil {
+	if err := s.persistRecoveryState(func(ctx context.Context) error {
+		_, err := s.store.RecordAccountRecoveryFailure(ctx, task.ID, record)
+		return err
+	}); err != nil {
 		// A late result losing the CAS is expected during a manual requeue or
 		// completion. It is not a storage failure and must not globally pause
 		// recovery dispatch.
@@ -1761,6 +1779,9 @@ func (s *sub2RecoveryService) verifyRecoveryRetry(ctx context.Context, task stor
 }
 
 func (s *sub2RecoveryService) pauseRecovery(id int64, err error) {
+	if s.ctx != nil && s.ctx.Err() != nil && errors.Is(err, store.ErrStorageNotStarted) && temporaryStorageRead(err) {
+		return
+	}
 	s.paused.Store(true)
 	log.Printf("恢复任务存储故障：已停止后续派发，修复存储后重启服务核对 task_id=%d code=%s", id, storageErrorCode(err))
 }

@@ -66,9 +66,9 @@ func (s *sub2RecoveryService) processNextRecheck() bool {
 }
 
 func (s *sub2RecoveryService) finishRecheck(check store.AccountRecoveryRecheck, state, message string, next *time.Time) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := s.store.FinishAccountRecoveryRecheck(ctx, check.TaskID, state, message, next); err != nil {
+	if err := s.persistRecoveryState(func(ctx context.Context) error {
+		return s.store.FinishAccountRecoveryRecheck(ctx, check.TaskID, state, message, next)
+	}); err != nil {
 		s.pauseRecovery(check.TaskID, err)
 	}
 }

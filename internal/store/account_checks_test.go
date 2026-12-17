@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func checkTestAccount(t *testing.T, s *Store, name string) int64 {
@@ -125,6 +127,85 @@ func TestAccountCheckSummaryEligibility(t *testing.T) {
 			summary := summaries[id]
 			if summary.AccountID != id || summary.Eligible != (reason == "") || summary.IneligibleReason != reason {
 				t.Fatalf("destination %q account %q summary=%+v, want reason %q", destination, tc.name, summary, reason)
+			}
+		}
+	}
+}
+
+func TestAccountCheckSummaryMatchesHistory(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.db.Exec(`
+INSERT INTO accounts(id,email,password_cipher,status,created_at,updated_at)
+ VALUES(1,'unique@example.test',X'01','active',1,1),
+ (2,'ambiguous@example.test',X'01','active',1,1),
+ (3,'unbound@example.test',X'01','active',1,1),
+ (4,'invalid-binding@example.test',X'01','active',1,1),
+ (5,'beta@example.test',X'01','active',1,1),
+ (6,'no-history@example.test',X'01','active',1,1),
+ (7,'no-version@example.test',X'01','active',1,1),
+ (8,'removed@example.test',X'01','active',1,1),
+ (9,'queued-only@example.test',X'01','active',1,1);
+INSERT INTO sub2_imports(account_id,destination_key,operation_id,idempotency_key,payload_cipher,state,sub2_account_id,created_at,updated_at)
+ VALUES(1,'alpha','1','1',X'01','imported',10,1,1),
+ (2,'alpha','2','2',X'01','imported',20,1,1),
+ (2,'beta','3','3',X'01','imported',21,1,1),
+ (4,'alpha','4','4',X'01','imported',40,1,1),
+ (4,'beta','5','5',X'01','imported',0,1,1),
+ (4,'gamma','6','6',X'01','failed',41,1,1),
+ (5,'beta','7','7',X'01','imported',50,1,1);
+INSERT INTO login_attempts(id,account_id,status,started_at)
+ SELECT 100+id,id,'success',1 FROM accounts WHERE id<>7;
+INSERT INTO login_attempts(id,account_id,status,started_at)
+ SELECT 200+id,id,'failed',2 FROM accounts;
+INSERT INTO account_check_batches(id,request_key,request_hash,state,model,protocol_version,concurrency,destination_key,proxy_mode,route_label,created_at)
+ VALUES('beta','beta','','completed','stub',1,1,'beta','direct','local',1),
+ ('alpha','alpha','','completed','stub',1,1,'alpha','direct','local',2),
+ ('legacy','legacy','','completed','stub',1,1,'','direct','local',3),
+ ('pending','pending','','completed','stub',1,1,'','direct','local',4);
+INSERT INTO account_checks(batch_id,account_id,state,credential_attempt_id,created_at,finished_at,retry_after_seconds,error_code)
+ SELECT 'beta',id,'finished',CASE WHEN id=7 THEN 0 ELSE 100+id END,1,?,600,'unauthorized'
+ FROM accounts WHERE id NOT IN (6,9);
+INSERT INTO account_checks(batch_id,account_id,state,credential_attempt_id,created_at,finished_at)
+ SELECT 'alpha',id,'finished',100+id,2,1 FROM accounts WHERE id NOT IN (6,9);
+INSERT INTO account_checks(batch_id,account_id,state,credential_attempt_id,created_at,finished_at)
+ SELECT 'legacy',id,'finished',NULL,3,1 FROM accounts WHERE id NOT IN (6,9);
+INSERT INTO account_checks(batch_id,account_id,state,created_at)
+ SELECT 'pending',id,'queued',4 FROM accounts WHERE id<>6;
+DELETE FROM accounts WHERE id=8;
+`, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	for _, destination := range []string{"alpha", "beta", "unknown", ""} {
+		summaries, err := s.ListAccountCheckSummaries(ctx, destination)
+		if err != nil || len(summaries) != 8 {
+			t.Fatalf("destination %q count=%d err=%v", destination, len(summaries), err)
+		}
+		for id, summary := range summaries {
+			// The single-account history APIs retain their independent predicates.
+			history, err := s.ListAccountChecks(ctx, id, 20, destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var latest *AccountCheck
+			if len(history) > 0 {
+				latest = &history[0]
+			}
+			finished, err := s.LatestFinishedAccountCheck(ctx, id, destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(summary.LatestTask, latest) || !reflect.DeepEqual(summary.LastResult, finished) || summary.RequiredAction != requiredActionForCheck(finished) {
+				t.Errorf("destination %q account %d summary differs from history: %+v", destination, id, summary)
+			}
+			// Later finished rows have expired cooldowns or absent versions. Failed
+			// logins must not replace successful credentials; version zero still works.
+			wantCooldown := 0
+			if id == 7 {
+				wantCooldown = 600
+			}
+			if summary.CooldownRemainingSeconds < max(0, wantCooldown-1) || summary.CooldownRemainingSeconds > wantCooldown {
+				t.Errorf("destination %q account %d cooldown=%d want %d", destination, id, summary.CooldownRemainingSeconds, wantCooldown)
 			}
 		}
 	}

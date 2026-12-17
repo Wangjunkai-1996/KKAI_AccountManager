@@ -129,3 +129,52 @@ func TestQueueClaimWriteFailureIsNotDeferred(t *testing.T) {
 		t.Fatalf("failed claim partially committed: %s %v", current.State, err)
 	}
 }
+
+func TestStorageNotStartedMarker(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if _, err := s.db.Exec(`CREATE TABLE marker_probe(n INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, op := range []string{"begin", "exec"} {
+		wait, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		if op == "begin" {
+			_, err = s.db.BeginTx(wait, nil)
+		} else {
+			_, err = s.db.ExecContext(wait, `INSERT INTO marker_probe VALUES(1)`)
+		}
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrStorageNotStarted) {
+			t.Fatalf("%s acquisition timeout lost safe retry marker: %v", op, err)
+		}
+	}
+	conn.Close()
+	// One statement commits before the next fails. The whole operation must
+	// never be marked safe to repeat merely because it returned an error.
+	if _, err := s.db.Exec(`INSERT INTO marker_probe VALUES(1); INSERT INTO missing_marker_table VALUES(2)`); err == nil || errors.Is(err, ErrStorageNotStarted) {
+		t.Fatalf("executed SQL incorrectly marked unstarted: %v", err)
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM marker_probe`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("unexpected persisted statement count=%d err=%v", count, err)
+	}
+	if _, err := s.db.Exec(`CREATE TABLE marker_child(parent INTEGER REFERENCES marker_probe(n) DEFERRABLE INITIALLY DEFERRED)`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO marker_child VALUES(999)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err == nil || errors.Is(err, ErrStorageNotStarted) {
+		t.Fatalf("failed commit incorrectly marked unstarted: %v", err)
+	}
+}
