@@ -74,6 +74,44 @@ func TestDeliveryOptionsPreservesEgressOrder(t *testing.T) {
 	}
 }
 
+func TestInitialGroupsPendingUsesOriginalOperation(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	first := deliveryTestLogin(t, s, "pending-groups@example.test")
+	next := first
+	next.ID++
+	next.ImportOperationID = "original"
+	check := func(d AccountDelivery, want bool) {
+		t.Helper()
+		if pending, err := s.InitialGroupsPending(ctx, d); err != nil || pending != want {
+			t.Fatalf("pending=%v want=%v err=%v", pending, want, err)
+		}
+	}
+	if _, err := s.db.Exec("UPDATE account_deliveries SET import_operation_id=? WHERE id=?", next.ImportOperationID, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(next, false) // The initial request selected no groups.
+	if _, err := s.db.Exec(`UPDATE account_deliveries SET options_json=json_set(options_json,'$.group_ids',json('[7]')) WHERE id=?`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(next, true)
+	other := next
+	other.ImportOperationID = "unrelated"
+	check(other, false)
+	other = next
+	other.DestinationKey = "elsewhere"
+	check(other, false)
+	// Completed recovery is authoritative even before the delivery backlink.
+	task, _, err := s.CreateAccountDeliveryRecoveryTask(ctx, first.ID, first.AccountID, 42, first.CredentialVersion, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateAccountRecoveryTask(ctx, task.ID, RecoveryCompleted, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(next, false)
+}
+
 func TestQueueAccountDeliveryCorrectsUnsentRequiresAction(t *testing.T) {
 	s, _ := testStore(t)
 	if err := s.migrateAccountDeliveries(); err != nil {

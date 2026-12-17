@@ -269,3 +269,42 @@ func TestAccountDeliveryLinkedExistingCreatesNone(t *testing.T) {
 		t.Fatalf("existing account created again: %d", x.posts)
 	}
 }
+
+func TestAccountDeliveryInterruptedInitialGroupsRequireReview(t *testing.T) {
+	ctx := context.Background()
+	x := newFirstDeliveryFixture(t)
+	claim := func(d store.AccountDelivery) store.AccountRecoveryTask {
+		t.Helper()
+		x.delivery.process(ctx, d)
+		current, err := x.f.store.GetAccountDelivery(ctx, d.ID)
+		if err != nil || current.RecoveryTaskID == 0 {
+			t.Fatalf("handoff: state=%s code=%s err=%v", current.State, current.ErrorCode, err)
+		}
+		task, err := x.f.store.ClaimAccountRecoveryTask(ctx, current.RecoveryTaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	first := claim(x.login(t, "first", false))
+	// The remote record exists, but the first verification has not run.
+	next := x.login(t, "second", false)
+	if next.OriginalBindingID == 0 || next.AllowCreate || next.ImportCredentialVersion != 0 {
+		t.Fatal("expected a bound update")
+	}
+	x.f.service.process(first)
+	prior, err := x.f.store.GetAccountRecoveryTaskByID(ctx, first.ID)
+	if err != nil || prior.ErrorCode != "version_changed" {
+		t.Fatalf("first task: state=%s code=%s err=%v", prior.State, prior.ErrorCode, err)
+	}
+	x.f.service.process(claim(next))
+	statuses, err := listDeliveryStatuses(ctx, x.f.store, "fixture")
+	got := statuses[next.AccountID]
+	if err != nil || got.State != "requires_action" || got.ErrorCode != "initial_groups_unconfirmed" ||
+		!got.RequiresAction || got.ManualAction == "" || got.NextRetryAt != nil {
+		t.Fatalf("interrupted groups: state=%s code=%s err=%v", got.State, got.ErrorCode, err)
+	}
+	if x.posts != 1 || len(x.groups) != 0 || x.f.applyCalls != 0 || x.f.testCalls != 0 || len(x.f.events) != 0 {
+		t.Fatalf("review must precede any update: posts=%d events=%v", x.posts, x.f.events)
+	}
+}

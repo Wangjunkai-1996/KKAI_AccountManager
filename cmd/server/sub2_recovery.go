@@ -640,7 +640,7 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		require(store.RecoveryValidating, "identity_changed")
 		return
 	}
-	var frozenBinding bool
+	var frozenBinding, initialGroupsPending bool
 	if task.Purpose == "delivery" && task.DeliveryID > 0 {
 		delivery, err := s.store.GetAccountDelivery(ctx, task.DeliveryID)
 		if err != nil {
@@ -656,6 +656,22 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 			require(store.RecoveryValidating, "version_changed")
 			return
 		}
+		if frozenBinding && !delivery.AllowCreate && delivery.ImportCredentialVersion == 0 {
+			initialGroupsPending, err = s.store.InitialGroupsPending(ctx, delivery)
+			if err != nil {
+				fail(store.RecoveryValidating, &recoveryStorageReadError{err})
+				return
+			}
+		}
+	}
+	// An existing binding alone is not proof of a finished first delivery.
+	// A later update must not change groups or declare an ungrouped import ready.
+	unconfirmedGroups := func(detail map[string]any) bool {
+		if !initialGroupsPending {
+			return false
+		}
+		groups, valid := sub2GroupIDs(detail)
+		return !valid || len(groups) == 0
 	}
 	if !s.setState(task.ID, store.RecoveryValidating, "正在核对账号绑定和调度状态") {
 		return
@@ -689,6 +705,10 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 	// binding untouched when the delivery has no intent to restore scheduling.
 	if frozenBinding && !task.OriginalSchedulable {
 		require(store.RecoveryValidating, "manual_pause")
+		return
+	}
+	if unconfirmedGroups(detail) {
+		require(store.RecoveryValidating, "initial_groups_unconfirmed")
 		return
 	}
 	if task.RetryAction != "" {
@@ -1068,6 +1088,10 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		fail(store.RecoveryEnablingSchedule, err)
 		return
 	}
+	if unconfirmedGroups(finalDetail) {
+		require(store.RecoveryEnablingSchedule, "initial_groups_unconfirmed")
+		return
+	}
 	if err := s.setSchedulable(ctx, task.Sub2AccountID, true); err != nil {
 		s.pauseRecoverySchedule(task, account, binding)
 		fail(store.RecoveryEnablingSchedule, err)
@@ -1087,6 +1111,11 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 	if err := verifySub2RecoveryRuntime(enabled); err != nil {
 		s.pauseRecoverySchedule(task, account, binding)
 		fail(store.RecoveryEnablingSchedule, err)
+		return
+	}
+	if unconfirmedGroups(enabled) {
+		s.pauseRecoverySchedule(task, account, binding)
+		require(store.RecoveryEnablingSchedule, "initial_groups_unconfirmed")
 		return
 	}
 	value, ok := boolField(enabled, "schedulable")

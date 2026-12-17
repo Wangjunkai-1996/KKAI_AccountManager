@@ -43,6 +43,7 @@ func (e *recoveryOperationError) Error() string {
 		"check_queue_storage_failed": "检测任务保存失败，已暂停自动派发，请修复存储后重启服务",
 		"workspace_issue":            "工作区或订阅待核实，付费操作已暂停",
 		"group_unavailable":          "所选 Sub2 分组已删除、停用或不支持 OpenAI，请重新选择",
+		"initial_groups_unconfirmed": "首次交付的分组尚未确认，已暂停本次更新，请人工核对",
 		"group_conflict":             "Sub2 当前分组与本批目标不一致，请选择保留当前分组或按目标分组修正",
 		"egress_mismatch":            "Sub2 出口配置与本批所选 IP 不一致，请人工核对",
 		"egress_unavailable":         "账号在 Sub2 当前绑定的代理均不可用于登录，请检查代理后重试",

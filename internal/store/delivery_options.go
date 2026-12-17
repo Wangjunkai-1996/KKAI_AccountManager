@@ -169,13 +169,29 @@ func (s *Store) WakeReconciledDelivery(ctx context.Context, d AccountDelivery, b
 	return err
 }
 
+const deliveryCompletedSQL = `(d.state='completed' OR EXISTS(SELECT 1 FROM account_recovery_tasks t WHERE t.delivery_id=d.id AND t.delivery_id>0 AND t.account_id=d.account_id
+ AND t.purpose='delivery' AND t.destination_key=d.destination_key AND t.state='completed' AND d.recovery_task_id IN (0,t.id)))`
+
 func (s *Store) HasEarlierCompletedDelivery(ctx context.Context, accountID, deliveryID int64) (bool, error) {
 	var found bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_deliveries d
  WHERE d.account_id=?1 AND d.id<?2 AND d.destination_key=(SELECT destination_key FROM account_deliveries WHERE id=?2 AND account_id=?1)
- AND (d.state='completed' OR EXISTS(SELECT 1 FROM account_recovery_tasks t WHERE t.delivery_id=d.id AND t.delivery_id>0 AND t.account_id=d.account_id
- AND t.purpose='delivery' AND t.destination_key=d.destination_key AND t.state='completed' AND d.recovery_task_id IN (0,t.id))))`, accountID, deliveryID).Scan(&found)
+ AND `+deliveryCompletedSQL+`)`, accountID, deliveryID).Scan(&found)
 	return found, err
+}
+
+// A bound update can supersede the first delivery before it confirms groups.
+// Only the original request for this operation matters, never later defaults.
+func (s *Store) InitialGroupsPending(ctx context.Context, update AccountDelivery) (bool, error) {
+	var pending bool
+	err := s.db.QueryRowContext(ctx, `WITH prior AS (
+ SELECT id,account_id,destination_key,allow_create,options_json,state,recovery_task_id FROM account_deliveries
+ WHERE account_id=? AND destination_key=? AND import_operation_id=? AND import_operation_id<>'' AND id<?)
+ SELECT EXISTS(SELECT 1 FROM prior WHERE allow_create=1 AND
+  CASE WHEN json_valid(options_json) THEN json_array_length(options_json,'$.group_ids')>0 ELSE 1 END)
+ AND NOT EXISTS(SELECT 1 FROM prior d WHERE `+deliveryCompletedSQL+`)`,
+		update.AccountID, update.DestinationKey, update.ImportOperationID, update.ID).Scan(&pending)
+	return pending, err
 }
 
 // QueueAccountDelivery accepts manual import of an already saved OAuth result.
