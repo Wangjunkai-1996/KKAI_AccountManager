@@ -23,6 +23,8 @@ type firstDeliveryFixture struct {
 	exists, visible, loseReply, incompleteReply bool
 	payload                                     sub2DataImportRequest
 	groups                                      []int64
+	loginGroups, groupsDuringValidation         []int64
+	groupWrites                                 int
 }
 
 func newFirstDeliveryFixture(t *testing.T) *firstDeliveryFixture {
@@ -65,10 +67,14 @@ func newFirstDeliveryFixture(t *testing.T) *firstDeliveryFixture {
 			return
 		}
 		if r.URL.Path == "/admin/groups/all" {
+			if x.groupsDuringValidation != nil {
+				x.groups = x.groupsDuringValidation
+			}
 			writeRecoveryEnvelope(w, []any{map[string]any{"id": 12, "platform": "openai", "status": "active"}, map[string]any{"id": 13, "platform": "openai", "status": "active"}})
 			return
 		}
 		if r.URL.Path == "/admin/accounts/901" && r.Method == http.MethodPut {
+			x.groupWrites++
 			var body struct {
 				GroupIDs []int64 `json:"group_ids"`
 			}
@@ -115,6 +121,9 @@ func (x *firstDeliveryFixture) login(t *testing.T, token string, updateOnly bool
 	defer attempt.Release()
 	result := &store.Result{AccessToken: token, RefreshToken: "refresh-" + token, ChatGPTAccountID: "workspace", PlanType: "self_serve_business_prolite", ExpiresAt: 2100000000}
 	options := store.DeliveryOptions{FingerprintMode: "device", GroupIDs: []int64{13, 12}, Concurrency: 50, Priority: 1, Merchant: "fixture", Deadline: "2026-12-31"}
+	if x.loginGroups != nil {
+		options.GroupIDs = x.loginGroups
+	}
 	var task store.AccountDelivery
 	if updateOnly {
 		task, err = x.f.store.FinishAttemptAndQueueDeliveryUpdate(ctx, attempt.ID, result, "fixture", options)
@@ -270,7 +279,24 @@ func TestAccountDeliveryLinkedExistingCreatesNone(t *testing.T) {
 	}
 }
 
-func TestAccountDeliveryInterruptedInitialGroupsRequireReview(t *testing.T) {
+func TestAccountDeliveryResumesInterruptedInitialGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		current, during, expected []int64
+		writes                    int
+	}{
+		{name: "empty", expected: []int64{12, 13}, writes: 1},
+		{name: "existing", current: []int64{13}, expected: []int64{13}},
+		{name: "assigned_during_validation", during: []int64{13}, expected: []int64{13}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testAccountDeliveryResumesInterruptedInitialGroups(t, tc.current, tc.during, tc.expected, tc.writes)
+		})
+	}
+}
+
+func testAccountDeliveryResumesInterruptedInitialGroups(t *testing.T, current, during, expected []int64, writes int) {
+	t.Helper()
 	ctx := context.Background()
 	x := newFirstDeliveryFixture(t)
 	claim := func(d store.AccountDelivery) store.AccountRecoveryTask {
@@ -288,6 +314,8 @@ func TestAccountDeliveryInterruptedInitialGroupsRequireReview(t *testing.T) {
 	}
 	first := claim(x.login(t, "first", false))
 	// The remote record exists, but the first verification has not run.
+	x.loginGroups = []int64{13}
+	x.groups, x.groupsDuringValidation = current, during
 	next := x.login(t, "second", false)
 	if next.OriginalBindingID == 0 || next.AllowCreate || next.ImportCredentialVersion != 0 {
 		t.Fatal("expected a bound update")
@@ -300,11 +328,11 @@ func TestAccountDeliveryInterruptedInitialGroupsRequireReview(t *testing.T) {
 	x.f.service.process(claim(next))
 	statuses, err := listDeliveryStatuses(ctx, x.f.store, "fixture")
 	got := statuses[next.AccountID]
-	if err != nil || got.State != "requires_action" || got.ErrorCode != "initial_groups_unconfirmed" ||
-		!got.RequiresAction || got.ManualAction == "" || got.NextRetryAt != nil {
+	if err != nil || got.State != "completed" {
 		t.Fatalf("interrupted groups: state=%s code=%s err=%v", got.State, got.ErrorCode, err)
 	}
-	if x.posts != 1 || len(x.groups) != 0 || x.f.applyCalls != 0 || x.f.testCalls != 0 || len(x.f.events) != 0 {
-		t.Fatalf("review must precede any update: posts=%d events=%v", x.posts, x.f.events)
+	if x.posts != 1 || x.groupWrites != writes || !reflect.DeepEqual(x.groups, expected) ||
+		x.f.applyCalls != 1 || x.f.testCalls != 1 || !x.f.schedule {
+		t.Fatalf("expected one original account and groups %v: posts=%d groups=%v writes=%d events=%v", expected, x.posts, x.groups, x.groupWrites, x.f.events)
 	}
 }

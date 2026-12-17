@@ -93,30 +93,30 @@ func TestDeliveryOptionsDefaultsSnapshotAndGroups(t *testing.T) {
 	binding.Sub2AccountID = 42
 	task := store.AccountRecoveryTask{ID: 99, AccountID: id, DeliveryID: delivery.ID, Purpose: "delivery", ResultCredentialAttemptID: 1}
 	groupsStatus = 503
-	if err = s.applyDeliveryGroups(ctx, task, binding, detail); err == nil || classifyRecoveryError(err).RequiresAction || puts != 0 {
+	if err = s.applyDeliveryGroups(ctx, task, binding, detail, false); err == nil || classifyRecoveryError(err).RequiresAction || puts != 0 {
 		t.Fatalf("503 became manual or wrote groups: %v", err)
 	}
 	groupsStatus = 200
-	if err = s.applyDeliveryGroups(ctx, task, binding, detail); err != nil || puts != 1 {
+	if err = s.applyDeliveryGroups(ctx, task, binding, detail, false); err != nil || puts != 1 {
 		t.Fatalf("apply groups: puts=%d err=%v", puts, err)
 	}
 	// A lost response after the PUT must reconcile without another write.
-	if err = s.applyDeliveryGroups(ctx, task, binding, detail); err != nil || puts != 1 {
+	if err = s.applyDeliveryGroups(ctx, task, binding, detail, false); err != nil || puts != 1 {
 		t.Fatalf("group retry duplicated write: %v", err)
 	}
 	// Sub2 omits all three optional group fields when the account has no
 	// groups. That response is an authoritative empty assignment, so the
 	// selected target may be written and confirmed normally.
 	delete(detail, "group_ids")
-	if err = s.applyDeliveryGroups(ctx, task, binding, detail); err != nil || puts != 2 {
+	if err = s.applyDeliveryGroups(ctx, task, binding, detail, false); err != nil || puts != 2 {
 		t.Fatalf("omitted empty groups were not applied: puts=%d err=%v", puts, err)
 	}
 	detail["group_ids"] = []any{float64(8)}
-	if err = s.applyDeliveryGroups(ctx, task, binding, detail); err == nil || puts != 2 {
+	if err = s.applyDeliveryGroups(ctx, task, binding, detail, false); err == nil || puts != 2 {
 		t.Fatal("unexpected existing group overwritten")
 	}
 	marker["operation_id"] = "external-account"
-	if err = s.applyDeliveryGroups(ctx, task, binding, detail); err != nil || puts != 2 {
+	if err = s.applyDeliveryGroups(ctx, task, binding, detail, false); err != nil || puts != 2 {
 		t.Fatal("existing account configuration changed")
 	}
 }
@@ -242,7 +242,7 @@ func TestDeliveryOptionsPreserveGroupsAfterEarlierCompletedDelivery(t *testing.T
 	detail := map[string]any{"extra": map[string]any{"kkai_auth_import": map[string]any{"source_account_id": float64(accountID), "operation_id": operationID}}}
 	for _, groups := range [][]any{{float64(19)}, {}} {
 		detail["group_ids"] = groups
-		if err := s.applyDeliveryGroups(ctx, task, binding, detail); err != nil {
+		if err := s.applyDeliveryGroups(ctx, task, binding, detail, false); err != nil {
 			t.Fatalf("prior delivered account with administrator groups %v blocked: %v", groups, err)
 		}
 	}
@@ -294,8 +294,11 @@ func TestDeliveryRecoveryBindsGroupsOnlyAfterSuccessfulProbe(t *testing.T) {
 		t.Run(strconv.FormatBool(probeOK), func(t *testing.T) {
 			f := newRecoveryFixture(t, true)
 			ctx := context.Background()
-			if _, err := f.store.UpdateAccountRecoveryTask(ctx, f.task.ID, store.RecoveryCanceled, "fixture setup"); err != nil {
-				t.Fatal(err)
+			// This fixture represents a first import, with no remote history at login.
+			for _, table := range []string{"account_recovery_rechecks", "account_recovery_tasks", "sub2_imports"} {
+				if _, err := f.db.Exec("DELETE FROM " + table); err != nil {
+					t.Fatal(err)
+				}
 			}
 			options := store.DeliveryOptions{GroupIDs: []int64{7}, Priority: 2, Concurrency: 8, Merchant: "分组号商", Deadline: "2026-12-31"}
 			attempt, err := f.store.StartAttempt(ctx, f.account.Email)
@@ -309,11 +312,7 @@ func TestDeliveryRecoveryBindsGroupsOnlyAfterSuccessfulProbe(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Replace only this test's placeholder binding with a real new-import
-			// payload carrying the same immutable selected groups as the delivery.
-			if _, err := f.db.Exec(`DELETE FROM sub2_imports WHERE account_id=?`, f.account.ID); err != nil {
-				t.Fatal(err)
-			}
+			// Confirm the first import with the same immutable selected groups.
 			payload, operationID, key, err := f.service.sub2.buildPayloadWithOperation(f.account.ID, "groups-process", options)
 			if err != nil {
 				t.Fatal(err)
@@ -325,6 +324,7 @@ func TestDeliveryRecoveryBindsGroupsOnlyAfterSuccessfulProbe(t *testing.T) {
 			if err := f.store.UpdateSub2Import(ctx, binding.ID, "imported", true, 901, ""); err != nil {
 				t.Fatal(err)
 			}
+			f.detailWorkspace, f.detailOperation, f.recoveryMarker = "delivery-workspace", operationID, nil
 			f.probeOK = probeOK
 			groups := []any{}
 			// Wrap the existing OAuth fixture only for its new groups contract;
@@ -363,7 +363,6 @@ func TestDeliveryRecoveryBindsGroupsOnlyAfterSuccessfulProbe(t *testing.T) {
 					defer f.mu.Unlock()
 					detail := envelope["data"].(map[string]any)
 					detail["group_ids"] = groups
-					detail["extra"].(map[string]any)["kkai_auth_import"].(map[string]any)["operation_id"] = operationID
 					writeRecoveryEnvelope(w, detail)
 					return
 				}

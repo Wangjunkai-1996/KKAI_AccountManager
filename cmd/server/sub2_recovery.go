@@ -665,7 +665,8 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		}
 	}
 	// An existing binding alone is not proof of a finished first delivery.
-	// A later update must not change groups or declare an ungrouped import ready.
+	// A later update may finish the original group assignment, but an
+	// ungrouped import must not be declared ready.
 	unconfirmedGroups := func(detail map[string]any) bool {
 		if !initialGroupsPending {
 			return false
@@ -707,9 +708,11 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		require(store.RecoveryValidating, "manual_pause")
 		return
 	}
-	if unconfirmedGroups(detail) {
-		require(store.RecoveryValidating, "initial_groups_unconfirmed")
-		return
+	if initialGroupsPending {
+		if _, valid := sub2GroupIDs(detail); !valid {
+			require(store.RecoveryValidating, "initial_groups_unconfirmed")
+			return
+		}
 	}
 	if task.RetryAction != "" {
 		if err := s.verifyRecoveryRetry(ctx, task, detail, account, binding); err != nil {
@@ -1049,8 +1052,8 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 			require(store.RecoveryEnablingSchedule, "identity_changed")
 			return
 		}
-		if delivery.AllowCreate || delivery.ImportCredentialVersion > 0 {
-			if err := s.sub2.applyDeliveryGroups(ctx, task, binding, beforeEnable); err != nil {
+		if delivery.AllowCreate || delivery.ImportCredentialVersion > 0 || initialGroupsPending {
+			if err := s.sub2.applyDeliveryGroups(ctx, task, binding, beforeEnable, initialGroupsPending); err != nil {
 				fail(store.RecoveryEnablingSchedule, err)
 				return
 			}

@@ -119,8 +119,23 @@ func (s *sub2ImportService) handleImportSettings(w http.ResponseWriter, r *http.
 
 // applyDeliveryGroups runs after the recovery probe, before enabling traffic.
 // Only accounts created by this exact AUTH import carry an editable group intent.
-func (s *sub2ImportService) applyDeliveryGroups(ctx context.Context, recoveryTask store.AccountRecoveryTask, task store.Sub2Import, detail map[string]any) error {
+func (s *sub2ImportService) applyDeliveryGroups(ctx context.Context, recoveryTask store.AccountRecoveryTask, task store.Sub2Import, detail map[string]any, fillEmptyOnly bool) error {
 	if recoveryTask.Purpose != "delivery" || !matchesImportMarker(detail, task) {
+		if fillEmptyOnly {
+			return &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
+		}
+		return nil
+	}
+	// Later logins preserve administrator changes to a previously delivered account.
+	prior, err := s.store.HasEarlierCompletedDelivery(ctx, recoveryTask.AccountID, recoveryTask.DeliveryID)
+	if err != nil || prior {
+		return err
+	}
+	currentGroups, valid := sub2GroupIDs(detail)
+	if !valid {
+		return &recoveryOperationError{Code: "protocol_error"}
+	}
+	if fillEmptyOnly && len(currentGroups) > 0 {
 		return nil
 	}
 	payload, err := s.store.GetSub2ImportPayload(ctx, task.ID)
@@ -134,24 +149,14 @@ func (s *sub2ImportService) applyDeliveryGroups(ctx context.Context, recoveryTas
 	marker, _ := request.Data.Accounts[0].Extra["kkai_auth_import"].(map[string]any)
 	raw, selected := marker["target_group_ids"].([]any)
 	if !selected {
+		if fillEmptyOnly {
+			return &recoveryOperationError{Code: "initial_groups_unconfirmed", RequiresAction: true}
+		}
 		return nil
 	} // Older and externally linked imports retain their groups.
-	expected := []int64{}
-	for _, id := range raw {
-		expected = append(expected, int64(toFloat(id)))
-	}
-	slices.Sort(expected)
-	// Later logins preserve administrator changes to a previously delivered account.
-	prior, err := s.store.HasEarlierCompletedDelivery(ctx, recoveryTask.AccountID, recoveryTask.DeliveryID)
-	if err != nil {
-		return err
-	}
-	if prior {
-		return nil
-	}
-	currentGroups, valid := sub2GroupIDs(detail)
-	if !valid {
-		return &recoveryOperationError{Code: "protocol_error"}
+	expected, valid := sub2GroupIDs(map[string]any{"group_ids": raw})
+	if !valid || fillEmptyOnly && len(expected) == 0 {
+		return &recoveryOperationError{Code: "initial_groups_unconfirmed", RequiresAction: true}
 	}
 	// A confirmed operator choice is consumed only after the remote account has
 	// been rechecked. The worker never infers permission from a stale snapshot.
@@ -186,6 +191,9 @@ func (s *sub2ImportService) applyDeliveryGroups(ctx context.Context, recoveryTas
 		return &recoveryOperationError{Code: "protocol_error"}
 	}
 	if len(remoteGroups) > 0 {
+		if fillEmptyOnly {
+			return nil
+		}
 		return recoveryGroupConflictError(remoteGroups, expected)
 	}
 	if recoveryAccountDisabled(current) {
