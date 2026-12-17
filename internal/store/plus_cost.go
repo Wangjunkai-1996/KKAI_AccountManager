@@ -280,33 +280,35 @@ END;`)
 	return tx.Commit()
 }
 
-// Recover the last evidenced Plus period. A current plan alone cannot prove
-// any previous periods, nor prove zero usage on a legacy account.
+// Price the initial inventory once, including retired accounts whose recorded
+// plan is still Plus. Earlier Plus logins only help date the current period.
 func backfillPlusTx(ctx context.Context, tx *sql.Tx) error {
+	const batch = "legacy-initial"
+	result, err := tx.ExecContext(ctx, `INSERT INTO plus_batches(id,submitted_fen,price_fen) VALUES(?,500,500) ON CONFLICT(id) DO NOTHING`, batch)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
 	const otherPlan = `lower(trim(n.plan_type)) IN ('free',` + freeListPaidPlans + `) AND lower(trim(n.plan_type))<>'plus'`
-	rows, err := tx.QueryContext(ctx, `WITH history AS (
-		SELECT a.id,a.created_at,a.plan_type,MAX(l.id) last_plus
-		FROM accounts a LEFT JOIN login_attempts l ON l.account_id=a.id AND l.status='success' AND lower(trim(l.plan_type))='plus'
-		WHERE NOT EXISTS(SELECT 1 FROM plus_costs WHERE account_id=a.id)
-		GROUP BY a.id HAVING last_plus IS NOT NULL OR lower(trim(a.plan_type))='plus')
-	SELECT h.id,COALESCE((SELECT MIN(p.finished_at) FROM login_attempts p
-	 WHERE p.account_id=h.id AND p.status='success' AND lower(trim(p.plan_type))='plus' AND p.finished_at>0
-	 AND p.id>COALESCE((SELECT MAX(n.id) FROM login_attempts n WHERE n.account_id=h.id AND n.status='success'
-	   AND `+otherPlan+` AND n.id<h.last_plus),0)),h.created_at),
-	 COALESCE((SELECT MIN(n.finished_at) FROM login_attempts n WHERE n.account_id=h.id AND n.status='success'
-	   AND `+otherPlan+` AND n.id>h.last_plus AND n.finished_at>0),0),
-	 a.status,a.sub2_policy,a.updated_at FROM history h JOIN accounts a ON a.id=h.id`)
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,COALESCE((SELECT MIN(p.finished_at) FROM login_attempts p
+	 WHERE p.account_id=a.id AND p.status='success' AND lower(trim(p.plan_type))='plus' AND p.finished_at>0
+	 AND p.id>COALESCE((SELECT MAX(n.id) FROM login_attempts n WHERE n.account_id=a.id AND n.status='success'
+	   AND `+otherPlan+`),0)),a.created_at),
+	 a.status,a.sub2_policy,a.updated_at FROM accounts a
+	 WHERE lower(trim(a.plan_type))='plus' AND NOT EXISTS(SELECT 1 FROM plus_costs WHERE account_id=a.id)`)
 	if err != nil {
 		return err
 	}
 	type legacy struct {
 		Account
-		start, end, updated int64
+		start, updated int64
 	}
 	var history []legacy
 	for rows.Next() {
 		var h legacy
-		if err := rows.Scan(&h.ID, &h.start, &h.end, &h.Status, &h.Sub2Policy, &h.updated); err != nil {
+		if err := rows.Scan(&h.ID, &h.start, &h.Status, &h.Sub2Policy, &h.updated); err != nil {
 			rows.Close()
 			return err
 		}
@@ -318,24 +320,11 @@ func backfillPlusTx(ctx context.Context, tx *sql.Tx) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(history) == 0 {
-		return nil
-	}
-	// The pre-ledger inventory was purchased at ¥5 per account. Keep this
-	// separate from new submissions, where an omitted price stays unknown.
-	const batch = "legacy-initial"
-	if _, err := tx.ExecContext(ctx, `INSERT INTO plus_batches(id,submitted_fen,price_fen) VALUES(?,500,500) ON CONFLICT(id) DO NOTHING`, batch); err != nil {
-		return err
-	}
 	for _, h := range history {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO plus_costs(account_id,email,batch_id,started_at) SELECT id,email,?,? FROM accounts WHERE id=?`, batch, h.start, h.ID); err != nil {
 			return err
 		}
-		if h.end > 0 {
-			if err := observePlusPlanTx(ctx, tx, h.ID, 0, h.end, "free"); err != nil {
-				return err
-			}
-		} else if h.IsTerminalUnavailable() {
+		if h.IsTerminalUnavailable() {
 			if err := closeTerminalPlusTx(ctx, tx, h.ID, h.updated); err != nil {
 				return err
 			}

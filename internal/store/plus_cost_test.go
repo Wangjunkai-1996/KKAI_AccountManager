@@ -174,11 +174,15 @@ func TestPlusBindingLossAndLocalRemoval(t *testing.T) {
 func TestPlusMigrationGroupAndManualEnd(t *testing.T) {
 	s, dir := testStore(t)
 	ctx := t.Context()
-	if _, err := s.db.Exec(`INSERT INTO accounts(email,password_cipher,status,plan_type,created_at,updated_at)
+	// Simulate an installation without the initial batch marker.
+	if _, err := s.db.Exec(`DELETE FROM plus_batches WHERE id='legacy-initial';
+	INSERT INTO accounts(email,password_cipher,status,plan_type,created_at,updated_at)
 	VALUES('legacy@example.test',X'','active','plus',10,20),('retired@example.test',X'','deleted','plus',5,40),
-	('upgraded@example.test',X'','active','team',5,60);
+	('upgraded@example.test',X'','active','team',5,60),('free@example.test',X'','active','free',5,60),
+	('unknown@example.test',X'','active',NULL,5,60),('returned@example.test',X'','active',' Plus ',5,60);
 	INSERT INTO login_attempts(account_id,status,plan_type,started_at,finished_at)
-	VALUES(3,'success','plus',10,11),(3,'success','team',20,21)`); err != nil {
+	VALUES(3,'success','plus',10,11),(3,'success','team',20,21),(4,'success','plus',10,11),(4,'success','free',20,21),
+	(5,'success','plus',10,11),(6,'success','plus',10,11),(6,'success','team',20,21),(6,'success','plus',30,31)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -196,8 +200,8 @@ func TestPlusMigrationGroupAndManualEnd(t *testing.T) {
 	if err != nil || len(rows) != 3 {
 		t.Fatalf("%+v %v", rows, err)
 	}
-	a, b, c := plusRow(t, s, 1), plusRow(t, s, 2), plusRow(t, s, 3)
-	if a.StartedAt != 10 || b.EndedAt != 40 || b.USD != nil || !b.Review || c.StartedAt != 11 || c.EndedAt != 21 {
+	a, b, c := plusRow(t, s, 1), plusRow(t, s, 2), plusRow(t, s, 6)
+	if a.StartedAt != 10 || b.EndedAt != 40 || b.USD != nil || !b.Review || c.StartedAt != 31 || c.EndedAt != 0 {
 		t.Fatalf("%+v", rows)
 	}
 	for _, row := range rows {
@@ -210,8 +214,14 @@ func TestPlusMigrationGroupAndManualEnd(t *testing.T) {
 	}
 	newA := plusObservation(t, s, "new-a@example.test", &PlusBatchInput{BatchID: "batch-empty"}, "plus", nil)
 	newB := plusObservation(t, s, "new-b@example.test", nil, "plus", nil)
+	if _, err = s.db.Exec(`UPDATE accounts SET plan_type='plus' WHERE id=3`); err != nil {
+		t.Fatal(err)
+	}
 	if err = s.migratePlusCosts(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = s.GetPlusCost(ctx, "fixture", 3); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("later plan change triggered historical pricing: %v", err)
 	}
 	if old := plusRow(t, s, b.AccountID); old.PriceFen == nil || *old.PriceFen != 0 {
 		t.Fatalf("overwrote corrected price: %+v", old)
