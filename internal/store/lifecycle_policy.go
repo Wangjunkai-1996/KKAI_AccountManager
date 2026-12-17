@@ -413,6 +413,9 @@ func finalizeTerminalUnavailableTx(ctx context.Context, tx *sql.Tx, accountID in
 	if err != nil {
 		return err
 	}
+	if err := closeTerminalPlusTx(ctx, tx, accountID, now); err != nil {
+		return err
+	}
 	return cancelPlanConfirmationsTx(ctx, tx, accountID, currentAttemptID)
 }
 

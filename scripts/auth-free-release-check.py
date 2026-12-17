@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 
 from auth_ops import open_local
 
-ASSETS = {'/': 'index.html', '/api/client.js': 'client.js',
+ASSETS = {'/': 'index.html', '/api/client.js': 'client.js', '/api/plus-cost.js': 'plus-cost.js',
           '/api/account-checks.js': 'account-checks.js',
           '/api/free-image-supply.js': 'free-image-supply.js', '/api/image-supply-quota.js': 'image-supply-quota.js',
           '/api/image-batch-login.js': 'image-batch-login.js'}

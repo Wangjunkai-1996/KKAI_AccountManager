@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/accountstate"
@@ -46,6 +47,7 @@ type sub2ImportService struct {
 	costMu         sync.Mutex
 	costCache      map[int64]sub2CostCacheEntry
 	costSlots      chan struct{}
+	plusEnabled    atomic.Bool
 }
 
 // The history page polls frequently. Cache successful read-only detail
@@ -1781,6 +1783,11 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 			if err := s.store.InspectionPauseConfirmed(ctx, intent); err != nil {
 				return err
 			}
+		}
+		// Read billing while the verified account is paused, before the final
+		// list and authorization checks. A missing reading never vetoes cleanup.
+		if s.plusEnabled.Load() {
+			s.checkPlusCostBeforeCleanup(ctx, task)
 		}
 		// The standard DELETE cascades to Spark shadows. Check the paged
 		// account list before deleting so retirement only targets the bound ID.

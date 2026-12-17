@@ -32,10 +32,14 @@ var (
 // Credentials are the sensitive values needed to log in again. They are never
 // returned by ListAccounts or serialized by the history endpoint.
 type Credentials struct {
-	Email      string
-	Password   string
-	TOTPSecret string
-	Proxy      string
+	PlusBatch *PlusBatchInput `json:"-"`
+	// Keep the original purchase's unused-account evidence through the
+	// first plan recheck. Never infer this from an ordinary later attempt.
+	firstPlanRecheck bool
+	Email            string
+	Password         string
+	TOTPSecret       string
+	Proxy            string
 	// ExistingAccountID makes BeginAttempt require this identity, preventing a
 	// stale history login from recreating a deleted account. Zero allows creation.
 	ExistingAccountID int64
@@ -266,6 +270,10 @@ func Open(dbPath, keyPath string) (*Store, error) {
 	if err = s.migrateImageSupply(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err = s.migratePlusCosts(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("initialize Plus costs: %w", err)
 	}
 	if err = s.convergeTerminalCredentials(context.Background()); err != nil {
 		db.Close()
@@ -696,6 +704,7 @@ func (s *Store) BeginAttempt(ctx context.Context, credentials Credentials) (Acco
 	ownerRelease := attempt.Release
 	credentials.ExistingAccountID = account.ID
 	credentials.SingleAttempt = true
+	credentials.firstPlanRecheck = true
 	attempt.ContinueFirstLogin = func(ctx context.Context) (Attempt, error) {
 		ownerMu.Lock()
 		defer ownerMu.Unlock()
@@ -766,6 +775,13 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 	if err != nil {
 		release()
 		return Account{}, Attempt{}, err
+	}
+	fresh := errors.Is(existingErr, sql.ErrNoRows) || credentials.firstPlanRecheck
+	if credentials.PlusBatch != nil || fresh {
+		if err = stagePlusBatchTx(ctx, tx, accountID, attemptID, now, credentials.PlusBatch, fresh); err != nil {
+			release()
+			return Account{}, Attempt{}, err
+		}
 	}
 	if expected := credentials.ExpectedBinding; expected != nil {
 		var matches bool
@@ -1440,6 +1456,9 @@ func (s *Store) finishAttemptTx(ctx context.Context, tx *sql.Tx, id int64, succe
 		if _, err = tx.ExecContext(ctx, `UPDATE login_attempts SET status='success',plan_type=?,chatgpt_account_id=?,organization_id=?,observation_source='oauth_login',access_token_expires_at=?,finished_at=?,duration_ms=? WHERE id=?`, result.PlanType, result.ChatGPTAccountID, result.OrganizationID, result.AccessTokenExpiresAt, now, duration, id); err != nil {
 			return err
 		}
+		if err := observePlusPlanTx(ctx, tx, accountID, id, now, result.PlanType); err != nil {
+			return err
+		}
 		if err := s.reconcileImagePlanTx(ctx, tx, accountID, id); err != nil {
 			return err
 		}
@@ -1584,6 +1603,9 @@ func (s *Store) DeleteAccountByID(ctx context.Context, id int64) error {
 		return ErrAccountBusy
 	}
 	if err := retireImageBindingsTx(ctx, tx, id, "source_deleted"); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE plus_costs SET ended_at=?,reason='本地删除，已停止跟踪' WHERE account_id=? AND ended_at=0`, time.Now().Unix(), id); err != nil {
 		return err
 	}
 	// These are local snapshots only. Deleting AUTH history never deletes the

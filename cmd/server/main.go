@@ -34,6 +34,9 @@ var indexHTML string
 //go:embed client.js
 var clientJS string
 
+//go:embed plus-cost.js
+var plusCostJS string
+
 //go:embed free-image-supply.js
 var freeImageSupplyJS string
 
@@ -119,6 +122,7 @@ var (
 
 type LoginRequest struct {
 	expectedBinding *store.HistoryBindingExpectation
+	PlusBatch       *store.PlusBatchInput  `json:"plus_batch,omitempty"`
 	DeliveryOptions *store.DeliveryOptions `json:"delivery_options,omitempty"`
 	AutoDeliver     bool                   `json:"auto_deliver"`
 	Email           string                 `json:"email"`
@@ -181,6 +185,7 @@ func runServer() error {
 	}()
 	sub2Importer = newSub2ImportService(loginHistory)
 	defer sub2Importer.Stop()
+	sub2Importer.startPlusSync()
 	accountChecker = newAccountCheckService(loginHistory, *proxy, *upstreamProxy)
 
 	// 创建登录服务
@@ -219,6 +224,11 @@ func runServer() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", serveIndex)
 	mux.HandleFunc("/api/client.js", serveClientJS)
+	mux.HandleFunc("/api/plus-cost.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.WriteString(w, plusCostJS)
+	})
 	mux.HandleFunc("/api/account-checks.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -255,6 +265,7 @@ func runServer() error {
 	mux.HandleFunc("/api/proxy-check", corsMiddleware(handleProxyCheck(service)))
 	mux.HandleFunc("/api/history/login", corsMiddleware(handleHistoryLogin(service)))
 	mux.HandleFunc("/api/history/usage", corsMiddleware(sub2Importer.handleRecentAccountCosts))
+	mux.HandleFunc("/api/plus-costs", corsMiddleware(sub2Importer.handlePlusCosts))
 	mux.HandleFunc("/api/history/", corsMiddleware(handleHistoryDelete()))
 	mux.HandleFunc("/api/history", corsMiddleware(handleHistory()))
 	mux.HandleFunc("/api/sub2/import-settings", corsMiddleware(sub2Importer.handleImportSettings))
@@ -450,6 +461,9 @@ func decodeLoginRequest(w http.ResponseWriter, r *http.Request) (LoginRequest, i
 			status = http.StatusRequestEntityTooLarge
 		}
 		return LoginRequest{}, status, errors.New("请求格式错误: " + decodeErr.Error())
+	}
+	if batch := req.PlusBatch; batch != nil && (!strings.HasPrefix(batch.BatchID, "batch-") || !store.IsValidPlusBatch(batch)) {
+		return LoginRequest{}, http.StatusBadRequest, errors.New("Plus 批次编号或单价无效")
 	}
 	return req, http.StatusOK, nil
 }

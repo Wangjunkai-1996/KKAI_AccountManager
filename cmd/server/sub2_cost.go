@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
@@ -30,6 +31,8 @@ type recentAccountCost struct {
 	Stale             bool     `json:"stale,omitempty"`
 	Error             string   `json:"error,omitempty"`
 	Unknown           bool     `json:"unknown,omitempty"`
+	readAt            time.Time
+	history           []plusUsageDay
 }
 
 type sub2CostCacheEntry struct {
@@ -114,6 +117,11 @@ func (s *sub2ImportService) handleRecentAccountCosts(w http.ResponseWriter, r *h
 					stats.Error = recentAccountCostError
 				} else if remoteID > 0 {
 					stats = s.recentAccountCost(ctx, remoteID)
+					if s.plusEnabled.Load() && !stats.readAt.IsZero() && !stats.Stale {
+						if row, err := s.store.GetPlusCost(ctx, s.destinationKey, id); err == nil && row.EndedAt == 0 && row.RemoteID == remoteID {
+							s.savePlusCost(ctx, row, stats, false)
+						}
+					}
 				}
 				resultMu.Lock()
 				response.Stats[id] = stats
@@ -141,8 +149,12 @@ func (s *sub2ImportService) recentAccountCostRemoteID(ctx context.Context, accou
 }
 
 func (s *sub2ImportService) recentAccountCost(ctx context.Context, remoteID int64) recentAccountCost {
+	return s.readAccountCost(ctx, remoteID, false)
+}
+
+func (s *sub2ImportService) readAccountCost(ctx context.Context, remoteID int64, fresh bool) recentAccountCost {
 	s.costMu.Lock()
-	if entry, ok := s.costCache[remoteID]; ok && time.Now().Before(entry.expiresAt) {
+	if entry, ok := s.costCache[remoteID]; !fresh && ok && time.Now().Before(entry.expiresAt) {
 		s.costMu.Unlock()
 		return entry.stats
 	}
@@ -161,19 +173,30 @@ func (s *sub2ImportService) recentAccountCost(ctx context.Context, remoteID int6
 	s.costMu.Lock()
 	entry, found := s.costCache[remoteID]
 	s.costMu.Unlock()
-	if found && time.Now().Before(entry.expiresAt) {
+	if !fresh && found && time.Now().Before(entry.expiresAt) {
 		return entry.stats
 	}
 	var payload struct {
 		Summary *recentAccountCost `json:"summary"`
+		History json.RawMessage    `json:"history"`
 	}
+	started := time.Now()
 	err := s.apiJSON(ctx, http.MethodGet, "/admin/accounts/"+strconv.FormatInt(remoteID, 10)+"/stats", url.Values{"days": {"90"}}, &payload)
 	valid := err == nil && validRecentAccountCost(payload.Summary)
 	stats := recentAccountCost{}
 	if valid {
 		stats = *payload.Summary
+		now := time.Now()
+		// Sub2 versions return 90, or 91 when counting the exclusive upper bound.
+		if !stats.Stale && !stats.Unknown && stats.Error == "" && (stats.Days == recentAccountCostDays || stats.Days == recentAccountCostDays+1) &&
+			plusDay(started).Equal(plusDay(now)) {
+			stats.readAt = started
+			if len(payload.History) > 0 && (json.Unmarshal(payload.History, &stats.history) != nil || len(stats.history) > recentAccountCostDays) {
+				stats.history = nil
+			}
+		}
 		stats.Days = recentAccountCostDays
-		stats.CheckedAt = time.Now().UTC().Format(time.RFC3339)
+		stats.CheckedAt = now.UTC().Format(time.RFC3339)
 		stats.Stale, stats.Unknown, stats.Error = false, false, ""
 	}
 	return s.cacheRecentAccountCost(remoteID, stats, valid)
@@ -216,6 +239,11 @@ func (s *sub2ImportService) cacheRecentAccountCost(remoteID int64, stats recentA
 		}
 		delete(s.costCache, oldestID)
 	}
-	s.costCache[remoteID] = sub2CostCacheEntry{stats: stats, expiresAt: time.Now().Add(ttl)}
+	now := time.Now()
+	expires := now.Add(ttl)
+	if midnight := plusDay(now).AddDate(0, 0, 1); midnight.Before(expires) {
+		expires = midnight
+	}
+	s.costCache[remoteID] = sub2CostCacheEntry{stats: stats, expiresAt: expires}
 	return stats
 }

@@ -86,7 +86,7 @@ function viewingFreeAccounts() {
 const historyActionBar = document.getElementById('historyActionBar');
 function updateActionBar(selectedCount, hadFocus = historyActionBar.contains(document.activeElement)) {
     const inHistory = document.getElementById('panel-history').classList.contains('active');
-    const hide = selectedCount === 0 || !inHistory || viewingFreeAccounts();
+    const hide = selectedCount === 0 || !inHistory || viewingFreeAccounts() || window.PlusCost?.isOpen() === true;
     const restoreFocus = hide && inHistory && hadFocus;
     historyActionBar.hidden = hide;
     if (restoreFocus) (historySelectAll.disabled ? document.getElementById('tab-history') : historySelectAll).focus();
@@ -401,6 +401,7 @@ function renderAccountPreflight() {
     const report = analyzeAccountInput(accountsInput.value);
     accountPreflight.hidden = !accountsInput.value.trim();
     accountCount.textContent = `${report.accounts.length} 个账号`;
+    window.PlusCost?.preview(report.accounts.length);
     const issueItems = [...report.errors.map(item => `第 ${item.line} 行：${item.reason}`),
         ...report.duplicates.map(item => `第 ${item.line} 行：${escapeHTML(item.email)} 与前面账号重复`)].slice(0, 8);
     accountPreflight.innerHTML = `
@@ -710,6 +711,8 @@ startBtn.addEventListener('click', async () => {
             alert('有账号的上次登录结果尚未核对，请先点击“核对结果”并查看账号历史。');
             return;
         }
+        const plusBatch = window.PlusCost?.newBatch();
+        if (plusBatch === false) return;
         const autoDeliver = autoDeliveryConfigured === true && Boolean(autoDeliverToggle?.checked);
         let autoDeliveryOptions = null;
         if (autoDeliver) {
@@ -727,6 +730,7 @@ startBtn.addEventListener('click', async () => {
             status: 'pending',
             message: '等待处理',
             result: null,
+            plusBatch,
             autoDeliver,
             deliveryOptions: autoDeliver ? copyDeliveryOptions(autoDeliveryOptions) : null
         }));
@@ -3152,7 +3156,7 @@ async function deleteHistoryAccounts(ids) {
     const pageIDs = new Set(getHistoryPageAccounts(getFilteredHistoryAccounts()).map(account => account.id));
     const hiddenCount = selected.filter(account => !pageIDs.has(account.id)).length;
     const subject = selected.length === 1 ? `账号 ${historyAccountName(selected[0])}` : `选中的 ${selected.length} 个账号`;
-    const prompt = `确认删除${subject}的 AUTH 本地凭据和登录历史吗？${hiddenCount ? `\n其中 ${hiddenCount} 个不在当前页（包含其他页或筛选外账号）。` : ''}\n\n此操作不可撤销；不会删除 Sub2 中已导入的账号。已接入生图的账号会登记移除，可在生图供应页查看进度。正在登录、导入中或导入待核对的账号会保留并提示原因。`;
+    const prompt = `确认删除${subject}的 AUTH 本地凭据和登录历史吗？${hiddenCount ? `\n其中 ${hiddenCount} 个不在当前页（包含其他页或筛选外账号）。` : ''}\n\n此操作不可撤销。不会删除 Sub2 中已导入的账号。Plus 成本记录（含邮箱）将保留，未结束的记录会停止跟踪。已接入生图的账号会登记移除，可在生图供应页查看进度。正在登录、导入中或导入待核对的账号会保留并提示原因。`;
     if (!await confirmAction({ title: '删除账号记录', message: prompt, confirmLabel: '确认删除', danger: true }) || historyActionsLocked()) return;
     historyBatchRunning = true;
     historyBatchSummary = '';
@@ -3258,6 +3262,7 @@ async function openHistoryDetails(id, trigger = null) {
             payload.recovery_failures_available !== false, payload.recovery_failures_truncated === true,
             Array.isArray(payload.lifecycle_events) ? payload.lifecycle_events : account.lifecycleEvents,
             payload.lifecycle_events_available !== false, payload.credentials_meta);
+        window.PlusCost?.showDetail(account.id, historyDetailBody.querySelector('[data-plus-detail]'), controller.signal);
     } catch (error) {
         if (!isCurrent() || (error.name === 'AbortError' && !timedOut)) return;
         const message = timedOut ? '详情读取超时，请重试' : (error.message || '详情加载失败');
@@ -3411,6 +3416,7 @@ function renderHistoryDetail(account, attempts, recoveryFailures = [], recoveryF
             <div class="history-detail-stat">Sub2 状态 / 调度<br><strong>${renderSub2Status(current)}</strong><br>${escapeHTML(pool.label)}</div>
             <div class="history-detail-stat">Sub2 状态读取时间<br><strong>${formatHistoryTime(sub2.checkedAt)}</strong></div>
             <div class="history-detail-stat" data-history-detail-cost>${renderHistoryCost(current, true)}</div>
+            <div class="history-detail-stat" data-plus-detail hidden></div>
             <div class="history-detail-stat">5 小时使用额度<br><strong>${escapeHTML(quotaFiveHour)}</strong></div>
             <div class="history-detail-stat">7 天使用额度<br><strong>${escapeHTML(quotaSevenDay)}</strong></div>
             <div class="history-detail-stat">7 天 Sonnet<br><strong>${escapeHTML(quotaSevenDaySonnet)}</strong></div>
@@ -3910,6 +3916,7 @@ async function runAccounts(targetAccounts) {
     if (targetAccounts.some(account => (account.autoDeliver ?? autoDeliver) && !account.deliveryOptions) && !await prepareDeliveryBatch()) return;
     if (processing || historyBatchRunning) return;
     processing = true;
+    window.PlusCost?.begin(targetAccounts === accounts);
     const controller = new AbortController();
     loginBatchController = controller;
     const frozenOptions = deliveryBatchOptions ? copyDeliveryOptions(deliveryBatchOptions) : null;
@@ -3959,6 +3966,7 @@ async function runAccounts(targetAccounts) {
         document.body.classList.remove('processing');
         exportBtn.disabled = results.length === 0;
         refreshHistoryBtn.disabled = false;
+        window.PlusCost?.finish(accounts);
         await loadHistory();
         importSub2Btn.disabled = results.length === 0;
         renderStatus();
@@ -4070,6 +4078,7 @@ async function loginAccount(account, proxy, signal) {
                     totp_secret: account.totp_secret,
                     proxy,
                     auto_deliver: account.autoDeliver === true,
+                    ...(account.plusBatch ? { plus_batch: account.plusBatch } : {}),
                     ...(account.deliveryOptions ? { delivery_options: account.deliveryOptions } : {})
                 }),
                 signal: requestSignal

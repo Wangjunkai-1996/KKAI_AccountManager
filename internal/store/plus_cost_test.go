@@ -1,0 +1,268 @@
+package store
+
+import (
+	"errors"
+	"math"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func plusObservation(t *testing.T, s *Store, email string, batch *PlusBatchInput, plan string, failure *Failure) int64 {
+	t.Helper()
+	a, attempt, err := s.BeginAttempt(t.Context(), Credentials{Email: email, Password: "fixture", PlusBatch: batch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attempt.Release()
+	if err = s.FinishAttempt(t.Context(), attempt.ID, failure == nil, &Result{PlanType: plan}, failure); err != nil {
+		t.Fatal(err)
+	}
+	return a.ID
+}
+
+func plusRow(t *testing.T, s *Store, accountID int64) PlusCost {
+	t.Helper()
+	row, err := s.GetPlusCost(t.Context(), "fixture", accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+func TestPlusBatchAndLifecycle(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	fen := int64(500)
+	batch := &PlusBatchInput{BatchID: "batch-one", PriceFen: &fen}
+	first := plusObservation(t, s, "a@example.test", batch, "", &Failure{Stage: "mfa", Code: "totp_rejected", HTTPStatus: 429})
+	if row := plusRow(t, s, first); !row.Pending || row.EndedAt != 0 || row.USD != nil {
+		t.Fatalf("pending: %+v", row)
+	}
+	plusObservation(t, s, "a@example.test", &PlusBatchInput{BatchID: "batch-two"}, " Plus ", nil)
+	b := plusObservation(t, s, "b@example.test", batch, "plus", nil)
+	plusObservation(t, s, "free@example.test", batch, "free", nil)
+	plusObservation(t, s, "unknown@example.test", nil, "", nil)
+	rows, err := s.ListPlusCosts(ctx, "fixture")
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("list: %+v, %v", rows, err)
+	}
+	for _, row := range rows {
+		if row.Pending || row.BatchID != batch.BatchID || row.PriceFen == nil || *row.PriceFen != 500 {
+			t.Fatalf("batch changed: %+v", row)
+		}
+	}
+	if err := s.SetPlusPrice(ctx, batch.BatchID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if row := plusRow(t, s, first); row.PriceFen == nil || *row.PriceFen != 0 {
+		t.Fatalf("price: %+v", row)
+	}
+	var original int64
+	if err := s.db.QueryRow(`SELECT old_fen FROM plus_price_changes WHERE batch_id='batch-one' AND new_fen=0`).Scan(&original); err != nil || original != 500 {
+		t.Fatal(original, err)
+	}
+	plusObservation(t, s, "b@example.test", nil, "", &Failure{Stage: "mfa", Code: "totp_rejected", HTTPStatus: 401})
+	if row := plusRow(t, s, b); row.EndedAt <= 0 || row.Reason != "二次验证被拒，已退役" || !row.Settled || row.USD == nil || *row.USD != 0 {
+		t.Fatalf("confirmed unused: %+v", row)
+	}
+	plusObservation(t, s, "a@example.test", nil, "", &Failure{Stage: "password", Code: "password_rejected", Retryable: true})
+	if row := plusRow(t, s, first); row.EndedAt != 0 || row.Pending {
+		t.Fatalf("transient: %+v", row)
+	}
+	plusObservation(t, s, "a@example.test", nil, "free", nil)
+	if row := plusRow(t, s, first); row.EndedAt == 0 || row.Reason != "已不再是 Plus" {
+		t.Fatalf("ended: %+v", row)
+	}
+	plusObservation(t, s, "a@example.test", &PlusBatchInput{BatchID: "batch-two"}, "plus", nil)
+	if row := plusRow(t, s, first); row.BatchID != "batch-two" || row.EndedAt != 0 || row.PriceFen != nil {
+		t.Fatalf("new period: %+v", row)
+	}
+}
+
+func TestPlusSnapshotSurvivesCleanup(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	id := plusObservation(t, s, "snap@example.test", nil, "plus", nil)
+	task, _, err := s.CreateOrGetSub2Import(ctx, "fixture", id, "fixture-op", "key", []byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.UpdateSub2Import(ctx, task.ID, "imported", true, 14, ""); err != nil {
+		t.Fatal(err)
+	}
+	initial := plusRow(t, s, id)
+	if initial.RemoteID != 14 || !initial.Exclusive || initial.Review {
+		t.Fatalf("binding: %+v", initial)
+	}
+	if err = s.SavePlusUsage(ctx, initial, math.NaN(), initial.StartedAt); !errors.Is(err, ErrInvalidPlusCost) {
+		t.Fatal(err)
+	}
+	if err = s.SavePlusUsage(ctx, initial, 92, initial.StartedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SavePlusUsage(ctx, initial, 0, initial.StartedAt+1); !errors.Is(err, ErrAccountBusy) {
+		t.Fatal(err)
+	}
+	active := plusRow(t, s, id)
+	plusObservation(t, s, "snap@example.test", nil, "", &Failure{Code: "account_deactivated"})
+	closing := plusRow(t, s, id)
+	if closing.Reason != "官方停用" || closing.EndedAt <= 0 || closing.Settled || !closing.Review || closing.USD == nil || *closing.USD != 92 {
+		t.Fatalf("cutoff: %+v", closing)
+	}
+	if err = s.SavePlusUsage(ctx, active, 101, closing.EndedAt+1); !errors.Is(err, ErrAccountBusy) {
+		t.Fatal(err)
+	}
+	if err = s.SavePlusUsage(ctx, closing, 100, closing.EndedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SavePlusUsage(ctx, closing, 0, closing.EndedAt+2); !errors.Is(err, ErrAccountBusy) {
+		t.Fatal(err)
+	}
+	if err = s.FinalizeOfficialUnavailableAccount(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DeleteSub2ImportBinding(ctx, "fixture", id, 14, task.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	archive := plusRow(t, s, id)
+	if !archive.Settled || archive.Review || archive.EndedAt != closing.EndedAt || archive.USD == nil || *archive.USD != 100 || archive.RemoteID != 0 {
+		t.Fatalf("archive: %+v", archive)
+	}
+}
+
+func TestPlusBindingLossAndLocalRemoval(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	id := plusObservation(t, s, "link@example.test", nil, "plus", nil)
+	task, err := s.LinkSub2Account(ctx, "fixture", id, 25, "linked-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := plusRow(t, s, id)
+	if active.RemoteID != 25 || active.Exclusive {
+		t.Fatalf("linked: %+v", active)
+	}
+	if err = s.SavePlusUsage(ctx, active, 42, active.StartedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.MarkSub2AccountMissing(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	lost := plusRow(t, s, id)
+	if lost.EndedAt != 0 || !lost.Review || lost.RemoteID != 0 || lost.USD == nil || *lost.USD != 42 {
+		t.Fatalf("404: %+v", lost)
+	}
+	if _, err = s.db.Exec(`UPDATE sub2_imports SET state='imported',operation_id='new-op',sub2_account_id=26 WHERE id=?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if row := plusRow(t, s, id); row.RemoteID != 0 || !row.Review {
+		t.Fatalf("rebind: %+v", row)
+	}
+	if err = s.DeleteAccountByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	newID := plusObservation(t, s, "link@example.test", nil, "plus", nil)
+	if row := plusRow(t, s, id); newID == id || row.EndedAt <= 0 || row.Settled || row.USD == nil || *row.USD != 42 || !strings.Contains(row.Reason, "本地删除") {
+		t.Fatalf("removed: %+v", row)
+	}
+	if row := plusRow(t, s, newID); row.USD != nil || row.EndedAt != 0 || row.BatchID == active.BatchID {
+		t.Fatalf("replacement: %+v", row)
+	}
+}
+
+func TestPlusMigrationGroupAndManualEnd(t *testing.T) {
+	s, dir := testStore(t)
+	ctx := t.Context()
+	if _, err := s.db.Exec(`INSERT INTO accounts(email,password_cipher,status,plan_type,created_at,updated_at)
+	VALUES('legacy@example.test',X'','active','plus',10,20),('retired@example.test',X'','deleted','plus',5,40),
+	('upgraded@example.test',X'','active','team',5,60);
+	INSERT INTO login_attempts(account_id,status,plan_type,started_at,finished_at)
+	VALUES(3,'success','plus',10,11),(3,'success','team',20,21)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(dir, "accounts.db"), filepath.Join(dir, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.migratePlusCosts(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.ListPlusCosts(ctx, "fixture")
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("%+v %v", rows, err)
+	}
+	a, b, c := plusRow(t, s, 1), plusRow(t, s, 2), plusRow(t, s, 3)
+	if a.StartedAt != 10 || b.EndedAt != 40 || b.USD != nil || !b.Review || c.StartedAt != 11 || c.EndedAt != 21 {
+		t.Fatalf("%+v", rows)
+	}
+	for _, row := range rows {
+		if row.BatchID != "legacy-initial" || row.PriceFen == nil || *row.PriceFen != 500 {
+			t.Fatalf("historical purchase: %+v", row)
+		}
+	}
+	if err = s.SetPlusPrice(ctx, a.BatchID, 0); err != nil {
+		t.Fatal(err)
+	}
+	newA := plusObservation(t, s, "new-a@example.test", &PlusBatchInput{BatchID: "batch-empty"}, "plus", nil)
+	newB := plusObservation(t, s, "new-b@example.test", nil, "plus", nil)
+	if err = s.migratePlusCosts(); err != nil {
+		t.Fatal(err)
+	}
+	if old := plusRow(t, s, b.AccountID); old.PriceFen == nil || *old.PriceFen != 0 {
+		t.Fatalf("overwrote corrected price: %+v", old)
+	}
+	x, y := plusRow(t, s, newA), plusRow(t, s, newB)
+	if x.PriceFen != nil || y.PriceFen != nil {
+		t.Fatal("new accounts inherited the historical price")
+	}
+	if err = s.GroupPlusCosts(ctx, []int64{x.ID, 999}, "batch-error", 500); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatal(err)
+	}
+	if err = s.GroupPlusCosts(ctx, []int64{x.ID, y.ID}, "batch-backfill", 500); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.GroupPlusCosts(ctx, []int64{x.ID}, "batch-dup", 0); !errors.Is(err, ErrAccountBusy) {
+		t.Fatal(err)
+	}
+	if _, err = s.EndPlusCost(ctx, a.ID, "停止统计"); err != nil {
+		t.Fatal(err)
+	}
+	plusObservation(t, s, a.Email, nil, "plus", nil)
+	if row := plusRow(t, s, 1); row.ID != a.ID || row.EndedAt == 0 || row.BatchID != a.BatchID || !strings.Contains(row.Reason, "停止统计") {
+		t.Fatalf("manual: %+v", row)
+	}
+}
+
+func TestPlusFirstPlanRecheckPreservesPurchase(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	fen := int64(500)
+	a, first, err := s.BeginAttempt(ctx, Credentials{Email: "new@example.test", Password: "fixture", PlusBatch: &PlusBatchInput{BatchID: "batch-new", PriceFen: &fen}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+	if err = s.FinishAttempt(ctx, first.ID, true, &Result{PlanType: "free"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	next, err := first.ContinueFirstLogin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.FinishAttempt(ctx, next.ID, true, &Result{PlanType: "plus"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	row := plusRow(t, s, a.ID)
+	if _, err := s.EndPlusCost(ctx, row.ID, "结束"); err != nil {
+		t.Fatal(err)
+	}
+	row = plusRow(t, s, a.ID)
+	if row.Pending || row.BatchID != "batch-new" || !row.Settled || row.USD == nil || *row.USD != 0 {
+		t.Fatalf("confirmed unused purchase lost: %+v", row)
+	}
+}

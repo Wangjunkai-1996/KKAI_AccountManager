@@ -1229,7 +1229,11 @@
         .login-format { color: var(--text-dim); font-size: .75rem; }
         #accountsInput { display: block; min-height: 112px; height: clamp(112px, 22dvh, 208px); padding: .75rem; font-size: .8125rem; border-radius: 8px; }
         .login-workspace .preflight-panel { margin-top: .5rem; padding: .5rem .65rem; }
-        .login-quick-options { display: block; }
+        .login-quick-options { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: .75rem; margin-bottom: .85rem; }
+        #plusPriceHint, #plusPrice::placeholder { color: var(--text-secondary); }
+        #plusPriceHint.error { color: var(--error); }
+        #plusBatchResult { flex-shrink: 0; margin: 0 0 .8rem; color: var(--text-secondary); font-size: .8125rem; }
+        #panel-login:has(#loginTargetImage:checked) #plusBatchResult { display: none; }
         .login-delivery { border: 1px solid var(--border); border-radius: 10px; padding: .75rem; margin-bottom: .85rem; }
         .login-delivery-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
         .login-delivery-heading .history-setting-toggle { margin: 0; color: var(--text-primary); }
@@ -1884,6 +1888,63 @@
                 flex: 1 0 100%;
             }
         }
+        #plusCosts [hidden], #plusCosts[hidden], #historyAccountsPane[hidden] { display: none !important; }
+        #plusCosts { font-variant-numeric: tabular-nums; font-size: .8125rem; line-height: 1.55; overflow-wrap: anywhere; }
+        #plusCosts .hint, .plus-meta, #plusCostDialog .hint { color: #adb8ba; }
+        #plusCosts .card-title::before { display: none; }
+        #plusCosts .account-table-controls { grid-template-columns: minmax(10rem, 1fr) minmax(33rem, 2fr); margin: 0; }
+        #plusCosts .history-filter-toolbar { grid-template-columns: 1.4fr 1fr 1fr; }
+        #plusCosts .history-filter-toolbar label { min-width: 0; }
+        #plusCosts button, #openPlusCosts { cursor: pointer; min-height: 36px; padding: .4rem .75rem; font-size: .8rem; border-radius: 7px; }
+        #plusCosts button:disabled { cursor: not-allowed; }
+        #plusCosts :is(button, input, select):focus-visible, #openPlusCosts:focus-visible { outline: 2px solid #86a8ff; outline-offset: 2px; }
+        #plusCosts button:hover:not(:disabled), #openPlusCosts:hover { color: #dbe6ff; }
+        #plusStatus:empty, #plusTotals:empty { display: none; }
+        #plusStatus { padding: .55rem 0; color: var(--warning); }
+        #plusTotals { padding-block: .75rem; border-block: 1px solid #343c3e; }
+        #plusTotals strong { font-size: .9375rem; }
+        #plusTotals span, .plus-meta { display: block; font-size: .75rem; }
+        #plusCompare { border-bottom: 1px solid #343c3e; }
+        #plusCompare summary { width: fit-content; padding-block: .65rem; cursor: pointer; color: #c7d0d2; }
+        #plusCompare summary:hover { color: #dbe6ff; }
+        #plusCompare summary:focus-visible { outline: 2px solid #86a8ff; outline-offset: 2px; }
+        #plusCompareScroll { max-height: min(46dvh, 32rem); overflow: auto; }
+        #plusCompareScroll th { position: sticky; top: 0; }
+        #plusCompareScroll :is(th,td):nth-child(n+5) { text-align: right; }
+        #plusCosts .history-list-toolbar { justify-content: flex-start; }
+        #plusCosts .history-select-all { margin: 0; color: #c7d0d2; }
+        #plusCount { margin-left: auto; }
+        .plus-table { border-collapse: collapse; width: 100%; text-align: left; table-layout: fixed; }
+        .plus-table th, .plus-table td { padding: .65rem .7rem; border-bottom: 1px solid #343c3e; }
+        .plus-table th { font-size: .75rem; font-weight: 500; background: #282e30; color: #b5c0c1; }
+        .plus-table tr { background: #1c2123; }
+        .plus-table tr:hover, .plus-table tr:focus-within { background: #283032; }
+        .plus-table th:first-child { width: 28%; }
+        .plus-table th:nth-child(5) { width: 21%; }
+        .plus-table :is(th,td):nth-child(n+2):nth-child(-n+4) { text-align: right; }
+        .plus-table label { display: flex; align-items: center; gap: .6rem; margin: 0; color: inherit; font-size: inherit; }
+        .plus-table input { flex: none; width: 16px; height: 16px; }
+        .plus-table .plus-warning { color: var(--warning); }
+        #plusCosts .plus-batch-link { background: none; color: #b9d0ff; border: 0; padding: 0; text-align: left; text-decoration: underline; text-underline-offset: .18em; font-size: .75rem; }
+        @media (max-width: 860px) {
+            #plusCosts .account-table-controls { grid-template-columns: minmax(0, 1fr); }
+            .plus-table, .plus-table tbody { display: block; }
+            .plus-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+            .plus-table tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; padding: .9rem .6rem; border-bottom: 1px solid #41494b; }
+            .plus-table td { border: 0; padding: 0; }
+            .plus-table td[data-label]::before { content: attr(data-label); display: block; font-size: .75rem; color: #adb8ba; }
+            .plus-table td:first-child { grid-column: 1 / -1; }
+            .plus-table td:nth-child(2) { text-align: left !important; }
+            .plus-table td:nth-child(5) { grid-column: 1 / 3; }
+            .plus-table td:last-child { text-align: right; align-self: center; }
+            #plusCompareScroll td:nth-child(5) { text-align: left; }
+            #plusCosts button { min-height: 40px; }
+        }
+        @media (max-width: 560px) {
+            #plusCosts .history-filter-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            #plusCosts .history-filter-toolbar label:first-child { grid-column: 1 / -1; }
+            #plusCount { margin-left: 0; }
+        }
         .login-target { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 10px 20px; }
         .login-target legend { padding-inline: 5px; color: var(--text-secondary); font-size: 13px; }
         .login-target label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
@@ -2242,6 +2303,11 @@
 
                 <div class="login-quick-options" id="codexLoginOptions">
                     <div>
+                        <label for="plusPrice">Plus 单价（元/号）</label>
+                        <input id="plusPrice" type="text" inputmode="decimal" placeholder="选填，如 5.00" autocomplete="off" aria-describedby="plusPriceHint" disabled>
+                        <p class="hint" id="plusPriceHint" role="status">仅计新 Plus，留空可补价</p>
+                    </div>
+                    <div>
                         <label for="concurrency">登录并发</label>
                         <input type="number" id="concurrency" value="1" min="1" max="10" aria-describedby="concurrencyHint">
                         <p class="hint" id="concurrencyHint">默认逐个处理</p>
@@ -2328,6 +2394,7 @@
                     </div>
                 </div>
                 <p class="hint" id="imageAvailability" hidden></p>
+                <p id="plusBatchResult" role="status" hidden></p>
                 <p class="history-batch-status" id="batchImportStatus" role="status" aria-live="polite" hidden></p>
 
                 <div class="status-grid" id="statusGrid" tabindex="0" role="region" aria-label="账号处理结果">
@@ -2433,7 +2500,7 @@
         <!-- ── 账号表 ── -->
         <div id="panel-history" class="tab-panel" data-tab="history" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden>
             <div class="tab-history-inner" id="historyMain">
-                <div class="card history-card">
+                <div class="card history-card" id="historyAccountsPane">
             <div class="card-header">
                 <h2 class="card-title">账号表</h2>
                 <div class="history-toolbar">
@@ -2443,6 +2510,7 @@
                         <span>自动检测恢复</span>
                     </label>
                     <span class="history-setting-status" id="autoRecoveryStatus" role="status" aria-live="polite"></span>
+                    <button class="btn-secondary" id="openPlusCosts" type="button" aria-controls="plusCosts" disabled>Plus 成本</button>
                     <button class="btn-secondary" id="openFreeAccounts" type="button">生图供应</button>
                     <button class="btn-secondary" id="refreshHistoryBtn" type="button">刷新</button>
                 </div>
@@ -2530,6 +2598,59 @@
                 <button class="btn-secondary" id="historyNextPageBtn" type="button" disabled>下一页</button>
             </div>
                 </div>
+                <section class="card history-card" id="plusCosts" aria-labelledby="plusTitle" hidden>
+                    <div class="card-header">
+                        <h2 class="card-title" id="plusTitle" tabindex="-1">Plus 成本</h2>
+                        <div class="history-toolbar">
+                            <button type="button" class="btn-secondary" id="plusRefresh">刷新</button>
+                            <button type="button" class="btn-secondary" id="closePlusCosts">返回账号表</button>
+                        </div>
+                    </div>
+                    <p class="hint">成本倍率 = 购入价（元）÷ Sub2 标准用量（美元），越低越省。最多计入近 90 天，结束时保存最后一次核对结果。</p>
+                    <div class="account-table-controls">
+                        <div class="input-group">
+                            <label for="plusSearch">搜索账号</label>
+                            <input id="plusSearch" type="search" placeholder="邮箱或 AUTH ID" autocomplete="off">
+                        </div>
+                        <div class="history-filter-toolbar">
+                            <label>购入批次<select id="plusBatch"><option value="">全部批次</option></select></label>
+                            <label>失效原因<select id="plusReason"><option value="">全部状态</option></select></label>
+                            <label>排序<select id="plusSort">
+                                <option value="recent">最近添加</option>
+                                <option value="asc">倍率从低到高</option>
+                                <option value="desc">倍率从高到低</option>
+                            </select></label>
+                        </div>
+                    </div>
+                    <p id="plusStatus" role="status"></p>
+                    <div id="plusTotals"></div>
+                    <details id="plusCompare" hidden>
+                        <summary id="plusCompareTitle">按批次对比</summary>
+                        <div id="plusCompareScroll" tabindex="0" role="region" aria-label="已定价批次对比">
+                            <table class="plus-table" aria-label="已定价批次汇总">
+                                <thead><tr><th>批次 / Plus 数量</th><th>单价</th><th>总成本</th><th>标准用量</th><th>综合倍率（元/美元）</th><th>已结束</th></tr></thead>
+                                <tbody id="plusCompareRows"></tbody>
+                            </table>
+                        </div>
+                    </details>
+                    <div class="history-list-toolbar">
+                        <button class="btn-secondary" id="plusEditBatch" type="button" hidden>修改整批单价</button>
+                        <label class="history-select-all" id="plusSelectLabel" hidden><input type="checkbox" id="plusSelect">选本页待补价账号</label>
+                        <button class="btn-secondary" id="plusGroup" type="button" hidden>归批补价</button>
+                        <button class="btn-secondary" id="plusClear" type="button" hidden>清空选择</button>
+                        <span class="plus-meta" id="plusCount" role="status"></span>
+                    </div>
+                    <table class="plus-table" id="plusTable" aria-label="Plus 账号成本明细">
+                        <thead><tr><th>账号 / 购入批次</th><th>购入价</th><th>标准用量</th><th>倍率（元/美元）</th><th>使用状态 / 同步时间</th><th>操作</th></tr></thead>
+                        <tbody id="plusRows"></tbody>
+                    </table>
+                    <p id="plusEmpty" class="empty-state" hidden></p>
+                    <div class="history-pagination" id="plusPagination" aria-label="成本记录分页" hidden>
+                        <span id="plusPage"></span>
+                        <button id="plusPrev" class="btn-secondary" type="button">上一页</button>
+                        <button id="plusNext" class="btn-secondary" type="button">下一页</button>
+                    </div>
+                </section>
             </div>
             <section class="tab-history-inner" id="freePanel" aria-labelledby="freeTitle" hidden>
                 <div class="qs-window">
@@ -2747,7 +2868,28 @@
         </form>
     </dialog>
 
+    <dialog class="history-detail-panel action-confirm-dialog account-form-dialog" id="plusCostDialog" aria-labelledby="plusEditTitle" aria-describedby="plusEditHint">
+        <form id="plusEditForm">
+            <h3 id="plusEditTitle"></h3>
+            <p class="hint" id="plusEditHint"></p>
+            <div class="input-group">
+                <label id="plusEditLabel" for="plusEditValue"></label>
+                <input id="plusEditValue" type="text" required autocomplete="off" aria-describedby="plusEditStatus">
+                <select id="plusPurchase" hidden disabled required aria-describedby="plusEditStatus">
+                    <option value="">请选择核对结果</option>
+                    <option value="yes">已购入 Plus，计入本批成本</option>
+                    <option value="no">非本批 Plus，从统计中排除</option>
+                </select>
+            </div>
+            <p class="form-status" id="plusEditStatus" role="status"></p>
+            <div class="action-confirm-buttons">
+                <button type="button" class="btn-secondary" id="plusCancel">取消</button>
+                <button type="submit" class="btn-secondary" id="plusSave">确认保存</button>
+            </div>
+        </form>
+    </dialog>
     <script src="/api/client.js"></script>
+    <script src="/api/plus-cost.js"></script>
     <script src="/api/account-checks.js"></script>
     <script src="/api/image-supply-quota.js"></script>
     <script src="/api/free-image-supply.js"></script>

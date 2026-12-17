@@ -1193,6 +1193,9 @@ func (l *AccountRecoveryLease) UpdateOAuthResult(ctx context.Context, taskID int
 	if err := tx.QueryRowContext(ctx, `INSERT INTO login_attempts(account_id,status,stage,started_at,finished_at,plan_type,chatgpt_account_id,organization_id,observation_source,access_token_expires_at) VALUES(?,'success','token_refresh',?,?,?,?,?,'token_refresh',?) RETURNING id`, l.accountID, now, now, result.PlanType, result.ChatGPTAccountID, result.OrganizationID, result.AccessTokenExpiresAt).Scan(&version); err != nil {
 		return 0, err
 	}
+	if err := observePlusPlanTx(ctx, tx, l.accountID, version, now, result.PlanType); err != nil {
+		return 0, err
+	}
 	if err := l.store.reconcileImagePlanTx(ctx, tx, l.accountID, version); err != nil {
 		return 0, err
 	}
