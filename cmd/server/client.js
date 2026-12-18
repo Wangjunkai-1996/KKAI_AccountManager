@@ -1745,17 +1745,23 @@ function deterministicStopReason(account) {
     const known = loginBlockLabel(account.manualReason || account.manual_reason || account.lastErrorCode || account.error_code || account.code);
     if (known) return known;
     const stopped = (account.requiresAction || account.requires_action) && account.retryable === false && !(account.nextRetryAt || account.next_retry_at);
-    return stopped ? account.lastError || account.last_error || account.message || '登录阻塞，原因待确认' : '';
+    if (!stopped) return '';
+    return account.lastErrorCode === 'invalid_state' && account.lastHTTPStatus === 409
+        ? '上次授权中断' : account.lastError || account.last_error || account.message || '登录阻塞，原因待确认';
 }
 
 function loginTaskSuperseded(account, task) {
     const code = task?.error_code;
     if (task?.failure_stage !== 'logging_in' || task.retry_action !== 'manual' || !['failed', 'unknown'].includes(task.state) ||
-        !['email_verification_required', 'phone_verification_required', 'password_rejected', 'totp_rejected', 'verification_code_rejected', 'credentials_rejected', 'auth_page_timeout_exhausted'].includes(code) ||
+        !(historyLoginStateConflict(task) || ['email_verification_required', 'phone_verification_required', 'password_rejected', 'totp_rejected', 'verification_code_rejected', 'credentials_rejected', 'auth_page_timeout_exhausted'].includes(code)) ||
         !Object.hasOwn(task, 'source_credential_attempt_id') && !Object.hasOwn(task, 'result_credential_attempt_id')) return false;
     const current = Number(account?.credentialVersion ?? account?.credential_version ?? 0);
     const source = Number(task.source_credential_attempt_id || 0), result = Number(task.result_credential_attempt_id || 0);
     return [current, source, result].every(value => Number.isSafeInteger(value) && value >= 0) && current > Math.max(source, result);
+}
+
+function historyLoginStateConflict(task) {
+    return task?.error_code === 'login_required' && task.failure_stage === 'logging_in' && Number(task.http_status) === 409;
 }
 
 function automationStopped(account) {
@@ -2715,7 +2721,10 @@ function historyAccountTasks(account) {
     const retained = task => task?.superseded_by || task?.state === 'superseded' ? null : task;
     const repair = retained(historyRepairs.get(account.id));
     const current = task => supersededByRepair(task, repair) || loginTaskSuperseded(account, task) ? null : retained(task);
-    return { repair, delivery: current(historyDeliveries.get(account.id)), recovery: current(historyRecoveries.get(account.id)), recheck: current(historyRechecks.get(account.id)) };
+    const recovery = current(historyRecoveries.get(account.id));
+    return { repair, delivery: current(historyDeliveries.get(account.id)),
+        recovery: historyLoginStateConflict(recovery) ? { ...recovery, http_status: 0 } : recovery,
+        recheck: current(historyRechecks.get(account.id)) };
 }
 
 function historyRecoveryRetrying(task) {
@@ -2802,12 +2811,19 @@ function canReimportRemoteMissing(account) {
 
 function canReloginAndDeliver(account) {
     if (historyDeliveries.get(account.id)?.reconcile_only || ['sending', 'unknown', 'confirming'].includes(historyImportState(account))) return false;
-    return !['missing', 'free_local', 'cleanup_quarantined', 'unverified'].includes(sub2AutomationBlock(account)?.code) && !terminalHistoryAccount(account) && !historyCheckAction(account) && historyDeliveries.get(account.id)?.requires_action === true &&
-        (historyImportState(account) !== 'imported' || Boolean(historyBindingForUpdate(account)));
+    const delivery = historyAccountTasks(account).delivery;
+    if (historyImportState(account) === 'imported') {
+        return Boolean(historyBindingForUpdate(account)) && !pendingHistoryDelivery(delivery) &&
+            (delivery?.requires_action === true || account.sub2Status.status === 'error');
+    }
+    return !['missing', 'free_local', 'cleanup_quarantined', 'unverified'].includes(sub2AutomationBlock(account)?.code) &&
+        !terminalHistoryAccount(account) && !historyCheckAction(account) && delivery?.requires_action === true;
 }
 
 function historyBindingForUpdate(account) {
-    if (!canReloginHistory(account) || automationStopped(account) || account.sub2Policy !== 'eligible' ||
+    const stopped = automationStopped(account);
+    const loginStateConflict = account.lastErrorCode === 'invalid_state' && account.lastHTTPStatus === 409;
+    if (!canReloginHistory(account) || (stopped && !(stopped.code === 'login' && loginStateConflict)) || account.sub2Policy !== 'eligible' ||
         !Number.isSafeInteger(account.credentialVersion) || account.credentialVersion <= 0 ||
         !historySub2Configured || !historyImportsAvailable || historyPoolState(account).kind !== 'present') return null;
     const binding = historyImports.get(account.id), state = account.sub2Status;
@@ -3024,14 +3040,17 @@ function renderHistory() {
         const importError = historyImports.get(String(account.id))?.last_error || '';
         const statusClass = escapeHTML(account.status.replace(/[^a-z_]/g, ''));
         const discarded = discardedHistoryAccount(account);
-        const errorSummary = discarded ? discardReason(account) : account.lastErrorCode === 'invalid_username_or_password' ? '账密被拒绝' : account.reloginMessage || account.lastError;
-        const errorCode = account.lastErrorCode ? ` · ${escapeHTML(account.lastErrorCode)}` : '';
-        const errorHTTPStatus = account.lastHTTPStatus > 0 ? ` · HTTP ${account.lastHTTPStatus}` : '';
+        const interruptedAuthorization = account.lastErrorCode === 'invalid_state' && account.lastHTTPStatus === 409;
+        const errorSummary = discarded ? discardReason(account) : account.reloginMessage || (interruptedAuthorization ? '上次授权中断' : account.lastErrorCode === 'invalid_username_or_password' ? '账密被拒绝' : account.lastError);
+        const showLoginError = !interruptedAuthorization && !account.reloginMessage;
+        const errorCode = showLoginError && account.lastErrorCode ? ` · ${escapeHTML(account.lastErrorCode)}` : '';
+        const errorHTTPStatus = showLoginError && account.lastHTTPStatus > 0 ? ` · HTTP ${account.lastHTTPStatus}` : '';
         const expiry = historyExpiryState(account);
         const expiryBadge = ['soon', 'expired'].includes(expiry.kind) ? `<span class="history-expiry ${expiry.kind}" title="这里只表示 OAuth 访问令牌有效期，不代表账号或 Refresh Token 已失效">${escapeHTML(expiry.label)}</span>` : '';
         const recoveryAction = historyRecoveryAction(account);
         const updateBinding = historyBindingForUpdate(account);
         const bindingAttributes = updateBinding ? `data-binding-operation="${escapeHTML(updateBinding.operation_id)}" data-remote-id="${updateBinding.sub2_account_id}" data-credential-version="${account.credentialVersion}"` : '';
+        const canReauthorizeAndDeliver = canReloginHistory(account) && canReloginAndDeliver(account);
         const recoveryButton = recoveryAction.visible && !recoveryAction.disabled ? `<button class="btn-secondary history-primary-action" type="button" data-history-action="recover" data-history-id="${escapeHTML(account.id)}" title="${escapeHTML(recoveryAction.reason)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>${recoveryAction.label}</button>` : '';
         const requiredAction = historyCheckAction(account)?.label;
         const copyRefreshButton = account.refreshToken ? `
@@ -3052,7 +3071,8 @@ function renderHistory() {
         const displayDelivery = delivery && account.status === 'active' && (!stopped || stopped.code === 'unmatched') &&
             (!['completed', 'canceled'].includes(delivery.state) || stopped?.code === 'unmatched');
         const official = officialAccountStatus(account);
-        const recentLoginFailure = stopped && !busy && ['error', 'failed'].includes(account.status) && account.lastError ? `最近登录失败：${account.lastError}` : '';
+        const recentLoginFailure = stopped && !busy && ['error', 'failed'].includes(account.status) && account.lastError
+            ? (interruptedAuthorization ? '上次授权中断' : `最近登录失败：${account.lastError}`) : '';
         const primaryProblem = displayDelivery ? delivery.manual_action || delivery.last_error || delivery.blocked_reason || importError || account.sub2Status.errorMessage : discarded ? `废弃原因：${errorSummary}` : official ? `官方账号${lifecycleStatusName(official)}，已停止登录` : stopped
             ? [stopped.label, recentLoginFailure].filter(Boolean).join('；') : errorSummary || importError || account.sub2Status.errorMessage;
         const checkState = historyChecks.get(account.id)?.latest_task?.state;
@@ -3090,17 +3110,18 @@ function renderHistory() {
                 </div>
                 <div class="history-row-time"><span class="history-row-label">最近成功</span>${formatHistoryTime(account.lastSuccessAt)}</div>
                 <div class="history-row-actions history-actions">
-                    ${recoveryButton}
+                    ${canReauthorizeAndDeliver && updateBinding ? `<button class="btn-secondary history-primary-action" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyActionsLocked() || busy ? 'disabled' : ''}>重新授权并交付 Sub2</button>` : recoveryButton}
                     ${!official && !discarded && importState === 'cleanup_quarantined' && historyImports.get(account.id)?.id ? `<button class="btn-secondary" type="button" data-history-action="reconcile" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !historySub2Configured || !historyImportsAvailable ? 'disabled' : ''}>核对原绑定</button>` : ''}
                     <button class="btn-secondary" type="button" data-history-action="details" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>查看详情</button>
                     ${official || discarded ? '' : `<details class="history-more" data-history-details="actions-${escapeHTML(account.id)}">
                         <summary>更多</summary>
                         <div class="history-more-menu">
+                            ${canReauthorizeAndDeliver && updateBinding ? recoveryButton : ''}
                             ${copyRefreshButton}
                             ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'cleanup_quarantined' ? '可点“核对原绑定”查看并处理原关联。' : stopped.code === 'free_local' ? '可用 Free 账号按自动供应开关接入生图号池；排队、可生图或暂停状态请在“Free 号池”查看。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? (canImport ? '可使用当前 AUTH 登录结果首次交付。' : '') : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
                             ${stopped?.code === 'missing' ? '' : `<button class="btn-secondary" type="button" data-history-action="credentials" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || account.status === 'running' ? 'disabled' : ''}>更新资料</button>`}
                             ${canReloginHistory(account) || busy ? `<button class="btn-secondary" type="button" data-history-action="relogin" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !canReloginHistory(account) ? 'disabled' : ''}>${busy ? '<span class="spinner"></span> 登录中' : '仅重新登录 AUTH'}</button>` : ''}
-                            ${canReloginHistory(account) && canReloginAndDeliver(account) ? `<button class="btn-secondary" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并交付</button>` : ''}
+                            ${canReauthorizeAndDeliver && !updateBinding ? `<button class="btn-secondary" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并交付</button>` : ''}
                             ${canReimportRemoteMissing(account) ? `<button class="btn-secondary" type="button" data-history-action="reimport" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并导入 Sub2</button>` : ''}
                             ${canRetryDelivery ? `<button class="btn-secondary" type="button" data-history-action="delivery-retry" data-history-id="${escapeHTML(account.id)}" data-delivery-id="${delivery.id}" data-intent-revision="${delivery.intent_revision}" data-credential-version="${deliveryVersion(delivery)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>重试交付 #${delivery.id}</button>` : ''}
                             ${canImport ? `<button class="btn-secondary" type="button" data-history-action="import" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>${importState ? '重新交付至 Sub2' : '首次交付至 Sub2'}</button>` : ''}
@@ -3484,7 +3505,7 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
         const delivery = result.delivery || result.Delivery;
         account.reloginMessage = delivery?.state === 'queued' ? '登录成功，等待同步至 Sub2'
             : delivery?.state === 'canceled' ? `登录成功 · ${delivery.last_error || '已取消交付'}` : autoDeliver ? '登录已保存到 AUTH，交付状态待核对' : '登录已保存到 AUTH，本次未发起 Sub2 交付';
-        return { success: true, message: account.reloginMessage };
+        return { success: true, message: account.reloginMessage, delivery };
     } catch (error) {
         account.reloginMessage = error.name === 'AbortError' ? '重新登录超时，请刷新后核对结果' : (error.message || '重新登录失败');
         renderHistory();
@@ -3509,9 +3530,17 @@ async function reloginHistory(id, autoDeliver = false, expectedBinding) {
     try {
         const result = await performHistoryRelogin(id, { autoDeliver, expectedBinding });
         historyBatchSummary = result.message || result.error;
-        // Refresh once so the row reflects the persisted status and a deleted
-        // account disappears immediately.
-        await loadHistory();
+        const ticket = result.delivery;
+        if (autoDeliver && expectedBinding && result.success && hasDeliveryTicket(ticket) &&
+            ticket.account_id === Number(id) && ticket.allow_create === false &&
+            deliveryVersion(ticket) > expectedBinding.credential_version) {
+            const outcome = await waitForImportCompletion([ticket], 90000, { showProgress: false });
+            historyBatchSummary = outcome.success ? 'Sub2 核验通过，恢复成功。'
+                : outcome.pending ? 'AUTH 已授权，Sub2 仍待核验。'
+                : 'AUTH 已授权，Sub2 交付未完成，请查看任务状态。';
+        } else {
+            await loadHistory();
+        }
     } finally {
         processing = false;
         startBtn.disabled = false;
@@ -4288,18 +4317,21 @@ function renderBatchImportStatus() {
     batchImportStatus.hidden = false;
 }
 
-async function waitForImportCompletion(targets, timeoutMs = 90000, { total = targets.length, initialFailed = 0, unconfirmed = new Map() } = {}) {
+async function waitForImportCompletion(targets, timeoutMs = 90000, { total = targets.length, initialFailed = 0, unconfirmed = new Map(), showProgress = true } = {}) {
     // Older servers return only account IDs. New receipts pin this wait to the accepted revision.
     const pending = new Map(targets.map(target => [String(target?.account_id ?? target), target]));
     const started = Date.now();
     let success = 0, failed = initialFailed, superseded = 0;
     const progress = (running, message = '', error = false) => {
-        batchImportProgress = { total, done: success + failed, success, failed, pending: pending.size + unconfirmed.size, running, error: error || unconfirmed.size > 0,
+        const result = { total, done: success + failed, success, failed, pending: pending.size + unconfirmed.size, running, error: error || unconfirmed.size > 0,
             message: [message, superseded ? `${superseded} 笔原交付已被替代` : '',
                 unconfirmed.size ? `待核对回执的 AUTH 编号：${[...unconfirmed.keys()].join('、')}` : '',
                 ...new Set([...unconfirmed.values()].filter(Boolean))].filter(Boolean).join(' · ') };
-        renderBatchImportStatus();
-        return batchImportProgress;
+        if (showProgress) {
+            batchImportProgress = result;
+            renderBatchImportStatus();
+        }
+        return result;
     };
     while (Date.now() - started < timeoutMs) {
         // One history snapshot covers the batch. Read an exact ticket separately only when a newer

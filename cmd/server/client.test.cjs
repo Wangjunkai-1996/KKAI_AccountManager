@@ -1509,6 +1509,50 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
         assert.doesNotMatch(costRow('9001'), /data-history-action="relogin-deliver"/);
     }
     assert.equal(requests.filter(item => item.url === '/api/history/login').length, beforeDrift, 'stale submissions perform no login');
+    run(`(() => {
+        const a = historyAccounts.find(item => item.id === '9001');
+        Object.assign(a, {status:'failed', lastErrorCode:'invalid_state', lastHTTPStatus:409, lastError:'HTTP 409', requiresAction:true, retryable:false,
+            sub2Status: normalizeSub2Status({configured:true, imported:true, exists:true,status:'error',schedulable:false,sub2_account_id:82})});
+        historyRecoveries.set(a.id, {id:3251,purpose:'recovery',state:'failed',failure_stage:'logging_in',error_code:'login_required',
+            http_status:409,requires_action:true,retry_action:'manual',source_credential_attempt_id:12,result_credential_attempt_id:0});
+        historyDeliveries.set(a.id, {id:1139,state:'completed',source_credential_attempt_id:12,allow_create:true});
+        renderHistory();
+    })()`);
+    assert.match(costRow('9001'), /data-history-action="relogin-deliver"[^>]*data-binding-operation="original-op"[^>]*>重新授权并交付 Sub2/);
+    assert.doesNotMatch(costRow('9001'), /HTTP 409|invalid_state/);
+    const ticket = { id: 1140, account_id: 9001, credential_version: 13, intent_revision: 0, allow_create: false, state: 'queued' };
+    context.fetch = (url, options) => {
+        if (url !== '/api/history/login') return normalFetchBeforeRelogin(url, options);
+        requests.push({ url, options });
+        return Promise.resolve(new Response(`data: ${JSON.stringify({type:'result', success:true, data:{delivery:ticket}})}\n\n`,
+            { headers: { 'Content-Type': 'text/event-stream' } }));
+    };
+    const verified = gate();
+    context.boundTicket = ticket;
+    context.awaitBoundVerification = async () => {
+        assert.doesNotMatch(el('historyBatchStatus').textContent, /恢复成功/);
+        await verified.promise;
+    };
+    run(`globalThis.historyBeforeBoundVerify = loadHistory;
+        loadHistory = async () => {
+            await awaitBoundVerification();
+            const a = historyAccounts.find(item => item.id === '9001');
+            Object.assign(a, {status:'active', credentialVersion:13, lastErrorCode:'', lastHTTPStatus:0, lastError:''});
+            historyDeliveries.set(a.id, {...boundTicket, state:'completed'});
+        };`);
+    context.testBinding = originalBinding;
+    const reauthorize = run("reloginHistory('9001', true, testBinding)");
+    await flush();
+    assert.doesNotMatch(el('historyBatchStatus').textContent, /恢复成功/);
+    const submit = JSON.parse(requests.filter(item => item.url === '/api/history/login').at(-1).options.body);
+    assert.deepEqual(submit, {account_id:9001,auto_deliver:true,manual_attempt:true,
+        expected_binding_operation_id:'original-op', expected_remote_account_id:82, expected_credential_version:12});
+    verified.release();
+    await reauthorize;
+    assert.match(el('historyBatchStatus').textContent, /Sub2 核验通过，恢复成功/);
+    assert.equal(run("historyAccountTasks(historyAccounts.find(a=>a.id==='9001')).recovery"), null, 'old 409 remains in history');
+    run("loadHistory=historyBeforeBoundVerify; historyRecoveries.delete('9001')");
+    context.fetch = normalFetchBeforeRelogin;
     context.savedBindingAccount = localState;
     run("Object.assign(historyAccounts.find(a=>a.id==='9001'),savedBindingAccount); historyImports.delete('9001'); historyDeliveries.delete('9001')");
     importSettings.egress_routes[1].eligible = false;
