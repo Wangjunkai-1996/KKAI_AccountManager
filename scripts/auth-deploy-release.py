@@ -153,7 +153,8 @@ def assert_idle(value):
     durable = value.get("durable_image_work", {})
     if any(type(v) is not int or v < 0 for v in (*counters.values(), *durable.values())):
         raise RuntimeError("in-flight task counters are incomplete")
-    active = {k: v for k, v in counters.items() if v}
+    # Report unresolved writes across the switch for post-start reconciliation.
+    active = {k: v for k, v in counters.items() if v and k != "image_writes_unresolved"}
     if active:
         raise RuntimeError(f"in-flight work is not empty: {active}")
 

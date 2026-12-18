@@ -25,14 +25,14 @@ assert errors['oauth_5xx'] == errors['oauth_403'] == errors['oauth_401'] == 1, e
 print('PASS: timing ignored; explicit OAuth HTTP errors counted')
 
 deploy.assert_idle({'login': 0, 'recovery': 0})
-for counters in ({'login': None}, {'login': 1}):
+for counters in ({'login': None}, {'login': 1}, {'image_writes_unresolved': None}):
     try:
         deploy.assert_idle(counters)
     except RuntimeError:
         pass
     else:
         raise AssertionError(f'unsafe task counts accepted: {counters}')
-deploy.assert_idle({'image_tasks_running': 0, 'image_writes_unresolved': 0,
+deploy.assert_idle({'image_tasks_running': 0, 'image_writes_unresolved': 2,
                     'durable_image_work': {'unsent_queue': 4, 'readonly_reconciliation': 1}})
 
 
@@ -96,10 +96,10 @@ def failed_release(counts, fail_start=False, fail_migration=False):
 
 commands, active = failed_release([{'image_tasks_running': 0}, {'image_tasks_running': 1}])
 assert commands == [] and active == 'old', (commands, active)
-commands, active = failed_release([{'image_writes_unresolved': 0}, {'image_writes_unresolved': 0}, {'image_writes_unresolved': 1}])
+commands, active = failed_release([{'image_tasks_running': 0}, {'image_tasks_running': 0}, {'image_tasks_running': 1}])
 assert commands == [['systemctl', 'stop', deploy.SERVICE], ['systemctl', 'start', deploy.SERVICE]], commands
 assert active == 'old', active
-commands, active = failed_release([{'login': 0}] * 3, fail_start=True)
+commands, active = failed_release([{'login': 0, 'image_writes_unresolved': 2}] * 3, fail_start=True)
 assert commands == [['systemctl', 'stop', deploy.SERVICE], ['systemctl', 'start', deploy.SERVICE]], commands
 assert active == 'new', active
 print('PASS: unknown/busy counters block; fresh work prevents stop; pre-switch failure restarts; no automatic rollback')
@@ -341,7 +341,7 @@ with tempfile.TemporaryDirectory() as directory:
     report = deploy.counts(path)
     assert report["image_writes_unresolved"] is None
     assert report["durable_image_work"]["readonly_reconciliation"] is None
-print("PASS: running and unresolved image writes block, durable work is reported, and SQL failure is explicit")
+print("PASS: image counters, durable work, and SQL failures remain visible")
 
 with tempfile.TemporaryDirectory() as directory:
     old = Path(directory)

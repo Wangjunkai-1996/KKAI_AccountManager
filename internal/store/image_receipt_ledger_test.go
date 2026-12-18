@@ -175,17 +175,12 @@ gate = runpy.run_path('../../scripts/auth-deploy-release.py')
 counts = gate['counts'](Path(sys.argv[1]))
 want = int(sys.argv[2])
 assert counts['image_writes_unresolved'] == want, counts
-try:
-    gate['assert_idle'](counts)
-except RuntimeError as exc:
-    if not want or 'image_writes_unresolved' not in str(exc): raise
-else:
-    assert not want, 'unresolved writes passed the gate'
+gate['assert_idle'](counts)
 `, filepath.Join(dir, "accounts.db"), strconv.Itoa(want))
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("gate: %v %s", err, out)
 		}
-		t.Logf("image_writes_unresolved=%d idle=%t", want, want == 0)
+		t.Logf("image_writes_unresolved=%d", want)
 	}
 	pending := imageInventoryVersion(ImageRemoteAccount{SourceInstance: "auth", AccountID: 1, OperationID: "fixture-1",
 		DesiredState: "active", State: "ready", AcceptedRevision: 1, ActiveRevision: 1, CredentialRevision: 1,
