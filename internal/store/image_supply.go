@@ -332,11 +332,12 @@ func (s *Store) SettleImageLoginFailure(ctx context.Context, task ImageTask, fai
 		}
 	}
 	removal := false
-	if task.EnrollmentSource == ImageSourceDirect && loginAttempt && code == "email_verification_required" && stage == "email" &&
-		stopReason == code && !failure.Retryable && (failure.HTTPStatus == 0 || failure.HTTPStatus == 400 || failure.HTTPStatus == 403) &&
+	if loginAttempt && (task.EnrollmentSource == ImageSourceDirect || task.Reason == "reauthorize") &&
+		imagePoolRemovalFailure(task.EnrollmentSource, task.Reason, code, stage, failure.HTTPStatus) &&
+		stopReason != "" && (code != "email_verification_required" || stopReason == code) && !failure.Retryable &&
 		thisAttempt &&
 		evidence.AcceptedAt == nil && evidence.Removal == nil && evidence.PoolRemoval == nil && !evidence.Stopped {
-		removal, err = requestImageRemovalTx(ctx, tx, task, evidence, failedAt)
+		removal, err = requestImageRemovalTx(ctx, tx, task, evidence, code, failedAt)
 		if err != nil {
 			return false, err
 		}
@@ -1617,7 +1618,7 @@ func (s *Store) ClaimImageTask(ctx context.Context, lane string) (*ImageTask, er
 				continue
 			}
 		}
-		if task.Sent || task.EnrollmentSource != ImageSourceDirect || task.Permanent || task.DesiredState != "removed" {
+		if task.Sent || !task.requiresRemovalProof() {
 			break
 		}
 		proven, err := provenImageRemoval(ctx, tx, task)
@@ -1857,7 +1858,7 @@ func (s *Store) MarkImageTaskSent(ctx context.Context, task ImageTask) error {
 	if err = s.checkImageTaskTx(ctx, tx, task, true); err != nil {
 		return err
 	}
-	if task.DesiredState == "removed" && !task.Permanent && task.EnrollmentSource == ImageSourceDirect {
+	if task.requiresRemovalProof() {
 		proven, err := provenImageRemoval(ctx, tx, task)
 		if err != nil {
 			return err
@@ -2180,7 +2181,7 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 	var receiptState, receiptResult, receiptReason string
 	var firstActive sql.NullInt64
 	var breakerTrial bool
-	if err = tx.QueryRowContext(ctx, `SELECT id,created_at,breaker_trial,state,result_json,reason,unreported_active_observed_at FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id=?
+	if err = tx.QueryRowContext(ctx, `SELECT id,created_at,breaker_trial,state,result_json,coalesce(reason,''),unreported_active_observed_at FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id=?
  AND desired_state=? AND permanent=? AND sent=1 AND phase IN ('apply','verify')`, b.ID, row.AcceptedRevision, row.OperationID,
 		row.DesiredState, row.Permanent).Scan(&receiptID, &receiptCreated, &breakerTrial, &receiptState, &receiptResult, &receiptReason, &firstActive); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -2203,20 +2204,30 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 	}
 	installed := !row.TerminalBlocked && row.DesiredState == "active" && row.ActiveRevision == row.AcceptedRevision &&
 		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
+	// The existing reauthorization may install against an unchanged binding even
+	// when a fresh quota observation has no numeric balance.
+	reauthorizedUnreported := installed && row.State == "ready" && row.QuotaMode == "unreported" &&
+		row.QuotaRemaining == nil && !row.QuotaUncertain && row.QuotaCheckedAt != nil && row.CheckedAt != nil &&
+		row.QuotaCheckedAt.Equal(*row.CheckedAt) && !row.quotaExpired(time.Now().UTC()) &&
+		b.DesiredState == "active" && b.IntentReason == "reauthorize" && receiptReason == "reauthorize" &&
+		b.ManagedRevision == row.ActiveRevision && b.WebUserID != "" && b.Remote.WorkspaceID != nil &&
+		imageInstalledProfile(b, row) && sameImageIdentity(b.Remote.WorkspaceID, row.WorkspaceID)
 	ob := row.Observation
 	activeObservation := ob != nil && ob.ID != "" && ob.ManagedRevision > 0 && ob.ManagedRevision == row.ActiveRevision && ob.CredentialRevision > 0 && ob.CredentialRevision == row.CredentialRevision
-	// A 401 on the identity endpoint can lack an observed user. An exact
-	// installed receipt still identifies the binding and lets us record the
-	// unavailable state without treating that 401 as proof for reauthorization.
-	unidentified401 := b.EnrollmentSource == ImageSourceDirect && b.DesiredState == "active" &&
-		b.ManagedRevision == row.ActiveRevision && b.AcceptedRevision == row.AcceptedRevision &&
+	// An identity endpoint 401 can identify the exact installed revision without
+	// returning a user ID. A new login must still prove identity before installation.
+	unidentified401 := (b.DesiredState == "active" || b.DesiredState == "removed" && b.ManagedRevision > row.ActiveRevision) &&
+		b.effectiveActiveRemote(cfg.Source, row.AccountID) &&
+		b.ManagedRevision >= row.ActiveRevision && b.AcceptedRevision == row.AcceptedRevision &&
 		b.ActiveRevision == row.ActiveRevision && b.CredentialRevision == row.CredentialRevision &&
+		b.Remote.OperationID == row.OperationID && b.WebUserID != "" && imageInstalledProfile(b, row) &&
+		sameImageIdentity(b.Remote.WebUserID, row.WebUserID) && sameImageIdentity(b.Remote.WorkspaceID, row.WorkspaceID) &&
 		receiptState == "done" && row.State == "reauth_required" && activeObservation &&
 		ob.Kind == "auth_invalid" && ob.Stage == "identity" && ob.Code == "upstream_401" &&
 		ob.SourceEndpoint != nil && *ob.SourceEndpoint == "web_me" &&
 		ob.HTTPStatus != nil && *ob.HTTPStatus == 401 && ob.ObservedWebUserID == nil
 	if installed {
-		if !imageInstalledIdentity(b, row) {
+		if !imageInstalledIdentity(b, row) && !reauthorizedUnreported {
 			quotaWait := row.State == "quota_wait"
 			authInvalid := row.State == "reauth_required" && row.WebUserID != nil && activeObservation && imageAuthInvalid(ob, *row.WebUserID)
 			storedReady := receiptState == "done" && row.State == "ready" && row.QuotaRemaining == nil
@@ -2242,7 +2253,10 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 				}
 				return finishUnreportedImageEnrollmentTx(ctx, tx, receiptID, imageResult(row, "applied", imageTaskReason("quota_unreported"), observedAt), now.UnixMilli())
 			}
-			if currentEnrollment && receiptState == "done" && firstActive.Valid && (row.State == "ready" || quotaWait) {
+			appliedEnrollment := (currentEnrollment || b.DesiredState == "paused" && b.IntentReason == "operator_pause" &&
+				b.EnrollmentSource == ImageSourceDirect && receiptReason == "enroll") &&
+				receiptState == "done" && firstActive.Valid && (unreported || quotaWait)
+			if appliedEnrollment {
 				var result imageOperationResult
 				if err := json.Unmarshal([]byte(receiptResult), &result); err != nil {
 					return err
@@ -2251,10 +2265,24 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 					if result.AcceptedRevision != row.AcceptedRevision || result.ActiveRevision != row.ActiveRevision ||
 						result.CredentialRevision <= 0 || result.CredentialRevision > row.CredentialRevision ||
 						result.ObservedAt == nil || result.ObservedAt.UnixMilli() != firstActive.Int64 || firstActive.Int64 <= 0 ||
-						!b.effectiveActiveRemote(cfg.Source, row.AccountID) || b.Remote.OperationID != row.OperationID {
+						(currentEnrollment && !b.effectiveActiveRemote(cfg.Source, row.AccountID)) ||
+						!imageInstalledProfile(b, row) || b.Remote.OperationID != row.OperationID {
 						return &imageReconcileError{ErrImageConflict, "saved_receipt_mismatch"}
 					}
-					return saveUnreportedImageActivationTx(ctx, tx, b, row, time.Now().UnixMilli())
+					if !currentEnrollment {
+						return saveImageVersionOnlyTx(ctx, tx, b, row)
+					}
+					if err = saveUnreportedImageActivationTx(ctx, tx, b, row, time.Now().UnixMilli()); err != nil {
+						return err
+					}
+					// Carry the local no-dispatch decision to the actual dispatcher.
+					if unreported && cfg.PausedReason == "" && !cfg.InventoryEpochPending {
+						_, _, err = enqueueImageTaskTx(ctx, tx, b, imageIntent{Desired: "paused", Reason: "operator_pause", Version: b.SourceVersion, Automatic: true})
+						if err == nil {
+							_, err = tx.ExecContext(ctx, "UPDATE image_bindings SET state='quota_wait',reason='quota_unreported' WHERE id=?", b.ID)
+						}
+					}
+					return err
 				}
 			}
 			if b.EnrollmentSource == ImageSourceDirect && unreported &&
@@ -2275,7 +2303,7 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 				}
 				return &imageReconcileError{ErrImageConflict, "quota_unreported"}
 			}
-			if b.EnrollmentSource != ImageSourceDirect || !quotaWait && !authInvalid && !storedReady && !unidentified401 || row.QuotaRemaining != nil && !row.quotaUnverified() ||
+			if !unidentified401 && (b.EnrollmentSource != ImageSourceDirect || !quotaWait && !authInvalid && !storedReady) || row.QuotaRemaining != nil && !row.quotaUnverified() ||
 				b.TerminalBlocked || !imageInstalledProfile(b, row) {
 				return &imageReconcileError{ErrImageConflict, "installed_state_invalid"}
 			}
@@ -2323,6 +2351,9 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 		return err
 	}
 	operationResult := imageReceiptResult(b, row, receiptCreated, time.Now().UTC())
+	if reauthorizedUnreported {
+		operationResult = imageResult(row, "installed", nil, imageObservationTime(*row.CheckedAt, receiptCreated, time.Now().UTC()))
+	}
 	if row.AcceptedRevision < b.ManagedRevision && operationResult.Outcome != "" {
 		if err = archiveSupersededImageResult(ctx, tx, receiptID, row.OperationID, operationResult); err != nil {
 			return err
@@ -2436,7 +2467,7 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 	}
 	// Retain the installed revision for the independent integrity check. Once
 	// recovered, the next scan can enqueue reauthorization through this same path.
-	if (!cfg.InventoryEpochPending || row.InventoryEpoch == cfg.InventoryEpochCandidate) && !integrityPause(cfg.PausedReason) && confirmedInvalid && !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && row.State == "reauth_required" &&
+	if (!cfg.InventoryEpochPending || row.InventoryEpoch == cfg.InventoryEpochCandidate) && !integrityPause(cfg.PausedReason) && (confirmedInvalid || unidentified401) && !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && row.State == "reauth_required" &&
 		b.ManagedRevision == row.ActiveRevision && row.AcceptedRevision == row.ActiveRevision {
 		a, err := imageSourceFor(ctx, tx, row.AccountID)
 		if err != nil {

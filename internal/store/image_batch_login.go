@@ -313,7 +313,7 @@ const imageLoginRemovalResultSQL = `CASE WHEN json_valid(t.login_progress_json) 
    WHEN m.sent=1 AND m.state IN ('done','superseded') AND json_valid(m.result_json) THEN m.result_json
  END FROM image_tasks m
  WHERE m.id=json_extract(t.login_progress_json,'$.pool_removal.task_id')
- AND t.enrollment_source='direct_image' AND t.desired_state='active' AND t.phase='login' AND t.sent=0 AND t.state='canceled'
+ AND (t.enrollment_source='direct_image' OR t.reason='reauthorize') AND t.desired_state='active' AND t.phase='login' AND t.sent=0 AND t.state='canceled'
  AND m.binding_id=t.binding_id AND m.enrollment_source=t.enrollment_source AND m.managed_revision>t.managed_revision
  AND m.desired_state='removed' AND m.reason='operator_remove' AND m.automatic=1 AND m.permanent=0
  AND m.phase IN ('apply','verify') AND (m.sent=1 OR (m.phase='apply' AND m.state<>'superseded_pending'))

@@ -357,7 +357,7 @@ func imageLoginPoolRemovalReceipt(evidence *imageLoginEvidence, op imageLoginOpe
 	result := &ImageLoginPoolRemoval{State: "unconfirmed"}
 	link := evidence.PoolRemoval
 	if evidence.Removal != nil || evidence.AcceptedAt != nil || evidence.Outcome != "failed" ||
-		evidence.Reason == nil || *evidence.Reason != "email_verification_required" ||
+		evidence.Reason == nil || !isDiscardedLoginCode(*evidence.Reason) ||
 		evidence.ClaimGeneration != op.ClaimGeneration || evidence.BrowserStartedAt == nil || evidence.BrowserStartedAt.IsZero() ||
 		evidence.FailureAt == nil || evidence.FailureAt.Before(*evidence.BrowserStartedAt) ||
 		link.TaskID <= 0 || !imageOperationID.MatchString(link.OperationID) || link.Revision <= op.ManagedRevision || !link.RetiredAt.IsZero() {

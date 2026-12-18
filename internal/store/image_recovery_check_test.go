@@ -348,8 +348,17 @@ func TestImageSyncRetainsInstalledReceiptAfterIdentity401WithoutUser(t *testing.
 	if err != nil || settings.PausedReason != "" {
 		t.Fatalf("verified inventory did not clear the fixture pause: %+v %v", settings, err)
 	}
+	for _, row := range rows {
+		work := directImageClaim(t, s, ctx, "login")
+		if work.AccountID != row.AccountID || work.Reason != "reauthorize" || work.ManagedRevision != row.ActiveRevision+1 || work.Sent {
+			t.Fatalf("wrong recovery login: %+v", work)
+		}
+		if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
+			t.Fatalf("same 401 during new login: %v", err)
+		}
+	}
 	if work, err := s.ClaimImageTask(ctx, "login"); err != nil || work != nil {
-		t.Fatalf("unattributed observation authorized login: task=%+v err=%v", work, err)
+		t.Fatalf("duplicate recovery login: task=%+v err=%v", work, err)
 	}
 }
 

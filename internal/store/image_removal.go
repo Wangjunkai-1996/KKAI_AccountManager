@@ -16,6 +16,21 @@ const operatorRemovalSQL = `EXISTS (SELECT 1 FROM image_tasks r WHERE r.effectiv
 const operatorRetrySQL = `t.sent=0 AND t.automatic=0 AND t.permanent=0 AND t.reason='operator_remove'
  AND t.state IN ('retry_wait','review_required') AND ` + operatorRemovalSQL
 
+func (task ImageTask) requiresRemovalProof() bool {
+	return task.DesiredState == "removed" && !task.Permanent &&
+		(task.EnrollmentSource == ImageSourceDirect || task.Automatic && task.Reason == "operator_remove")
+}
+
+func imagePoolRemovalFailure(source, intent, code, stage string, status int) bool {
+	if source == ImageSourceDirect && code == "email_verification_required" && stage == "email" {
+		return status == 0 || status == 400 || status == 403
+	}
+	return intent == "reauthorize" && (status == 0 || status == 400 || status == 401 || status == 403 || status == 422) &&
+		(stage == "password" || stage == "mfa" || stage == "email" &&
+			(code == "credentials_rejected" || code == "invalid_credentials" || code == "incorrect_credentials" || code == "invalid_username_or_password")) &&
+		isDiscardedLoginFailure(code, stage, status)
+}
+
 func (cfg imageConfig) recoveryRemovalTaskID() int64 {
 	if cfg.PausedReason != "reconcile_conflict" || cfg.RecoveryBlockReason != "pending_write" ||
 		cfg.InventoryEpoch == "" || cfg.BreakerOpened != nil || cfg.snapshotStale(time.Now().UTC()) {
@@ -119,7 +134,7 @@ func archiveReplacedImageRemovalsTx(ctx context.Context, tx *sql.Tx, bindingID i
 
 // A failure may revoke this pool binding only. Do not change the account or
 // treat a request to revoke as evidence of its completion.
-func requestImageRemovalTx(ctx context.Context, tx *sql.Tx, task ImageTask, evidence *imageLoginEvidence, at time.Time) (bool, error) {
+func requestImageRemovalTx(ctx context.Context, tx *sql.Tx, task ImageTask, evidence *imageLoginEvidence, code string, at time.Time) (bool, error) {
 	a, err := imageSourceFor(ctx, tx, task.AccountID)
 	if err != nil || a.Version != task.SourceVersion || a.CredentialsRevision != task.InputCredentialRevision {
 		return false, err
@@ -138,14 +153,14 @@ func requestImageRemovalTx(ctx context.Context, tx *sql.Tx, task ImageTask, evid
 		return false, err
 	}
 	evidence.Outcome, evidence.PoolRemoval = "failed", link
-	if _, err = tx.ExecContext(ctx, "UPDATE image_tasks SET last_reason='email_verification_required' WHERE id=?", task.ID); err != nil {
+	if _, err = tx.ExecContext(ctx, "UPDATE image_tasks SET last_reason=? WHERE id=?", code, task.ID); err != nil {
 		return false, err
 	}
 	if err = stopImageRepairTx(ctx, tx, task.ID, at.UnixMilli()); err != nil {
 		return false, err
 	}
 	err = recordLifecycleEventTx(ctx, tx, LifecycleEvent{AccountID: task.AccountID, Email: a.Email, Source: "image_pool_removal",
-		Status: "pending", Code: "email_verification_required", Reason: "已申请移出生图供应", DedupeKey: "image-pool-removal:" + task.OperationID, ObservedAt: at})
+		Status: "pending", Code: code, Reason: "已申请移出生图供应", DedupeKey: "image-pool-removal:" + task.OperationID, ObservedAt: at})
 	return err == nil, err
 }
 
@@ -174,8 +189,6 @@ func provenAutomaticImageRemoval(ctx context.Context, q imageQuerier, task Image
  FROM image_tasks t JOIN accounts a ON a.id=? WHERE t.binding_id=? AND t.managed_revision=? AND t.phase='login'
  AND t.source_auth_version=? AND t.source_auth_version=COALESCE((SELECT MAX(id) FROM login_attempts WHERE account_id=a.id AND status='success'),0)
  AND t.input_credential_revision=a.login_credentials_revision AND t.input_credential_revision>0 AND t.attempts>0
- AND EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=a.id AND e.source='image_login_failure'
- AND e.status='email' AND e.code='email_verification_required' AND e.dedupe_key='image-login-failure:'||t.operation_id||':'||t.attempts)
  AND EXISTS(SELECT 1 FROM account_lifecycle_events e WHERE e.account_id=a.id AND e.source='image_pool_removal'
  AND e.status='pending' AND e.dedupe_key='image-pool-removal:'||t.operation_id)`,
 		task.AccountID, task.BindingID, task.ManagedRevision-1, task.SourceVersion))
@@ -185,6 +198,20 @@ func provenAutomaticImageRemoval(ctx context.Context, q imageQuerier, task Image
 	e := decodeImageLoginEvidence(op.Progress, op.SourceVersion, op.InputRevision, op.Sent)
 	if e == nil || e.PoolRemoval == nil || e.PoolRemoval.TaskID != task.ID || e.PoolRemoval.OperationID != task.OperationID || e.PoolRemoval.Revision != task.ManagedRevision {
 		return false, nil
+	}
+	var source, intent, code, stage string
+	var status int
+	err = q.QueryRowContext(ctx, `SELECT t.enrollment_source,t.reason,e.code,e.status,e.http_status FROM image_tasks t
+ JOIN account_lifecycle_events e ON e.account_id=? AND e.source='image_login_failure'
+ AND e.dedupe_key='image-login-failure:'||t.operation_id||':'||t.attempts
+ JOIN account_lifecycle_events r ON r.account_id=e.account_id AND r.source='image_pool_removal' AND r.status='pending'
+ AND r.dedupe_key='image-pool-removal:'||t.operation_id AND r.code=e.code
+ WHERE t.id=?`, task.AccountID, op.ID).Scan(&source, &intent, &code, &stage, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || e.Reason == nil || *e.Reason != code || !imagePoolRemovalFailure(source, intent, code, stage, status) {
+		return false, err
 	}
 	return imageLoginPoolRemovalReceipt(e, op).State == "pending", nil
 }

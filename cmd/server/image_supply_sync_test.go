@@ -1149,11 +1149,38 @@ INSERT INTO image_tasks(binding_id,operation_id,desired_state,reason,managed_rev
 		t.Fatalf("sent=%t payload cleared=%t retry cleared=%t err=%v", sent, payloadCleared, retryCleared, err)
 	}
 	list, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{Q: "fixture@example.test"})
-	if err != nil || len(list.Rows) != 1 || list.Rows[0].ImageSupply.State != "quota_wait" || list.Rows[0].ImageSupply.Schedulable {
+	if err != nil || len(list.Rows) != 1 || list.Rows[0].ImageSupply.Schedulable {
 		t.Fatalf("unexpected account availability: %+v err=%v", list.Rows, err)
 	}
 	checkImageReleaseGate(t, history, path, "reopened", 1)
-	t.Logf("enrollment=%s/%s quota=NULL schedulable=%t GET=%d PUT=0", r.TaskState, r.OperationOutcome, r.Schedulable, reads)
+	if _, err := db.Exec("UPDATE image_tasks SET next_retry_at=? WHERE operation_id=?", time.Now().Add(time.Hour).UnixMilli(), removal); err != nil {
+		t.Fatal(err)
+	}
+	s.store = history
+	s.client.http.Transport = recoveryConcurrencyTransport(func(req *http.Request) (*http.Response, error) {
+		row := fmt.Sprintf(`{"source_instance":"auth-test","account_id":%d,"operation_id":%q,"desired_state":"active",
+ "state":"ready","accepted_revision":1,"active_revision":1,"credential_revision":1,"plan_type":"free",
+ "web_user_id":"test","workspace_id":"test","quota_remaining":null,"quota_reset_at":null,"quota_mode":"unreported"%s}`, active.AccountID, active.OperationID, imageSyncTestRowRevision)
+		if req.Method == http.MethodPut {
+			cmd := decodeBatchTargetCommand(t, req)
+			if cmd.Desired != "paused" || cmd.Reason != "operator_pause" || cmd.Revision != 2 || cmd.Credentials != nil {
+				t.Fatalf("unexpected pause command: %+v", cmd)
+			}
+			row = fmt.Sprintf(`{"source_instance":"auth-test","account_id":%d,"operation_id":%q,"desired_state":"paused",
+ "state":"paused","accepted_revision":2,"active_revision":2,"credential_revision":1,"row_revision":2,"usage_revision":1}`, active.AccountID, cmd.OperationID)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+			`{"target_instance":"image-test","row":` + row + imageSyncTestVersion + `}`))}, nil
+	})
+	task := claimBatchWork(t, s, "control")
+	s.executeControl(task)
+	paused, err := history.GetImageOperationHistory(ctx, task.OperationID)
+	if err != nil || paused == nil || paused.TaskState != "done" || paused.OperationOutcome != "paused" {
+		var why string
+		_ = db.QueryRow("SELECT coalesce(last_reason,'') FROM image_tasks WHERE operation_id=?", task.OperationID).Scan(&why)
+		t.Fatalf("target pause not confirmed: %+v reason=%q err=%v", paused, why, err)
+	}
+	checkImageReleaseGate(t, history, path, "confirmed pause leaves original removal unresolved", 1)
 }
 
 // Run the independent storage check and the actual release counters against
