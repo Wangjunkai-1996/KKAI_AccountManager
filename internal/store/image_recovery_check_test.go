@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -259,5 +260,142 @@ func TestImageRecoveryCheckQuotaLossPreservesReceipt(t *testing.T) {
 		if err != nil || got.QuotaMode != mode || got.Schedulable != (mode == "unreported") || got.QuotaRemaining != nil || history.OperationOutcome != "installed" || !history.OperationObservedAt.Equal(*original.OperationObservedAt) {
 			t.Fatalf("unexpected receipt mode=%q %+v %v", mode, got, err)
 		}
+	}
+}
+
+func TestImageSyncRetainsInstalledReceiptAfterIdentity401WithoutUser(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	var rows []ImageRemoteAccount
+	stamp := time.Now().UTC()
+	for i := 1; i <= 2; i++ {
+		req := directImageRequest(i)
+		req.Email = fmt.Sprintf("identity-401-%d@example.test", i)
+		row := directImageInstall(t, s, ctx, admitDirectImage(t, s, ctx, req))
+		row.State, row.QuotaRemaining, row.QuotaUncertain = "reauth_required", nil, true
+		status := 401
+		row.Observation = &ImageObservation{ID: fmt.Sprintf("fixture-observation-%d", i), Kind: "auth_invalid", Code: "upstream_401",
+			Stage: "identity", SourceEndpoint: strptr("web_me"), HTTPStatus: &status,
+			ManagedRevision: row.ActiveRevision, CredentialRevision: row.CredentialRevision, CheckedAt: stamp}
+		rows = append(rows, row)
+	}
+	config, err := s.ImageSupplySettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetImageSupplyEnabled(ctx, true, config.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordImageConflict(ctx, "reconcile_conflict", ErrImageConflict, NewImageConflictEvent()); err != nil {
+		t.Fatal(err)
+	}
+	guard := imageInventoryTestGuard(t, s, ctx)
+	seen := make(map[int64]string)
+	remote := make(map[int64]ImageRemoteAccount)
+	for _, row := range rows {
+		before, err := s.GetImageOperationHistory(ctx, row.OperationID)
+		if err != nil || before == nil || before.OperationOutcome != "installed" {
+			t.Fatalf("original proof: %+v %v", before, err)
+		}
+		wrong := row
+		ob := *row.Observation
+		ob.ObservedWebUserID = strptr("different-user")
+		wrong.Observation = &ob
+		if err := s.ReconcileImageInventoryRow(ctx, "image", wrong, guard); ImageReconcileConflictReason(err) != "installed_state_invalid" {
+			t.Fatalf("mismatched observation accepted: %v", err)
+		}
+		if err := s.ReconcileImageInventoryRow(ctx, "image", row, guard); err != nil {
+			t.Fatal(err)
+		}
+		after, err := s.GetImageOperationHistory(ctx, row.OperationID)
+		if err != nil || !reflect.DeepEqual(before, after) {
+			t.Fatalf("installation history changed: before=%+v after=%+v err=%v", before, after, err)
+		}
+		cfg, err := s.imageSettings(ctx, s.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, err := imageSupplyRow(ctx, s.db, cfg, row.AccountID, false, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := view.ImageSupply
+		if got.State != "reauth_required" || got.Schedulable || got.QuotaRemaining != nil {
+			t.Fatalf("incorrect availability: %+v", got)
+		}
+		seen[row.AccountID], remote[row.AccountID] = row.OperationID, row
+	}
+	at := time.Now().UTC()
+	if err := s.CompleteImageSupplySync(ctx, at, seen, "", guard); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := s.ImageSupplySettings(ctx)
+	if err != nil || cfg.LastReconciledAt == nil || !cfg.LastReconciledAt.Equal(at) {
+		t.Fatalf("complete sync did not advance: %+v %v", cfg, err)
+	}
+	check, err := s.BeginImageRecoveryCheck(ctx, at)
+	if err != nil || check == nil {
+		t.Fatalf("recovery check: %v", err)
+	}
+	if err := s.FinishImageRecoveryCheck(ctx, check, remote, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings, err := s.ImageSupplySettings(ctx)
+	if err != nil || settings.PausedReason != "" {
+		t.Fatalf("verified inventory did not clear the fixture pause: %+v %v", settings, err)
+	}
+	if work, err := s.ClaimImageTask(ctx, "login"); err != nil || work != nil {
+		t.Fatalf("unattributed observation authorized login: task=%+v err=%v", work, err)
+	}
+}
+
+func TestImageRecoveryCheckAcceptsAppliedEnrollmentWhileQuotaUnknown(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	req := admitDirectImage(t, s, ctx, directImageRequest(1))
+	if _, err := s.db.ExecContext(ctx, `UPDATE image_tasks SET phase='verify',sent=1,state='retry_wait' WHERE operation_id=?;
+UPDATE image_bindings SET state='validating',accepted_revision=managed_revision`, req.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	row := ImageRemoteAccount{SourceInstance: "auth", AccountID: req.AccountID, OperationID: req.OperationID,
+		DesiredState: "active", State: "ready", AcceptedRevision: req.ManagedRevision, ActiveRevision: req.ManagedRevision,
+		CredentialRevision: 1, WebUserID: strptr("fixture"), WorkspaceID: strptr("fixture"), PlanType: strptr("free"), QuotaMode: "unreported"}
+	if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
+		t.Fatal(err)
+	}
+	h, err := s.GetImageOperationHistory(ctx, req.OperationID)
+	if err != nil || h == nil || h.OperationOutcome != "applied" {
+		t.Fatalf("applied fixture: %+v %v", h, err)
+	}
+	if err := s.RecordImageConflict(ctx, "reconcile_conflict", ErrImageConflict, NewImageConflictEvent()); err != nil {
+		t.Fatal(err)
+	}
+	guard := imageInventoryTestGuard(t, s, ctx)
+	at := time.Now().UTC()
+	if err := s.CompleteImageSupplySync(ctx, at, map[int64]string{row.AccountID: row.OperationID}, "", guard); err != nil {
+		t.Fatal(err)
+	}
+	check, err := s.BeginImageRecoveryCheck(ctx, at)
+	if err != nil || check == nil {
+		t.Fatalf("recovery check: %v", err)
+	}
+	wrong := row
+	wrong.WorkspaceID = strptr("different-workspace")
+	if check.local[row.AccountID].matches(wrong) {
+		t.Fatal("applied proof matched a different workspace")
+	}
+	if err := s.FinishImageRecoveryCheck(ctx, check, map[int64]ImageRemoteAccount{row.AccountID: row}, ""); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := s.ImageSupplySettings(ctx)
+	if err != nil || settings.PausedReason != "" {
+		t.Fatalf("verified applied revision did not satisfy recovery: %+v %v", settings, err)
+	}
+	got := imageSupplyBindingRow(t, s, ctx, row.AccountID).ImageSupply
+	if got.State != "quota_wait" || got.Schedulable || got.QuotaRemaining != nil {
+		t.Fatalf("applied proof altered availability: %+v", got)
 	}
 }

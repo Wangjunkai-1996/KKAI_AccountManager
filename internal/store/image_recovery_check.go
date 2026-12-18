@@ -102,15 +102,21 @@ func (r imageRecoveryRow) matches(remote ImageRemoteAccount) bool {
 	case "active":
 		// Prove the installed operation from its durable result. Later health
 		// observations do not grant dispatch or permission to reauthorize.
-		installed := r.result.Outcome == "installed" && r.result.AcceptedRevision == b.AcceptedRevision &&
-			r.result.ActiveRevision == b.ActiveRevision && r.result.CredentialRevision > 0 && r.result.CredentialRevision <= b.CredentialRevision
+		revisionMatches := r.result.AcceptedRevision == b.AcceptedRevision && r.result.ActiveRevision == b.ActiveRevision &&
+			r.result.CredentialRevision > 0 && r.result.CredentialRevision <= b.CredentialRevision
+		installed := r.result.Outcome == "installed" && revisionMatches
+		// Applied enrollments prove the write while quota is explicitly unknown.
+		applied := r.result.Outcome == "applied" && revisionMatches && r.result.Reason != nil &&
+			*r.result.Reason == "quota_unreported" && r.result.ObservedAt != nil && !r.result.ObservedAt.IsZero() &&
+			b.EnrollmentSource == ImageSourceDirect && b.State == "quota_wait" && b.Remote.QuotaRemaining == nil &&
+			remote.State == "ready" && remote.QuotaMode == "unreported" && remote.QuotaRemaining == nil
 		// Preserve legacy matching without inventing operation history. Only a
 		// recorded installation can explain reauth or review state transitions.
 		if r.legacy {
 			installed = b.State == remote.State && remote.State != "reauth_required" ||
 				(b.State == "ready" || b.State == "quota_wait") && (remote.State == "ready" || remote.State == "quota_wait")
 		}
-		return installed &&
+		return (installed || applied) &&
 			!remote.Permanent && (remote.State == "ready" || remote.State == "quota_wait" || remote.State == "reauth_required" || remote.State == "review_required") &&
 			b.WebUserID != "" && imageInstalledProfile(b, remote)
 	case "removed":

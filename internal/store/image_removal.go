@@ -16,7 +16,7 @@ const operatorRemovalSQL = `EXISTS (SELECT 1 FROM image_tasks r WHERE r.effectiv
 const operatorRetrySQL = `t.sent=0 AND t.automatic=0 AND t.permanent=0 AND t.reason='operator_remove'
  AND t.state IN ('retry_wait','review_required') AND ` + operatorRemovalSQL
 
-// An explicit remove action may replace a sent operator removal with a new
+// An explicit remove action may replace a proven pending removal with a new
 // revision on the same binding. The earlier request is never sent again.
 func canReplaceImageRemoval(ctx context.Context, q imageQuerier, cfg imageConfig, a imageSource, b imageBinding) (bool, error) {
 	if b.ID == 0 || !cfg.Configured || cfg.InventoryEpochPending || b.EnrollmentSource != ImageSourceDirect ||
@@ -26,13 +26,25 @@ func canReplaceImageRemoval(ctx context.Context, q imageQuerier, cfg imageConfig
 		b.AcceptedRevision != 0 || b.ActiveRevision != 0 {
 		return false, nil
 	}
-	var allowed bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM image_tasks t
+	var task ImageTask
+	var operator bool
+	err := q.QueryRowContext(ctx, `SELECT t.id,t.operation_id,t.source_auth_version,t.automatic,`+operatorRemovalSQL+`
+ FROM image_tasks t
  WHERE t.binding_id=? AND t.managed_revision=? AND t.enrollment_source=? AND t.state='retry_wait'
  AND t.phase='verify' AND t.sent=1 AND t.desired_state='removed' AND t.reason='operator_remove'
- AND t.automatic=0 AND t.permanent=0 AND t.result_json='{}' AND `+operatorRemovalSQL+`)`,
-		b.ID, b.ManagedRevision, b.EnrollmentSource).Scan(&allowed)
-	return allowed, err
+ AND t.permanent=0 AND t.result_json='{}'`,
+		b.ID, b.ManagedRevision, b.EnrollmentSource).Scan(&task.ID, &task.OperationID, &task.SourceVersion, &task.Automatic, &operator)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || !task.Automatic {
+		return operator && !task.Automatic, err
+	}
+	if task.SourceVersion != b.SourceVersion || task.SourceVersion != a.Version {
+		return false, nil
+	}
+	task.BindingID, task.AccountID, task.ManagedRevision = b.ID, b.AccountID, b.ManagedRevision
+	return provenAutomaticImageRemoval(ctx, q, task)
 }
 
 // A later, confirmed removal fences out older revisions without establishing
@@ -46,7 +58,7 @@ func archiveReplacedImageRemovalsTx(ctx context.Context, tx *sql.Tx, bindingID i
 	_, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='superseded',result_json=?,next_retry_at=NULL,updated_at=?
  WHERE binding_id=? AND managed_revision<? AND enrollment_source='direct_image'
  AND sent=1 AND phase IN ('apply','verify') AND state='superseded_pending' AND result_json='{}'
- AND desired_state='removed' AND reason='operator_remove' AND automatic=0 AND permanent=0`,
+ AND desired_state='removed' AND reason='operator_remove' AND permanent=0`,
 		string(raw), now.UnixMilli(), bindingID, row.AcceptedRevision)
 	return err
 }
@@ -100,6 +112,10 @@ func provenImageRemoval(ctx context.Context, q imageQuerier, task ImageTask) (bo
 	if err != nil || operator || !automatic {
 		return operator && !automatic, err
 	}
+	return provenAutomaticImageRemoval(ctx, q, task)
+}
+
+func provenAutomaticImageRemoval(ctx context.Context, q imageQuerier, task ImageTask) (bool, error) {
 	op, err := readImageLoginOperation(q.QueryRowContext(ctx, `SELECT `+qualifiedImageColumns("t", imageLoginOperationColumns)+","+imageLoginRemovalResultSQL+`
  FROM image_tasks t JOIN accounts a ON a.id=? WHERE t.binding_id=? AND t.managed_revision=? AND t.phase='login'
  AND t.source_auth_version=? AND t.source_auth_version=COALESCE((SELECT MAX(id) FROM login_attempts WHERE account_id=a.id AND status='success'),0)

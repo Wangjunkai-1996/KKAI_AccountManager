@@ -2182,6 +2182,16 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
 	ob := row.Observation
 	activeObservation := ob != nil && ob.ID != "" && ob.ManagedRevision > 0 && ob.ManagedRevision == row.ActiveRevision && ob.CredentialRevision > 0 && ob.CredentialRevision == row.CredentialRevision
+	// A 401 on the identity endpoint can lack an observed user. An exact
+	// installed receipt still identifies the binding and lets us record the
+	// unavailable state without treating that 401 as proof for reauthorization.
+	unidentified401 := b.EnrollmentSource == ImageSourceDirect && b.DesiredState == "active" &&
+		b.ManagedRevision == row.ActiveRevision && b.AcceptedRevision == row.AcceptedRevision &&
+		b.ActiveRevision == row.ActiveRevision && b.CredentialRevision == row.CredentialRevision &&
+		receiptState == "done" && row.State == "reauth_required" && activeObservation &&
+		ob.Kind == "auth_invalid" && ob.Stage == "identity" && ob.Code == "upstream_401" &&
+		ob.SourceEndpoint != nil && *ob.SourceEndpoint == "web_me" &&
+		ob.HTTPStatus != nil && *ob.HTTPStatus == 401 && ob.ObservedWebUserID == nil
 	if installed {
 		if !imageInstalledIdentity(b, row) {
 			quotaWait := row.State == "quota_wait"
@@ -2242,7 +2252,7 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 				}
 				return &imageReconcileError{ErrImageConflict, "quota_unreported"}
 			}
-			if b.EnrollmentSource != ImageSourceDirect || !quotaWait && !authInvalid && !storedReady || row.QuotaRemaining != nil && !row.quotaUnverified() ||
+			if b.EnrollmentSource != ImageSourceDirect || !quotaWait && !authInvalid && !storedReady && !unidentified401 || row.QuotaRemaining != nil && !row.quotaUnverified() ||
 				b.TerminalBlocked || !imageInstalledProfile(b, row) {
 				return &imageReconcileError{ErrImageConflict, "installed_state_invalid"}
 			}
@@ -2269,6 +2279,9 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 				if result.Outcome != "installed" || result.AcceptedRevision != b.AcceptedRevision ||
 					result.ActiveRevision != b.ActiveRevision || result.CredentialRevision <= 0 || result.CredentialRevision > b.CredentialRevision {
 					return &imageReconcileError{ErrImageConflict, "saved_receipt_mismatch"}
+				}
+				if unidentified401 {
+					row.QuotaRemaining, row.QuotaTotal, row.CycleSuccessRanges = nil, nil, nil
 				}
 				if b.Permanent {
 					// Let permanent removal deliver after its point read without writing the old active receipt.
@@ -2352,7 +2365,7 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 				return err
 			}
 		case row.ActiveRevision == b.ManagedRevision && (desired == "active" && !row.TerminalBlocked &&
-			(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required" && confirmedInvalid) ||
+			(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required" && (confirmedInvalid || unidentified401)) ||
 			desired == "paused" && row.State == "paused" || desired == "removed" && row.State == "removed" && (!permanent || row.TerminalBlocked)):
 			state, reason = row.State, b.IntentReason
 			result, err := tx.ExecContext(ctx, `UPDATE image_tasks SET state='done',last_reason=NULL,payload_cipher=NULL,next_retry_at=NULL,updated_at=?

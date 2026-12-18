@@ -1278,6 +1278,15 @@ INSERT INTO image_tasks(binding_id,operation_id,desired_state,reason,managed_rev
 }
 
 func TestImageOperatorRemovalReplacementClosesReleaseGate(t *testing.T) {
+	checkImageRemovalReplacementClosesReleaseGate(t, false)
+}
+
+func TestImageAutomaticRemovalReplacementUsesOriginalEvidence(t *testing.T) {
+	checkImageRemovalReplacementClosesReleaseGate(t, true)
+}
+
+func checkImageRemovalReplacementClosesReleaseGate(t *testing.T, automatic bool) {
+	t.Helper()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "accounts.db")
 	history, err := store.Open(path, "")
@@ -1393,15 +1402,45 @@ func TestImageOperatorRemovalReplacementClosesReleaseGate(t *testing.T) {
 		}
 	})
 
-	original := submit(request("original-removal"), http.StatusAccepted)
-	s.executeControl(claimBatchWork(t, s, "control"))
-	oldCommand := held
-	for range 2 {
-		makeDue(original.OperationID)
+	var original store.ImageSupplyReceipt
+	if automatic {
+		task := claimBatchWork(t, s, "login")
+		if err := history.MarkImageLoginStarted(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		if err := history.BeginImageLoginBrowserAttempt(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		failure := store.Failure{Code: "email_verification_required", Stage: "email", HTTPStatus: 403}
+		if err := history.StopImageLoginFailure(ctx, task, failure, failure.Code); err != nil {
+			t.Fatal(err)
+		}
+		removal := claimBatchWork(t, s, "control")
+		if !removal.Automatic || removal.DesiredState != "removed" {
+			t.Fatal("failed login did not create the automatic removal")
+		}
+		s.executeControl(removal)
+		original.OperationID = removal.OperationID
+		original.Operation = readHistory(removal.OperationID, "retry_wait", "unknown")
+		// The old production removal was sent and remains unresolved even
+		// though the original failure still has its exact lifecycle evidence.
+		_, err := db.Exec("UPDATE image_bindings SET reason='supply_paused' WHERE auth_account_id=?", login.AccountID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		original = submit(request("original-removal"), http.StatusAccepted)
 		s.executeControl(claimBatchWork(t, s, "control"))
 	}
+	oldCommand := held
+	if !automatic {
+		for range 2 {
+			makeDue(original.OperationID)
+			s.executeControl(claimBatchWork(t, s, "control"))
+		}
+	}
 	closed := readHistory(original.OperationID, "retry_wait", "unknown").VerificationClosure
-	if closed == nil || len(puts) != 1 {
+	if !automatic && closed == nil || len(puts) != 1 {
 		t.Fatal("original removal was reissued or lost its verification audit")
 	}
 	checkImageReleaseGate(t, history, path, "one original uncertain removal", 1)
@@ -1409,6 +1448,15 @@ func TestImageOperatorRemovalReplacementClosesReleaseGate(t *testing.T) {
 		t.Fatal("confirmed operator action is unavailable for the unresolved removal")
 	}
 
+	if automatic {
+		if _, err := db.Exec("UPDATE account_lifecycle_events SET source='fixture_missing_evidence' WHERE source='image_pool_removal'"); err != nil {
+			t.Fatal(err)
+		}
+		submit(request("replacement-without-proof"), http.StatusConflict)
+		if _, err := db.Exec("UPDATE account_lifecycle_events SET source='image_pool_removal' WHERE source='fixture_missing_evidence'"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	replacementRequest := request("replacement-removal")
 	replacement := submit(replacementRequest, http.StatusAccepted)
 	if replacement.Operation == nil || original.Operation == nil || replacement.OperationID == original.OperationID ||
