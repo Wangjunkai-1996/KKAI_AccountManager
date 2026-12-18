@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -120,6 +121,8 @@ func TestImageQuotaEvidenceWindow(t *testing.T) {
 		{"different_times", "null", false},
 		{"missing_time", "null", false},
 		{"blocked", "null", false},
+		{"uncertain", "null", false},
+		{"uncertain_positive", "null", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fragment := strings.Replace(imageQuotaFragment, `"quota_reset_at":null`, `"quota_reset_at":`+tc.reset, 1)
@@ -134,6 +137,10 @@ func TestImageQuotaEvidenceWindow(t *testing.T) {
 				fragment = strings.Replace(fragment, `,"checked_at":"2026-12-15T09:59:00.000000Z"`, "", 1)
 			case "blocked":
 				fragment += `,"dispatch_block_reason":"generation_lease"`
+			case "uncertain":
+				fragment += `,"quota_uncertain":true`
+			case "uncertain_positive":
+				fragment = strings.Replace(fragment, `"quota_mode":"unreported","quota_remaining":null`, `"quota_uncertain":true,"quota_remaining":4`, 1)
 			}
 			var row ImageRemoteAccount
 			if err := json.Unmarshal([]byte("{"+fragment+"}"), &row); err != nil {
@@ -161,8 +168,11 @@ func TestImageQuotaEvidenceWindow(t *testing.T) {
 			}
 			defer tx.Rollback()
 			got, err := imageSupplyRow(ctx, tx, cfg, 2, false, now)
-			if err != nil || got.ImageSupply == nil || got.ImageSupply.Schedulable != tc.valid || got.ImageSupply.QuotaRemaining != nil {
+			if err != nil || got.ImageSupply == nil || got.ImageSupply.Schedulable != tc.valid || !reflect.DeepEqual(got.ImageSupply.QuotaRemaining, row.QuotaRemaining) {
 				t.Fatalf("unexpected readback %+v err=%v", got.ImageSupply, err)
+			}
+			if row.QuotaUncertain && (got.ImageSupply.DispatchBlockReason != "quota_unknown" || got.ImageSupply.QuotaMode != "") {
+				t.Fatalf("uncertain evidence must be blocked: %+v", got.ImageSupply)
 			}
 			overview, err := imageSupplyOverview(ctx, tx, cfg, now)
 			want := boolInt(tc.valid)

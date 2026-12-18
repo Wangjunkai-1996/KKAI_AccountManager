@@ -1102,6 +1102,9 @@ func imageDispatchBlockReason(reason string) string {
 
 func (b imageBinding) dispatchBlockReason(source string, accountID int64) string {
 	if b.currentActiveRemote(source, accountID) && (b.State != "ready" || b.Remote.State == "ready") {
+		if b.Remote.QuotaUncertain && b.Remote.DispatchBlockReason == "" {
+			return "quota_unknown"
+		}
 		return imageDispatchBlockReason(b.Remote.DispatchBlockReason)
 	}
 	if b.State == "ready" {
@@ -2057,13 +2060,24 @@ func (s *Store) reconcileImageAccount(ctx context.Context, target string, row Im
 		return err
 	}
 	if err = s.reconcileImageAccountTx(ctx, tx, &cfg, row); err != nil {
-		if errors.Is(err, ErrImageInventoryProtocol) {
-			if markErr := markImageInventoryRowStale(ctx, tx, cfg, row.AccountID); markErr != nil {
-				return markErr
-			}
-			if commitErr := tx.Commit(); commitErr != nil {
-				return commitErr
-			}
+		var markErr error
+		switch {
+		case errors.Is(err, ErrImageInventoryProtocol):
+			markErr = markImageInventoryRowStale(ctx, tx, cfg, row.AccountID)
+		case guard != nil && ImageReconcileConflictReason(err) == "quota_unreported":
+			// The receipt was rejected before any installation writes. Keep
+			// only the diagnostic on the matching pending binding.
+			_, markErr = tx.ExecContext(ctx, `UPDATE image_bindings SET reason='quota_unreported',updated_at=?
+ WHERE source_instance=? AND target_instance=? AND auth_account_id=? AND managed_revision=?
+ AND state='validating' AND reason<>'quota_unreported'`, time.Now().UnixMilli(), cfg.Source, cfg.Target, row.AccountID, row.ActiveRevision)
+		default:
+			return err
+		}
+		if markErr != nil {
+			return markErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
 		}
 		return err
 	}
@@ -2114,6 +2128,13 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 			quotaWait := row.State == "quota_wait"
 			authInvalid := row.State == "reauth_required" && row.WebUserID != nil && activeObservation && imageAuthInvalid(ob, *row.WebUserID)
 			storedReady := receiptState == "done" && row.State == "ready" && row.QuotaRemaining == nil
+			// A pending receipt has no prior installation to fall back on.
+			if b.EnrollmentSource == ImageSourceDirect && row.State == "ready" && row.QuotaMode == "unreported" &&
+				row.QuotaRemaining == nil && !b.TerminalBlocked && !b.Permanent && b.DesiredState == "active" &&
+				b.ManagedRevision == row.ActiveRevision && imageInstalledProfile(b, row) &&
+				(receiptState == "queued" || receiptState == "running" || receiptState == "retry_wait") {
+				return &imageReconcileError{ErrImageConflict, "quota_unreported"}
+			}
 			if b.EnrollmentSource != ImageSourceDirect || !quotaWait && !authInvalid && !storedReady || row.QuotaRemaining != nil && !row.quotaUnverified() ||
 				b.TerminalBlocked || !imageInstalledProfile(b, row) {
 				return &imageReconcileError{ErrImageConflict, "installed_state_invalid"}

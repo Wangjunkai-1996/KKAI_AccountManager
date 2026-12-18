@@ -41,7 +41,7 @@
         identity_mismatch: '生图身份待核对', binding_conflict: '生图身份已关联其他账号',
         plan_unconfirmed: '个人套餐待复核', plan_missing: '个人套餐待复核', plan_conflict: '两边套餐待复核',
         payment_required: '个人套餐待复核', subscription_expired: '个人套餐待复核', deactivated_workspace: '工作区待复核',
-        quota_unknown: '图片额度未知', quota_exhausted: '图片额度已用完', paid_plan: '已确认付费套餐',
+        quota_unknown: '图片额度未知', quota_unreported: '图服未提供额度，接入待核验', quota_exhausted: '图片额度已用完', paid_plan: '已确认付费套餐',
         plan_paid: '已确认付费套餐', operator_pause: '暂停供应', operator_remove: '移出生图池',
         official_terminal: '官方账号已停用或删除', source_deleted: '已清理 AUTH 主档',
         upstream_401: '生图授权已失效', token_revoked: '生图授权已撤销', invalid_grant: '生图授权已失效',
@@ -57,7 +57,13 @@
         configuration_mismatch: '配置不匹配', revision_regressed: '修订回退', receipt_missing: '缺少操作回执',
         web_user_mismatch: '账号身份不匹配', installed_state_invalid: '接入状态无效', pending_receipt_mismatch: '待确认回执不匹配',
         cached_profile_mismatch: '已存资料不匹配', saved_receipt_mismatch: '已存回执不匹配', permanent_binding: '永久退役绑定冲突',
-        unexpected_receipt_state: '回执状态异常'
+        unexpected_receipt_state: '回执状态异常', quota_unreported: '图服返回就绪但未提供额度，接入待核验'
+    };
+    const syncErrors = {
+        deadline_exceeded: '同步超时', reconcile_conflict: '同步未完成，回执核对有冲突',
+        transport: '同步未完成，无法连接图服', invalid_response: '同步未完成，图服响应无效',
+        target_unavailable: '同步未完成，图服暂不可用', rate_limit: '同步未完成，图服限流',
+        integration_auth: '同步未完成，图服认证失败', target_instance_mismatch: '同步未完成，图服实例不匹配'
     };
     const recoveryReasons = {
         cursor_invalid: '分页游标无效，本轮核对未完成', snapshot_unavailable: '无法确认跨页期间关键数据未变，保留暂停',
@@ -216,10 +222,12 @@
         ui.Enabled.checked = settingsFresh && settings?.enabled === true;
         ui.Enabled.indeterminate = !settingsFresh;
         ui.Enabled.disabled = settingsSaving || !settingsFresh || !settings || (!settings.configured && !settings.enabled);
-        const paused = settings?.worker_paused || settings?.paused_reason;
-        const running = settings?.enabled === true && !paused && usageSnapshotCurrent();
-        ui.Enabled.dataset.running = String(running);
-        ui.EnabledState.textContent = !settingsFresh ? '设置待确认' : settings.enabled ? '已开启' : '已关闭';
+        const paused = ui.Enabled.checked && Boolean(settings.worker_paused || settings.paused_reason);
+        ui.Enabled.dataset.running = String(ui.Enabled.checked && !paused && usageSnapshotCurrent());
+        ui.Enabled.dataset.paused = String(paused);
+        ui.EnabledState.textContent = !settingsFresh ? '设置待确认' : !ui.Enabled.checked ? '已关闭' : paused ? '已暂停' : '已开启';
+        const toggle = ui.Enabled.labels?.[0];
+        if (toggle) toggle.title = paused ? '已保存开启设置。点击可关闭自动供应。' : '';
         ui.Retry.hidden = !pending;
         ui.Retry.disabled = sending || !pendingAllowed();
         ui.Retry.title = pending && !sending && ui.Retry.disabled
@@ -265,7 +273,7 @@
             if (!settings.configured) labels.push('生图服务尚未配置');
             const integrityPause = ['reconcile_conflict', 'target_state_regressed'].includes(settings.paused_reason);
             if (integrityPause) {
-                labels.push(reasons[settings.paused_reason] + (settings.worker_paused ? '' : '，系统自动核对'));
+                labels.push(reasons[settings.paused_reason] + (settings.worker_paused || settings.sync_error ? '' : '，系统自动核对'));
                 const pausedAt = diagnosticTime(settings.paused_at);
                 if (pausedAt) labels.push('暂停于 ' + pausedAt + '（北京时间）');
                 if (own(conflictReasons, settings.conflict_reason)) labels.push('最近冲突 · ' + conflictReasons[settings.conflict_reason]);
@@ -280,7 +288,10 @@
             if (settings.inventory_epoch_pending) labels.push('号池更新待同步，仅显示上次记录');
             else if (settings.sync_error === 'snapshot_incomplete') {
                 if (displayedSyncAge !== 'missing') labels.push('同步快照不完整');
-            } else if (settings.sync_error) labels.push(settings.sync_error === 'deadline_exceeded' ? '同步超时' : '同步未完成');
+            } else if (settings.sync_error) {
+                const explained = settings.sync_error === 'reconcile_conflict' && settings.paused_reason === 'reconcile_conflict';
+                labels.push(!explained && own(syncErrors, settings.sync_error) ? syncErrors[settings.sync_error] : '同步未完成');
+            }
             if (displayedSyncAge === 'expired') labels.push('数据已过期');
         }
         ui.Settings.textContent = labels.join(' · ');
@@ -401,13 +412,26 @@
         return Boolean(reset && (reset <= checked || reset > read));
     }
 
+    function pendingReceiptConflict(supply) {
+        return supply?.state === 'validating' && ['reconcile_conflict', 'quota_unreported'].includes(supply.reason);
+    }
+
     function statusLabel(row) {
         if (!row.image_supply) return '未接入';
         const state = row.image_supply.state;
         const supply = row.image_supply;
         if (retryBlocked(supply.current_task)) return supply.current_task.stopped === true ? '已自动结束' : '结果未知';
+        if (pendingReceiptConflict(supply)) return supply.reason === 'quota_unreported' ? reasons.quota_unreported : '接入回执待核对';
         if (state === 'ready' || state === 'quota_wait') {
             const block = supply.dispatch_block_reason;
+            if (block === 'quota_stale') {
+                const checked = snapshotTime(supply.quota_checked_at);
+                const reset = snapshotTime(supply.quota_reset_at);
+                const read = snapshotTime(lastListAsOf);
+                if (checked && reset && read && checked < reset && reset <= read) return '额度已跨周期，待复核';
+                if (supply.quota_remaining === 1) return '最后 1 张额度待复核';
+                return '额度核验已过期';
+            }
             if (block === 'quota_unknown' && supply.quota_recheck_not_before) return '待核对额度';
             if (block) return own(quotaBlocks, block) ? quotaBlocks[block] : '状态待确认';
             if (state === 'ready') {
@@ -657,11 +681,17 @@
             const state = statusLabel(row);
             const usageStale = !displayedUsageCurrent || row.image_supply?.stale !== false;
             const canDispatch = !usageStale && state === states.ready;
-            const status = usageStale ? (quota.hasQuotaRecord(row.image_supply) ? '上次记录' : '暂无记录')
-                : canDispatch ? states.ready : '暂不可调度';
+            let status = '暂不可调度', showReason = true;
+            if (usageStale) {
+                showReason = pendingReceiptConflict(row.image_supply);
+                status = showReason || quota.hasQuotaRecord(row.image_supply) ? '上次记录' : '暂无记录';
+            } else if (canDispatch) {
+                showReason = false;
+                status = row.image_supply.quota_mode === 'unreported' ? '可调度 · 额度未知' : states.ready;
+            }
             return quota.renderRow(row, {
                 details: accountContent(row, () => displayedRows === rows, status, canDispatch, state, usageStale),
-                status, canDispatch, usageStale
+                status: showReason ? status + ' · ' + state : status, canDispatch, usageStale
             });
         });
         ui.Rows.replaceChildren(...items);
@@ -859,7 +889,7 @@
         const {as_of, accounts, recorded_quota, unknown_quota} = lastStatistics;
         let quotaText = '暂无账面额度记录';
         if (accounts && accounts === unknown_quota) quotaText = '额度均未知';
-        else if (accounts) quotaText = '已记录余额合计 ' + recorded_quota +
+        else if (accounts) quotaText = '已记录余额合计 ' + recorded_quota + '（含暂停账号，不代表可派额度）' +
             (unknown_quota ? ' · 另有 ' + unknown_quota + ' 个账号额度未知' : '');
         const note = failed ? '图服统计刷新失败，保留上次记录 · ' : '图服账面统计 · ';
         const label = note + '非移除账号 ' + accounts + ' 个 · ' + quotaText + ' · 统计读取于北京时间 ';

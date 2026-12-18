@@ -573,6 +573,9 @@ func (s *imageSupplyService) remoteError(task store.ImageTask, err error) {
 		}
 	}
 	// Never discard an uncertain PUT payload. Its point receipt resolves it.
+	if store.ImageReconcileConflictReason(err) == "quota_unreported" {
+		code = "quota_unreported"
+	}
 	s.settle(task, "retry_wait", code, delay)
 }
 func (s *imageSupplyService) recordImagePause(ctx context.Context, code string, cause error) {
@@ -622,8 +625,11 @@ func (s *imageSupplyService) reconcileImageInventory() (restart bool) {
 	}
 	s.syncMu.Unlock()
 	result, stage, reason := "incomplete", "begin", "storage_error"
-	page, completedPages, completedRows := 0, 0, 0
+	page, completedPages, completedRows, rejected := 0, 0, 0, 0
 	summary := sync.OnceFunc(func() {
+		if rejected > 0 {
+			log.Printf("生图供应同步逐行核对 round=%d rejected_rows=%d", round, rejected)
+		}
 		log.Printf("生图供应同步摘要 round=%d result=%s stage=%s page=%d completed_pages=%d completed_rows=%d elapsed_ms=%d reason=%s",
 			round, result, stage, page, completedPages, completedRows, time.Since(started).Milliseconds(), reason)
 	})
@@ -726,6 +732,7 @@ func (s *imageSupplyService) reconcileImageInventory() (restart bool) {
 			return
 		}
 		s.syncMu.Unlock()
+		beforePage := rejected
 		for _, row := range rows {
 			stage = "account"
 			seen[row.AccountID] = row.OperationID
@@ -742,6 +749,23 @@ func (s *imageSupplyService) reconcileImageInventory() (restart bool) {
 			} else {
 				err = s.store.ReconcileImageInventoryRow(ctx, s.client.target, row, guard)
 			}
+			// Only row-local errors allow another transaction. Keep the
+			// integrity pause and never publish coverage for a partial scan.
+			conflict := store.ImageReconcileConflictReason(err)
+			if (conflict != "" && conflict != "configuration_mismatch") || errors.Is(err, store.ErrImageInventoryProtocol) {
+				rejected++
+				code := s.syncFailureGuarded(ctx, stage, err, guard)
+				if scanStopped() {
+					s.syncMu.Unlock()
+					return
+				}
+				if code == "reconcile_conflict" {
+					guard = guard.AfterReconcileConflict()
+				}
+				reason = imageSyncSummaryReason(stage, err, code)
+				s.syncMu.Unlock()
+				continue
+			}
 			s.syncMu.Unlock()
 			if errors.Is(err, store.ErrImageInventoryRowOutdated) {
 				continue
@@ -752,11 +776,17 @@ func (s *imageSupplyService) reconcileImageInventory() (restart bool) {
 			}
 			completedRows++
 		}
-		completedPages++
+		if rejected == beforePage {
+			completedPages++
+		}
 		if next == nil {
 			break
 		}
 		after = *next
+	}
+	if rejected > 0 {
+		stage = "account"
+		return
 	}
 	stage = "complete"
 	s.syncMu.Lock()

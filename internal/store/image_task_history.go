@@ -123,7 +123,7 @@ func imageTaskReason(reason string) *string {
 		"interrupted", "invalid_client", "invalid_grant", "invalid_mfa", "invalid_otp", "invalid_password", "invalid_payload", "invalid_totp",
 		"login_failed", "login_required", "network_error", "official_terminal_unconfirmed", "operation_conflict", "unknown_error", "paid_plan",
 		"password_rejected", "payment_required", "pending_validation", "phone_verification_required", "plan_conflict", "plan_missing", "plan_review_completed", "plan_unconfirmed",
-		"quota_exhausted", "quota_unknown", "reconcile_conflict", "region", "region_blocked", "region_unsupported",
+		"quota_exhausted", "quota_unknown", "quota_unreported", "reconcile_conflict", "region", "region_blocked", "region_unsupported",
 		"source_changed", "stale_revision", "subscription_expired", "supply_paused", "target_instance_mismatch",
 		"target_state_regressed", "target_unavailable", "terminal_binding", "timeout", "token_revoked", "unsupported_region",
 		"totp_rejected", "verification_code_rejected", "upstream_401", "upstream_403", "upstream_429", "upstream_5xx", "upstream_timeout", "workspace_issue", "deactivated_workspace":

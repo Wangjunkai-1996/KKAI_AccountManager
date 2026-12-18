@@ -75,8 +75,9 @@ document.getElementById('imageSupplySearch').value = '';
 // Exercise the page controller through its rendered actions. Slot rendering has its own tests.
 window.imageSupplyQuota = {
     capture() {}, restore() {}, updateCountdowns() {},
-    renderRow(row, {details, usageStale, canDispatch}) {
+    renderRow(row, {details, status, usageStale, canDispatch}) {
         const item = document.createElement('section');
+        item.status = status;
         item.dataset.imageSupplyId = String(row.account_id);
         item.usageStale = usageStale;
         item.canDispatch = canDispatch;
@@ -207,7 +208,7 @@ async function main() {
     assert.equal(supply('TotalValue').textContent, '暂不可用');
     statistics = {...firstReport, snapshot: {...firstReport.snapshot, unknown_quota: 0, recorded_quota: 0}};
     await runTimer(17345);
-    assert.match(report.textContent, /合计 0 · 统计读取/);
+    assert.match(report.textContent, /合计 0（含暂停账号，不代表可派额度） · 统计读取/);
     statistics = {...firstReport, snapshot: {...firstReport.snapshot, accounts: 0, unknown_quota: 0, recorded_quota: 0}};
     await runTimer(17345);
     assert.match(report.textContent, /非移除账号 0 个 · 暂无账面额度记录 · 统计读取/);
@@ -375,6 +376,7 @@ async function main() {
     for (const reset of [null, checked, '2026-11-29T12:30:00.000000001Z']) {
         const [available] = await showRows([diagnostics({...confirmed, quota_reset_at: reset})]);
         assert.equal(available.canDispatch, true);
+        assert.equal(available.status, '可调度 · 额度未知');
         assert.match(available.textContent, /剩余额度 未知.*身份和 Free 套餐已核验，上游未提供额度/);
         assert.doesNotMatch(available.textContent, /预计重置|无限|null 张/);
     }
@@ -409,6 +411,19 @@ async function main() {
         diagnostics({state: 'quota_wait', quota_remaining: 0, dispatch_block_reason: 'quota_zero'})
     ]);
     assert.match(occupied.textContent, /生成中.*上次余额 4.*额度最近核验.*20:20:00/);
+    assert.equal(occupied.status, '暂不可调度 · 生成中');
+    assert.equal(exhausted.status, '暂不可调度 · 额度已用完');
+    assert.equal(newerBlock.status, '暂不可调度 · 状态待确认');
+    const expired = {state: 'ready', dispatch_block_reason: 'quota_stale', quota_remaining: 4,
+        quota_checked_at: '2026-11-28T12:20:00Z', quota_reset_at: '2026-11-29T09:00:00Z'};
+    const [previousCycle, lastUnit, noReset, oldSnapshot] = await showRows([
+        diagnostics(expired), diagnostics({...expired, quota_remaining: 1, quota_reset_at: null}),
+        diagnostics({...expired, quota_reset_at: 'invalid'}), diagnostics({...expired, stale: true})
+    ]);
+    assert.equal(previousCycle.status, '暂不可调度 · 额度已跨周期，待复核');
+    assert.equal(lastUnit.status, '暂不可调度 · 最后 1 张额度待复核');
+    assert.equal(noReset.status, '暂不可调度 · 额度核验已过期');
+    assert.equal(oldSnapshot.status, '上次记录');
     assert.match(awaiting.textContent, /待核对额度.*剩余额度 未知.*冷却至.*20:21:00.*已到复查时间.*最近额度观察.*quota_exhausted/);
     assert.match(rateLimited.textContent, /上游限流.*上次余额 3/);
     assert.match(transient.textContent, /暂缓使用.*上次余额 3.*最近额度观察.*upstream_timeout/);
@@ -504,7 +519,7 @@ async function main() {
         assert.equal(supply('Notice').textContent, '自动供应设置已保存。');
         assert.equal(supply('Enabled').checked, enabled);
         assert.equal(supply('Enabled').dataset.running, 'false');
-        assert.equal(supply('EnabledState').textContent, enabled ? '已开启' : '已关闭');
+        assert.equal(supply('EnabledState').textContent, enabled ? '已暂停' : '已关闭');
     }
     assert.doesNotMatch(supply('Settings').textContent, /暂停于|冲突事件/);
     settings = {...settings, paused_at: '2026-11-29T12:23:45Z', conflict_reason: 'receipt_missing', conflict_count: 2,
@@ -512,16 +527,35 @@ async function main() {
     await showRows([diagnostics(valid)]);
     assert.match(supply('Settings').textContent, /暂停于.*20:23:45.*缺少操作回执.*冲突事件 2 次.*无法确认跨页期间关键数据未变，保留暂停/);
     assert.equal(supply('Rows').children[0].canDispatch, true);
-    settings = {...settings, conflict_reason: 'secret_provider_code', recovery_block_reason: 'secret_recovery_code'};
+    settings = {...settings, conflict_reason: 'quota_unreported', conflict_count: 129, sync_error: 'reconcile_conflict', recovery_block_reason: ''};
+    const [pendingReceipt] = await showRows([diagnostics({state: 'validating', reason: 'reconcile_conflict', quota_remaining: null})]);
+    assert.equal(supply('EnabledState').textContent, '已暂停');
+    assert.equal(supply('Enabled').checked, true);
+    assert.equal(supply('Enabled').dataset.running, 'false');
+    assert.match(supply('Settings').textContent, /图服返回就绪但未提供额度，接入待核验.*冲突事件 129 次.*同步未完成/);
+    assert.doesNotMatch(supply('Settings').textContent, /系统自动核对/);
+    assert.equal(pendingReceipt.status, '上次记录 · 接入回执待核对');
+    assert.match(pendingReceipt.textContent, /上次供应状态 · 接入回执待核对/);
+    assert.equal(pendingReceipt.canDispatch, false);
+    const [missingQuota] = await showRows([diagnostics({state: 'validating', reason: 'quota_unreported', quota_remaining: null})]);
+    assert.equal(missingQuota.status, '上次记录 · 图服未提供额度，接入待核验');
+    assert.equal(missingQuota.canDispatch, false);
+    assert.equal(supply('TotalValue').textContent, '暂不可用');
+    assert.match(report.textContent, /已记录余额合计 1234（含暂停账号，不代表可派额度）/);
+    settings = {...settings, sync_error: 'target_unavailable'};
     await showRows([row]);
+    assert.match(supply('Settings').textContent, /同步未完成，图服暂不可用/);
+    settings = {...settings, conflict_reason: 'secret_provider_code', recovery_block_reason: 'secret_recovery_code', sync_error: 'secret_sync_code'};
+    await showRows([row]);
+    assert.match(supply('Settings').textContent, /同步未完成/);
     assert.doesNotMatch(supply('Settings').textContent, /secret_|无法确认跨页/);
 
-    settings = {...settings, worker_paused: true};
+    settings = {...settings, worker_paused: true, sync_error: ''};
     await showRows([row]);
     assert.equal(usageIsStale(), true);
     assert.equal(supply('Enabled').checked, true);
     assert.equal(supply('Enabled').dataset.running, 'false');
-    assert.equal(supply('EnabledState').textContent, '已开启');
+    assert.equal(supply('EnabledState').textContent, '已暂停');
     assert.match(supply('Settings').textContent, /后台同步已暂停/);
     assert.equal(supply('Generated').textContent, '432 张');
     assert.equal(supply('GeneratedLabel').textContent, '累计出图 · 已记录');
@@ -673,7 +707,7 @@ async function main() {
 
     settings = {...settings, paused_reason: 'invalid_client'};
     await document.getElementById('freeRefresh').emit('click'); await tick();
-    assert.equal(supply('EnabledState').textContent, '已开启');
+    assert.equal(supply('EnabledState').textContent, '已暂停');
     assert.match(supply('Settings').textContent, /自动接入已暂停/);
     assert.match(supply('Pending').textContent, /自动接入已暂停/);
 

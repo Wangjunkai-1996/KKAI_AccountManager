@@ -186,6 +186,150 @@ func TestImageSupplySyncSummary(t *testing.T) {
 	}
 }
 
+func TestImageSupplySyncUnreportedQuota(t *testing.T) {
+	for _, scenario := range []string{"single", "consecutive", "unavailable", "inventory_changed", "settings_changed", "pause_write_failed"} {
+		t.Run(scenario, func(t *testing.T) { checkImageSyncUnreportedQuota(t, scenario) })
+	}
+}
+
+func checkImageSyncUnreportedQuota(t *testing.T, scenario string) {
+	logs := captureImageSyncLogs(t)
+	path := filepath.Join(t.TempDir(), "accounts.db")
+	history, err := store.Open(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	s := &imageSupplyService{ctx: t.Context(), store: history, client: &imageSupplyClient{
+		base: "http://fixture.invalid", source: "auth-test", target: "image-test", http: &http.Client{}}}
+	if err = history.ConfigureImageSupply(s.ctx, s.client.source, s.client.target); err != nil {
+		t.Fatal(err)
+	}
+	establishImageSyncTestEpoch(t, s)
+	before, err := history.ImageSupplySettings(s.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Page 8, row 5 has an unfinished receipt. Follow it with real local
+	// bindings both on the same page and after the next cursor.
+	wantStates := map[int]string{180: "retry_wait", 181: "done", 201: "done"}
+	wantRows, wantConflicts, wantPages := 200, 1, 9
+	wantReason, wantError := "reconcile_conflict", "reconcile_conflict"
+	switch scenario {
+	case "consecutive":
+		wantStates[179], wantRows, wantConflicts = "retry_wait", 199, 2
+	case "unavailable", "inventory_changed", "settings_changed":
+		wantStates[201], wantRows = "retry_wait", 199
+		wantReason, wantError = "inventory_changed", "snapshot_incomplete"
+		if scenario == "unavailable" {
+			wantReason, wantError = "target_unavailable", "target_unavailable"
+		}
+	case "pause_write_failed":
+		wantStates[181], wantStates[201] = "retry_wait", "retry_wait"
+		wantRows, wantConflicts, wantPages, wantReason = 179, 0, 8, "worker_paused"
+		if _, err = db.Exec(`CREATE TRIGGER reject_pause BEFORE INSERT ON store_meta
+ WHEN NEW.key='image_supply_settings_v1' BEGIN SELECT RAISE(ABORT,'fixture-write-error'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id := range wantStates {
+		if _, err = db.Exec(`INSERT INTO image_bindings
+ (id,source_instance,target_instance,auth_account_id,managed_revision,desired_state,state,updated_at,enrollment_source)
+ VALUES(?1,'auth-test','image-test',?1,1,'active','validating',1,'direct_image')`, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`INSERT INTO image_tasks
+ (binding_id,operation_id,desired_state,reason,managed_revision,state,phase,sent,created_at,updated_at,enrollment_source)
+ VALUES(?,?,'active','enroll',1,'retry_wait','verify',1,1,1,'direct_image')`, id, fmt.Sprintf("fixture-op-%d", id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pages := 0
+	s.client.http.Transport = recoveryConcurrencyTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.Query().Get("after_account_id") != strconv.Itoa(pages*25) {
+			t.Fatal("unexpected request during inventory scan")
+		}
+		version := imageSyncTestEpoch + ":1"
+		if pages == 8 {
+			switch scenario {
+			case "unavailable":
+				pages++
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+			case "inventory_changed":
+				version = imageSyncTestEpoch + ":2"
+			case "settings_changed":
+				if _, err := history.SetImageSupplyEnabled(s.ctx, !before.Enabled, before.Revision); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		var rows []store.ImageRemoteAccount
+		rev, usage, zero := int64(1), int64(0), 0
+		plan, user, workspace := "free", "fixture-user", "fixture-workspace"
+		checked := time.Now().UTC()
+		for id := pages*25 + 1; id <= min(201, (pages+1)*25); id++ {
+			row := store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: int64(id), RowRevision: &rev,
+				ImageUsageSnapshot: store.ImageUsageSnapshot{UsageRevision: &usage}, OperationID: fmt.Sprintf("fixture-op-%d", id),
+				DesiredState: "active", State: "quota_wait", ActiveRevision: 1, AcceptedRevision: 1, CredentialRevision: 1,
+				PlanType: &plan, WebUserID: &user, WorkspaceID: &workspace, QuotaRemaining: &zero, CheckedAt: &checked, QuotaCheckedAt: &checked}
+			if id == 180 || (scenario == "consecutive" && id == 179) {
+				row.State, row.QuotaMode, row.QuotaRemaining = "ready", "unreported", nil
+			}
+			rows = append(rows, row)
+		}
+		pages++
+		var next *int64
+		if pages < 9 {
+			next = &rows[len(rows)-1].AccountID
+		}
+		body, err := json.Marshal(map[string]any{"rows": rows, "next_after_account_id": next, "target_instance": "image-test",
+			"inventory_revision": version, "snapshot_revision": "fixture", "as_of": checked})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})
+	s.reconcile()
+	after, err := history.ImageSupplySettings(s.ctx)
+	if err != nil || pages != wantPages || after.LastReconciledAt == nil || !after.LastReconciledAt.Equal(*before.LastReconciledAt) ||
+		int(after.ConflictCount) != wantConflicts || !s.snapshotUnavailable() || s.syncError.Load() != wantError ||
+		s.storageFailed.Load() != (scenario == "pause_write_failed") {
+		t.Fatalf("pages=%d settings=%+v err=%v logs=%s", pages, after, err, logs)
+	}
+	if wantConflicts > 0 && (after.PausedReason != "reconcile_conflict" || after.ConflictReason != "quota_unreported") {
+		t.Fatalf("lost conflict: %+v", after)
+	}
+	for id, want := range wantStates {
+		var state string
+		if err = db.QueryRow("SELECT state FROM image_tasks WHERE binding_id=?", id).Scan(&state); err != nil || state != want {
+			t.Fatalf("row %d: state=%q want %q err=%v", id, state, want, err)
+		}
+	}
+	w := httptest.NewRecorder()
+	s.handleAccounts(w, httptest.NewRequest(http.MethodGet, "/api/image-supply/accounts?q=180", nil))
+	var list store.ImageSupplyList
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || w.Code != http.StatusOK || len(list.Rows) != 1 ||
+		list.OverviewStale == nil || !*list.OverviewStale {
+		t.Fatalf("expected stale account view: status=%d err=%v", w.Code, err)
+	}
+	got := list.Rows[0].ImageSupply
+	if got == nil || got.Reason != "quota_unreported" || got.State != "validating" || !got.Stale ||
+		got.Schedulable || got.QuotaRemaining != nil || got.CheckedAt != nil {
+		t.Fatalf("missing diagnostic or unverified receipt accepted: %+v", got)
+	}
+	summaries := imageSyncSummaries(t, logs.String())
+	if len(summaries) != 1 || summaries[0]["result"] != "incomplete" || summaries[0]["completed_rows"] != strconv.Itoa(wantRows) ||
+		summaries[0]["reason"] != wantReason || strings.Contains(logs.String(), "fixture-") ||
+		!strings.Contains(logs.String(), "rejected_rows="+strconv.Itoa(max(1, wantConflicts))) {
+		t.Fatalf("unexpected diagnostics: %s", logs)
+	}
+}
+
 func TestImageSupplySyncSummaryFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason, stage, page, pages, syncError string

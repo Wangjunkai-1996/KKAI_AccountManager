@@ -13,7 +13,7 @@ func integrityPause(code string) bool {
 func imageConflictCode(reason string) string {
 	switch reason {
 	case "configuration_mismatch", "revision_regressed", "receipt_missing", "web_user_mismatch",
-		"installed_state_invalid", "pending_receipt_mismatch", "cached_profile_mismatch",
+		"installed_state_invalid", "quota_unreported", "pending_receipt_mismatch", "cached_profile_mismatch",
 		"saved_receipt_mismatch", "permanent_binding", "unexpected_receipt_state":
 		return reason
 	}
@@ -142,6 +142,14 @@ func imageSyncGuard(cfg imageConfig) ImageSyncGuard {
 
 func (g *ImageSyncGuard) IntegrityPaused() bool { return g != nil && integrityPause(g.pause) }
 
+// AfterReconcileConflict accounts for exactly one persisted conflict. Never
+// adopt unrelated configuration, epoch or pause changes midway through a scan.
+func (g ImageSyncGuard) AfterReconcileConflict() *ImageSyncGuard {
+	g.pause = "reconcile_conflict"
+	g.generation++
+	return &g
+}
+
 func (g *ImageSyncGuard) matches(cfg imageConfig) bool {
 	return g != nil && cfg.Configured && *g == imageSyncGuard(cfg)
 }
@@ -183,7 +191,7 @@ func (cfg imageConfig) snapshotStale(at time.Time) bool {
 // These fields describe local evidence for the UI only.
 func (b imageBinding) snapshotAvailable(source string, id int64, at time.Time) bool {
 	r := b.Remote
-	if r.ProjectionStale || b.State != "ready" || r.State != "ready" || r.Permanent || !b.currentActiveRemote(source, id) ||
+	if r.ProjectionStale || r.QuotaUncertain || b.State != "ready" || r.State != "ready" || r.Permanent || !b.currentActiveRemote(source, id) ||
 		r.DispatchBlockReason != "" || (r.CooldownUntil != nil && r.CooldownUntil.After(at)) {
 		return false
 	}
@@ -220,7 +228,7 @@ func (r ImageRemoteAccount) quotaExpired(at time.Time) bool {
 
 func (b imageBinding) quotaDiagnostic(source string, id int64, at time.Time) string {
 	r := b.Remote
-	if r.QuotaMode == "unreported" && r.QuotaRemaining == nil && r.QuotaCheckedAt != nil && !r.QuotaCheckedAt.IsZero() &&
+	if !r.QuotaUncertain && r.QuotaMode == "unreported" && r.QuotaRemaining == nil && r.QuotaCheckedAt != nil && !r.QuotaCheckedAt.IsZero() &&
 		r.CheckedAt != nil && r.CheckedAt.Equal(*r.QuotaCheckedAt) && !r.CheckedAt.After(at) && !r.quotaExpired(at) &&
 		b.State == "ready" && r.State == "ready" && !r.Permanent && r.OperationID != "" && b.currentActiveRemote(source, id) &&
 		r.WorkspaceID != nil && r.PlanType != nil && imageInstalledProfile(b, r) {
