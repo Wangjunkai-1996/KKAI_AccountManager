@@ -697,18 +697,23 @@ func imageSyncRoundFixture(t *testing.T) (*imageSupplyService, string) {
 		t.Fatal(err)
 	}
 	establishImageSyncTestEpoch(t, s)
+	return s, seedImageSyncBinding(t, s, imageTestKey, "fixture@example.test")
+}
+
+func seedImageSyncBinding(t *testing.T, s *imageSupplyService, key, email string) string {
+	t.Helper()
+	history := s.store
 	// Seed one confirmed binding entirely in the local store.
-	const email = "fixture@example.test"
-	if _, _, err = history.SubmitImageLoginRequest(s.ctx, store.ImageLoginRequest{
-		RequestKey: imageTestKey, Email: email, Password: "fixture-password"}); err != nil {
+	if _, _, err := history.SubmitImageLoginRequest(s.ctx, store.ImageLoginRequest{
+		RequestKey: key, Email: email, Password: "fixture-password"}); err != nil {
 		t.Fatal(err)
 	}
-	if err = history.SaveImageLoginResult(s.ctx, claimBatchWork(t, s, "login"), store.ImageCredentials{
+	if err := history.SaveImageLoginResult(s.ctx, claimBatchWork(t, s, "login"), store.ImageCredentials{
 		AccessToken: "fixture-access", RefreshToken: "fixture-refresh", ExpectedEmail: email}); err != nil {
 		t.Fatal(err)
 	}
 	task := claimBatchWork(t, s, "control")
-	if err = history.MarkImageTaskSent(s.ctx, task); err != nil {
+	if err := history.MarkImageTaskSent(s.ctx, task); err != nil {
 		t.Fatal(err)
 	}
 	web, workspace, plan, balance := "fixture-user", "fixture-workspace", "free", 4
@@ -718,7 +723,7 @@ func imageSyncRoundFixture(t *testing.T) (*imageSupplyService, string) {
 		ImageUsageSnapshot: store.ImageUsageSnapshot{UsageRevision: &usageRevision}, SourceInstance: s.client.source, AccountID: task.AccountID, OperationID: task.OperationID,
 		DesiredState: "active", State: "ready", AcceptedRevision: task.ManagedRevision, ActiveRevision: task.ManagedRevision,
 		CredentialRevision: 1, WebUserID: &web, WorkspaceID: &workspace, PlanType: &plan, QuotaRemaining: &balance}
-	if err = history.ReconcileImageAccount(s.ctx, s.client.target, row); err != nil {
+	if err := history.ReconcileImageAccount(s.ctx, s.client.target, row); err != nil {
 		t.Fatal(err)
 	}
 	// The source wire publishes the two protocol revisions, not AUTH's
@@ -730,7 +735,7 @@ func imageSyncRoundFixture(t *testing.T) (*imageSupplyService, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, `{"target_instance":"image-test","rows":[` + string(raw) + `],"next_after_account_id":null` + imageSyncTestVersion + `}`
+	return `{"target_instance":"image-test","rows":[` + string(raw) + `],"next_after_account_id":null` + imageSyncTestVersion + `}`
 }
 
 func TestImageSupplySyncRoundOrdering(t *testing.T) {
@@ -1313,7 +1318,7 @@ func checkImageRemovalReplacementClosesReleaseGate(t *testing.T, automatic bool)
 
 	listRow := func() store.ImageSupplyRow {
 		t.Helper()
-		list, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{})
+		list, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{Q: "fixture@example.test"})
 		if err != nil || len(list.Rows) != 1 {
 			t.Fatalf("list binding: %v", err)
 		}
@@ -1357,6 +1362,8 @@ func checkImageRemovalReplacementClosesReleaseGate(t *testing.T, automatic bool)
 	remote, held := batchTargetCommand{}, batchTargetCommand{}
 	var remoteRemovalConfirmed bool
 	var puts []batchTargetCommand
+	var inventory string
+	var inventoryReads, failInventoryRead int
 	// Delay each PUT's outcome. The target's version rule rejects any command
 	// older than the committed revision for this binding.
 	apply := func(cmd batchTargetCommand) bool {
@@ -1381,6 +1388,13 @@ func checkImageRemovalReplacementClosesReleaseGate(t *testing.T, automatic bool)
 			held = cmd
 			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
 		case http.MethodGet:
+			if r.URL.Path == "/internal/accounts" && r.URL.Query().Get("account_id") == "" && inventory != "" {
+				inventoryReads++
+				if inventoryReads == failInventoryRead {
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(inventory))}, nil
+			}
 			if r.URL.Path != "/internal/accounts" || r.URL.Query().Get("account_id") != pointID {
 				t.Fatalf("wrong read binding: %s", r.URL)
 			}
@@ -1449,6 +1463,12 @@ func checkImageRemovalReplacementClosesReleaseGate(t *testing.T, automatic bool)
 	}
 
 	if automatic {
+		inventory = seedImageSyncBinding(t, s, imageTestKey2, "other@example.test")
+		if _, _, err := history.SubmitImageLoginRequest(ctx, store.ImageLoginRequest{
+			RequestKey: "image-login-91928c61-021c-45c4-94f1-f8e350df12a8", Email: "queued@example.test", Password: "fixture-password",
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := db.Exec("UPDATE account_lifecycle_events SET source='fixture_missing_evidence' WHERE source='image_pool_removal'"); err != nil {
 			t.Fatal(err)
 		}
@@ -1481,7 +1501,48 @@ func checkImageRemovalReplacementClosesReleaseGate(t *testing.T, automatic bool)
 	if err = history.SetImageSupplyStatus(ctx, "", nil); err != nil {
 		t.Fatal(err)
 	}
-	s.executeControl(claimBatchWork(t, s, "control"))
+	checkNoClaim := func(lane string) {
+		t.Helper()
+		if task, err := history.ClaimImageTask(ctx, lane); task != nil || err != nil {
+			t.Fatalf("unexpected %s task=%+v err=%v", lane, task, err)
+		}
+	}
+	if automatic {
+		other, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{Q: "other@example.test"})
+		if err != nil || len(other.Rows) != 1 {
+			t.Fatalf("unrelated binding: %v", err)
+		}
+		row := other.Rows[0]
+		submit(store.ImageSupplyAction{RequestKey: "unrelated-pause", Action: "pause", AccountID: row.AccountID,
+			ExpectedRevision: row.ImageSupply.Revision, ExpectedSourceVersion: row.SourceVersion}, http.StatusAccepted)
+		if err := history.RecordImageConflict(ctx, "reconcile_conflict", store.ErrImageConflict, store.NewImageConflictEvent()); err != nil {
+			t.Fatal(err)
+		}
+		checkNoClaim("control")
+		failInventoryRead = 2
+		s.reconcile()
+		checkNoClaim("control")
+		s.reconcile()
+		settings, err := history.ImageSupplySettings(ctx)
+		if err != nil || settings.PausedReason != "reconcile_conflict" || settings.RecoveryBlockReason != "pending_write" || inventoryReads != 4 {
+			t.Fatalf("recovery evidence did not retain the integrity pause: %+v reads=%d err=%v", settings, inventoryReads, err)
+		}
+		checkNoClaim("login")
+		claimed := claimBatchWork(t, s, "control")
+		// A change after claim must also fence the durable send checkpoint.
+		if _, err := db.Exec("UPDATE account_lifecycle_events SET source='fixture_missing_evidence' WHERE source='image_pool_removal'"); err != nil {
+			t.Fatal(err)
+		}
+		if err := history.MarkImageTaskSent(ctx, claimed); !errors.Is(err, store.ErrImagePaused) {
+			t.Fatalf("lost evidence did not fence dispatch: %v", err)
+		}
+		if _, err := db.Exec("UPDATE account_lifecycle_events SET source='image_pool_removal' WHERE source='fixture_missing_evidence'"); err != nil {
+			t.Fatal(err)
+		}
+		s.executeControl(claimed)
+	} else {
+		s.executeControl(claimBatchWork(t, s, "control"))
+	}
 	if len(puts) != 2 || held.OperationID != replacement.OperationID || held.Revision <= oldCommand.Revision {
 		t.Fatalf("wrong replacement write: %+v", puts)
 	}
@@ -1508,4 +1569,8 @@ func checkImageRemovalReplacementClosesReleaseGate(t *testing.T, automatic bool)
 	}
 	submit(request("replacement-after-confirmation"), http.StatusConflict)
 	checkImageReleaseGate(t, history, path, "replacement confirmed and old write archived", 0)
+	if automatic {
+		checkNoClaim("login")
+		checkNoClaim("control")
+	}
 }

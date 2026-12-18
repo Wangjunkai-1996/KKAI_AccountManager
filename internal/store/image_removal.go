@@ -16,6 +16,60 @@ const operatorRemovalSQL = `EXISTS (SELECT 1 FROM image_tasks r WHERE r.effectiv
 const operatorRetrySQL = `t.sent=0 AND t.automatic=0 AND t.permanent=0 AND t.reason='operator_remove'
  AND t.state IN ('retry_wait','review_required') AND ` + operatorRemovalSQL
 
+func (cfg imageConfig) recoveryRemovalTaskID() int64 {
+	if cfg.PausedReason != "reconcile_conflict" || cfg.RecoveryBlockReason != "pending_write" ||
+		cfg.InventoryEpoch == "" || cfg.BreakerOpened != nil || cfg.snapshotStale(time.Now().UTC()) {
+		return 0
+	}
+	return cfg.RecoveryRemovalTaskID
+}
+
+func canDispatchImageRecoveryRemoval(ctx context.Context, q imageQuerier, cfg imageConfig, task ImageTask) (bool, error) {
+	if task.ID != cfg.recoveryRemovalTaskID() || task.Phase != "apply" || task.Sent {
+		return false, nil
+	}
+	b, err := imageBindingFor(ctx, q, cfg, task.AccountID)
+	if err != nil {
+		return false, err
+	}
+	id, err := imageRecoveryRemovalTask(ctx, q, b)
+	return id == task.ID, err
+}
+
+// Bind recovery to the current explicit remove and its immediately preceding
+// automatic write. Recheck the original login failure before dispatch.
+func imageRecoveryRemovalTask(ctx context.Context, q imageQuerier, b imageBinding) (int64, error) {
+	if b.ID == 0 || b.EnrollmentSource != ImageSourceDirect || b.DesiredState != "removed" || b.IntentReason != "operator_remove" ||
+		b.Permanent || b.TerminalBlocked || b.AcceptedRevision != 0 || b.ActiveRevision != 0 {
+		return 0, nil
+	}
+	var id int64
+	old := ImageTask{BindingID: b.ID, AccountID: b.AccountID, SourceVersion: b.SourceVersion, ManagedRevision: b.ManagedRevision - 1}
+	err := q.QueryRowContext(ctx, `SELECT t.id,p.id,p.operation_id FROM image_tasks t JOIN image_tasks p
+ ON p.binding_id=t.binding_id AND p.managed_revision=t.managed_revision-1 AND p.enrollment_source=t.enrollment_source
+ WHERE t.binding_id=? AND t.managed_revision=? AND t.enrollment_source=? AND t.source_auth_version=?
+ AND t.state IN `+imageWorkStates+` AND t.phase='apply' AND t.sent=0 AND t.payload_cipher IS NULL
+ AND t.desired_state='removed' AND t.reason='operator_remove' AND t.automatic=0 AND t.permanent=0 AND `+operatorRemovalSQL+`
+ AND p.state='superseded_pending' AND p.phase='verify' AND p.sent=1 AND p.result_json='{}'
+ AND p.desired_state='removed' AND p.reason='operator_remove' AND p.automatic=1 AND p.permanent=0
+ AND p.source_auth_version=t.source_auth_version`, b.ID, b.ManagedRevision, b.EnrollmentSource, b.SourceVersion).Scan(&id, &old.ID, &old.OperationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	a, err := imageSourceFor(ctx, q, b.AccountID)
+	if err != nil || (Account{Status: a.Status, Sub2Policy: a.Policy}).IsTerminalUnavailable() {
+		return 0, err
+	}
+	proven, err := provenAutomaticImageRemoval(ctx, q, old)
+	if err != nil || !proven {
+		return 0, err
+	}
+	return id, nil
+}
+
 // An explicit remove action may replace a proven pending removal with a new
 // revision on the same binding. The earlier request is never sent again.
 func canReplaceImageRemoval(ctx context.Context, q imageQuerier, cfg imageConfig, a imageSource, b imageBinding) (bool, error) {

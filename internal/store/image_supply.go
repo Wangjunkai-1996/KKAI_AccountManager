@@ -54,6 +54,7 @@ type imageConfig struct {
 	ConflictGeneration       int64                `json:"conflict_generation,omitempty"`
 	ConflictEvents           map[string]time.Time `json:"conflict_events,omitempty"`
 	MissingReceipts          map[int64]bool       `json:"missing_receipts,omitempty"`
+	RecoveryRemovalTaskID    int64                `json:"recovery_removal_task_id,omitempty"`
 	InventoryEpoch           string               `json:"inventory_epoch,omitempty"`
 	InventoryEpochCandidate  string               `json:"inventory_epoch_candidate,omitempty"`
 	InventoryEpochGeneration int64                `json:"inventory_epoch_generation,omitempty"`
@@ -159,6 +160,9 @@ func (s *Store) imageSettings(ctx context.Context, q imageQuerier) (imageConfig,
 }
 
 func (s *Store) saveImageSettings(ctx context.Context, tx *sql.Tx, cfg imageConfig) error {
+	if cfg.PausedReason != "reconcile_conflict" || cfg.RecoveryBlockReason != "pending_write" || cfg.InventoryEpochPending || !cfg.Configured {
+		cfg.RecoveryRemovalTaskID = 0
+	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -435,6 +439,7 @@ func (s *Store) completeImageSupplySyncTx(ctx context.Context, tx *sql.Tx, cfg *
 			return err
 		}
 	}
+	cfg.RecoveryRemovalTaskID = 0
 	cfg.LastReconciledAt = &at
 	switch cfg.PausedReason {
 	case "configuration", "integration_auth", "target_instance_mismatch", "target_unavailable":
@@ -1588,17 +1593,29 @@ func (s *Store) ClaimImageTask(ctx context.Context, lane string) (*ImageTask, er
  AND t.verification_closed_at IS NULL
  AND NOT (t.sent=1 AND t.phase='verify' AND t.state='retry_wait' AND coalesce(t.last_reason,'') IN (?,?))
  AND ((? AND t.phase='login') OR (? AND t.phase<>'login'))
- AND (t.sent=1 OR (? AND t.desired_state<>'active') OR
+ AND (t.sent=1 OR t.id=? OR (? AND t.desired_state<>'active') OR
    (? AND (t.automatic=0 OR ?) AND
      (? OR (t.breaker_trial=1 AND t.created_at>?))))
  ORDER BY CASE t.desired_state WHEN 'removed' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,coalesce(t.next_retry_at,0),t.id LIMIT 1`,
-			cfg.Source, cfg.Target, now, imageRemovalStopped, imageQuotaStopped, lane == "login", lane == "control", cfg.PausedReason == "", cfg.PausedReason == "", cfg.Enabled,
+			cfg.Source, cfg.Target, now, imageRemovalStopped, imageQuotaStopped, lane == "login", lane == "control",
+			cfg.recoveryRemovalTaskID(), cfg.PausedReason == "", cfg.PausedReason == "", cfg.Enabled,
 			cfg.BreakerOpened == nil, imageBreakerOpenedMillis(cfg)))
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, tx.Commit()
 		}
 		if err != nil {
 			return nil, err
+		}
+		if !task.Sent && task.ID == cfg.RecoveryRemovalTaskID {
+			allowed, err := canDispatchImageRecoveryRemoval(ctx, tx, cfg, task)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				// Keep the task queued and give read-back work a chance to run.
+				cfg.RecoveryRemovalTaskID = 0
+				continue
+			}
 		}
 		if task.Sent || task.EnrollmentSource != ImageSourceDirect || task.Permanent || task.DesiredState != "removed" {
 			break
@@ -1668,7 +1685,13 @@ func (s *Store) validateImageTaskTx(ctx context.Context, tx *sql.Tx, task ImageT
 		return ErrImageInventoryEpochChanged
 	}
 	if activeWrite && (cfg.PausedReason != "" || cfg.InventoryEpochPending) {
-		return ErrImagePaused
+		allowed, err := canDispatchImageRecoveryRemoval(ctx, tx, cfg, task)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return ErrImagePaused
+		}
 	}
 	if source != task.EnrollmentSource {
 		return ErrImageStale

@@ -146,6 +146,7 @@ func (s *Store) FinishImageRecoveryCheck(ctx context.Context, check *ImageRecove
 	if err != nil {
 		return err
 	}
+	cfg.RecoveryRemovalTaskID = 0
 	switch {
 	case !reflect.DeepEqual(check.local, current):
 		block = "snapshot_changed"
@@ -153,9 +154,15 @@ func (s *Store) FinishImageRecoveryCheck(ctx context.Context, check *ImageRecove
 		block = "evidence_incomplete"
 	case block == "":
 		matched := 0
-		pending := false
+		var pendingCount int
+		var missingPending imageBinding
 		for id, local := range current {
-			pending = pending || local.pending
+			if local.pending {
+				pendingCount++
+				if _, present := remote[id]; !present {
+					missingPending = local.binding
+				}
+			}
 			if local.binding.AcceptedRevision == 0 && local.binding.ActiveRevision == 0 && !local.binding.Permanent && !local.pending {
 				continue
 			}
@@ -171,8 +178,16 @@ func (s *Store) FinishImageRecoveryCheck(ctx context.Context, check *ImageRecove
 		if matched == 0 || matched != len(remote) || len(cfg.MissingReceipts) > 0 {
 			block = "evidence_incomplete"
 		}
-		if pending {
+		if pendingCount > 0 {
 			block = "pending_write"
+		}
+		// Both completed reads agree that this binding is absent. Keep the
+		// integrity pause and allow only a proven replacement of the missing write.
+		if cfg.PausedReason == "reconcile_conflict" && len(remote) > 0 && pendingCount == 1 && missingPending.ID != 0 {
+			cfg.RecoveryRemovalTaskID, err = imageRecoveryRemovalTask(ctx, tx, missingPending)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if block == "" {
