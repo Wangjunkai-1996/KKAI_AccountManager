@@ -332,18 +332,27 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 			}
 			if req.AutoDeliver && sub2Importer != nil && sub2Importer.configured() {
 				binding, bindingErr := sub2Importer.store.GetSub2Import(r.Context(), sub2Importer.destinationKey, account.ID)
-				if bindingErr == nil && binding.State == "imported" && binding.Sub2AccountID > 0 {
-					expected := req.HistoryBindingExpectation
+				bound := bindingErr == nil && binding.State == "imported" && binding.Sub2AccountID > 0
+				expected := req.HistoryBindingExpectation
+				if expected != nil && (!bound || !binding.CreateAcknowledged ||
+					expected.OperationID != binding.OperationID || expected.RemoteID != binding.Sub2AccountID ||
+					expected.CredentialVersion != account.CredentialVersion) {
+					respondJSONStatus(w, http.StatusConflict, LoginResponse{Message: store.ErrHistoryBindingChanged.Error(), Code: "binding_changed"})
+					return
+				}
+				if bound {
 					check, checkErr := loginHistory.LatestFinishedAccountCheck(r.Context(), account.ID, sub2Importer.destinationKey)
 					if checkErr != nil {
 						respondJSONStatus(w, http.StatusInternalServerError, LoginResponse{Message: "读取账号检测结果失败", Code: "check_read_failed"})
 						return
 					}
-					if check != nil && check.RequiredAction != "" {
+					// Revoked credentials can be replaced by an explicit, single-account login bound
+					// to the existing Sub2 row. Other required actions still need their own flow.
+					if check != nil && check.RequiredAction != "" && !(check.RequiredAction == "reauthorize" && expected != nil) {
 						respondJSONStatus(w, http.StatusConflict, LoginResponse{Message: historyRequiredActionMessage(check.RequiredAction), Code: check.RequiredAction})
 						return
 					}
-					if expected == nil || expected.CredentialVersion <= 0 || expected.RemoteID <= 0 || strings.TrimSpace(expected.OperationID) == "" {
+					if expected == nil {
 						respondJSONStatus(w, http.StatusConflict, LoginResponse{Message: "原绑定需要完整的绑定信息及凭据版本，请刷新历史后重试", Code: "binding_confirmation_required"})
 						return
 					}

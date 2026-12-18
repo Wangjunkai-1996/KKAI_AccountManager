@@ -2587,7 +2587,7 @@ function historyCheckAction(account) {
         return { label: 'Sub2 调度已关闭', detail: '保持原 Sub2 调度设置' };
     }
     return action === 'reauthorize'
-        ? { label: '需要重新授权', detail: '请账号持有人通过原 Sub2 账号的官方 OAuth 流程授权。完成后刷新账号历史，核对原绑定和调度状态。' }
+        ? { allowsBoundRelogin: true, label: '需要重新授权', detail: '请账号持有人通过原 Sub2 账号的官方 OAuth 流程授权。完成后刷新账号历史，核对原绑定和调度状态。' }
         : { label: '需要核对 Sub2 正常续期', detail: '请先查看原 Sub2 账号的正常续期结果。续期授权失效时，由账号持有人完成官方 OAuth 授权后刷新核对。' };
 }
 
@@ -2814,7 +2814,8 @@ function canReloginAndDeliver(account) {
     const delivery = historyAccountTasks(account).delivery;
     if (historyImportState(account) === 'imported') {
         return Boolean(historyBindingForUpdate(account)) && !pendingHistoryDelivery(delivery) &&
-            (delivery?.requires_action === true || account.sub2Status.status === 'error');
+            (delivery?.requires_action === true || account.sub2Status.status === 'error' ||
+                historyCheckAction(account)?.allowsBoundRelogin === true);
     }
     return !['missing', 'free_local', 'cleanup_quarantined', 'unverified'].includes(sub2AutomationBlock(account)?.code) &&
         !terminalHistoryAccount(account) && !historyCheckAction(account) && delivery?.requires_action === true;
@@ -2830,7 +2831,8 @@ function historyBindingForUpdate(account) {
     if (binding?.state !== 'imported' || binding.create_acknowledged !== true || !binding.operation_id ||
         !Number.isSafeInteger(binding.sub2_account_id) || binding.sub2_account_id <= 0 || Number(state.sub2AccountID) !== binding.sub2_account_id ||
         ['disabled', 'inactive', 'deleted'].includes(state.status) || (state.schedulable === false && ['active', 'available', 'enabled'].includes(state.status))) return null;
-    if (historyCheckAction(account) || historyRecoveryActive(historyAccountTasks(account).recovery)) return null;
+    const required = historyCheckAction(account);
+    if ((required && !required.allowsBoundRelogin) || historyRecoveryActive(historyAccountTasks(account).recovery)) return null;
     return binding;
 }
 
@@ -2900,8 +2902,8 @@ function historyImportStateName(state) {
     return ({ queued: '排队中', sending: '导入中', confirming: '核对中', imported: '已关联 Sub2', failed: '导入失败', unknown: '待核对', cleanup_pending: '正在清理', cleanup_quarantined: '原绑定已隔离', remote_missing: 'Sub2 关联不存在' }[state] || '未导入');
 }
 
-function historyActionsLocked() {
-    return adminSessionExpired || historyLoading || historyBatchRunning || processing || Boolean(historyLoadError);
+function historyActionsLocked({ allowStaleBinding = false } = {}) {
+    return adminSessionExpired || historyLoading || historyBatchRunning || processing || (!allowStaleBinding && Boolean(historyLoadError));
 }
 
 function updateHistoryControls(visibleAccounts, pageAccounts) {
@@ -2957,7 +2959,10 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
         const stats = historyBatchStats;
         historyBatchStatus.textContent = `${stats.action}：${stats.done} / ${stats.total}，成功 ${stats.success}，失败 ${stats.failed}${stats.skipped ? `，跳过 ${stats.skipped}` : ''}`;
     } else {
-        historyBatchStatus.textContent = historyBatchSummary || (!historyImportsAvailable ? '导入状态读取失败，请刷新后重试。' : '');
+        const accountID = historyBatchSummary?.accountID;
+        if (accountID && !pageAccounts.some(account => account.id === accountID)) historyBatchSummary = '';
+        const summary = historyBatchSummary?.accountID ? `AUTH #${accountID} · ${historyBatchSummary.message}` : historyBatchSummary;
+        historyBatchStatus.textContent = summary || (!historyImportsAvailable ? '导入状态读取失败，请刷新后重试。' : '');
     }
     historyBatchStatus.hidden = !historyBatchStatus.textContent;
     // Drive action bar visibility
@@ -3110,7 +3115,7 @@ function renderHistory() {
                 </div>
                 <div class="history-row-time"><span class="history-row-label">最近成功</span>${formatHistoryTime(account.lastSuccessAt)}</div>
                 <div class="history-row-actions history-actions">
-                    ${canReauthorizeAndDeliver && updateBinding ? `<button class="btn-secondary history-primary-action" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyActionsLocked() || busy ? 'disabled' : ''}>重新授权并交付 Sub2</button>` : recoveryButton}
+                    ${canReauthorizeAndDeliver && updateBinding ? `<button class="btn-secondary history-primary-action" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyLoadError ? 'title="点击后核对原绑定"' : ''} ${historyActionsLocked({ allowStaleBinding: true }) || busy ? 'disabled' : ''}>重新授权并交付 Sub2</button>` : recoveryButton}
                     ${!official && !discarded && importState === 'cleanup_quarantined' && historyImports.get(account.id)?.id ? `<button class="btn-secondary" type="button" data-history-action="reconcile" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !historySub2Configured || !historyImportsAvailable ? 'disabled' : ''}>核对原绑定</button>` : ''}
                     <button class="btn-secondary" type="button" data-history-action="details" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>查看详情</button>
                     ${official || discarded ? '' : `<details class="history-more" data-history-details="actions-${escapeHTML(account.id)}">
@@ -3518,7 +3523,7 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
 }
 
 async function reloginHistory(id, autoDeliver = false, expectedBinding) {
-    if (historyActionsLocked() || historyBusyID) return;
+    if (historyActionsLocked({ allowStaleBinding: autoDeliver && Boolean(expectedBinding) }) || historyBusyID) return;
     processing = true;
     historyBatchSummary = '';
     startBtn.disabled = true;
@@ -3535,7 +3540,7 @@ async function reloginHistory(id, autoDeliver = false, expectedBinding) {
             ticket.account_id === Number(id) && ticket.allow_create === false &&
             deliveryVersion(ticket) > expectedBinding.credential_version) {
             const outcome = await waitForImportCompletion([ticket], 90000, { showProgress: false });
-            historyBatchSummary = outcome.success ? 'Sub2 核验通过，恢复成功。'
+            historyBatchSummary = outcome.success ? { accountID: String(id), message: 'Sub2 核验通过，恢复成功。' }
                 : outcome.pending ? 'AUTH 已授权，Sub2 仍待核验。'
                 : 'AUTH 已授权，Sub2 交付未完成，请查看任务状态。';
         } else {

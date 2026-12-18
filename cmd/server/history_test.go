@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -301,6 +302,42 @@ func TestHistoryLoginRejectsIncompleteBindingRequest(t *testing.T) {
 		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"code":"invalid_binding"`) {
 			t.Fatalf("incomplete binding returned %d %s", response.Code, response.Body.String())
 		}
+	}
+}
+
+func TestHistoryLoginReauthorizationUsesOriginalBinding(t *testing.T) {
+	f := newRecoveryFixture(t, false)
+	ctx := context.Background()
+	oldHistory, oldImporter := loginHistory, sub2Importer
+	loginHistory, sub2Importer = f.store, f.service.sub2
+	t.Cleanup(func() { loginHistory, sub2Importer = oldHistory, oldImporter })
+
+	account, err := f.store.GetAccountByID(ctx, f.account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately drift the remote identity. The allowed request must reach
+	// the existing read-only identity check, where it stops before OAuth.
+	f.detailEmail = "other@example.test"
+	for _, tc := range []struct {
+		name, expected, code string
+		status               int
+	}{
+		{"missing binding", "", "reauthorize", http.StatusConflict},
+		{"changed binding", `,"expected_binding_operation_id":"stale","expected_remote_account_id":901`, "binding_changed", http.StatusConflict},
+		{"original binding", `,"expected_binding_operation_id":"operation","expected_remote_account_id":901`, "identity_changed", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := tc.expected
+			if fields != "" {
+				fields += fmt.Sprintf(`,"expected_credential_version":%d`, account.CredentialVersion)
+			}
+			body := fmt.Sprintf(`{"account_id":%d,"auto_deliver":true%s}`, account.ID, fields)
+			w := callCheckAPI(handleHistoryLogin(nil), http.MethodPost, "/api/history/login", body)
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), `"code":"`+tc.code+`"`) {
+				t.Fatalf("got %d %s, want %d %s", w.Code, w.Body.String(), tc.status, tc.code)
+			}
+		})
 	}
 }
 
