@@ -13,7 +13,7 @@
     const operationPattern = /^[a-zA-Z0-9_.:-]{1,128}$/;
     const requestPattern = /^image-login-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
     const dispositions = {accepted: '已受理', already_bound: '已在生图池', already_running: '已有任务处理中'};
-    const outcomes = {unknown: '', installed: '接入完成', paused: '暂停已确认', removed: '移除已确认',
+    const outcomes = {unknown: '', applied: '接入写入已生效', installed: '接入完成', paused: '暂停已确认', removed: '移除已确认',
         validation_failed: '验收未通过', superseded_unconfirmed: '原操作已被替代，结果待核对'};
     const stageNames = {admission: '登记入队', login: '网页登录', apply: '交付生图', verify: '生图验收'};
     const browserNames = {browser: '启动浏览器', authorize: '打开授权页', email: '提交邮箱', password: '提交密码',
@@ -209,7 +209,7 @@
         const r = row.receipt;
         if (r?.invalidProgress || r?.reviewStopped || r?.progress?.stopped && r.progress.outcome === 'unknown') return 'stopped';
         if (r?.progress?.outcome === 'failed') return 'failed';
-        if (r?.operation_outcome === 'installed' || r?.disposition === 'already_bound' && !r.unknown) return 'success';
+        if (['applied', 'installed'].includes(r?.operation_outcome) || r?.disposition === 'already_bound' && !r.unknown) return 'success';
         if (row.state === 'failed' || r?.operation_outcome === 'validation_failed' ||
             r?.task_state === 'review_required') return 'failed';
         if (row.state === 'canceled' || ['paused', 'removed'].includes(r?.operation_outcome) || r?.task_state === 'canceled') return 'stopped';
@@ -243,6 +243,7 @@
         else if (r?.reviewStopped) step = '核对已结束';
         else if (progress?.stopped) step = '已自动结束';
         else if (progress?.removal) step = {pending: '正在移出', confirmed: '已移出', unconfirmed: '无法确认移出', unknown: '移出待确认'}[progress.removal.state];
+        else if (r?.operation_outcome === 'applied') step = outcomes.applied;
         else if (group === 'success') step = r.disposition === 'already_bound' ? '已在生图池' : '流程完成';
         else if (row.state === 'failed') step = '登记失败';
         else if (r?.operation_outcome === 'validation_failed') step = '验收未通过';

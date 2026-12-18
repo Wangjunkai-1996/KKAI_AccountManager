@@ -11,8 +11,10 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1038,4 +1040,429 @@ func TestImageInventoryRestartFromZeroAfterEpochChangesOnLaterPage(t *testing.T)
 	if err != nil || final.InventoryEpochPending || calls != 5 || !final.LastReconciledAt.After(*mid.LastReconciledAt) {
 		t.Fatalf("retry did not commit the candidate: settings=%+v calls=%d err=%v", final, calls, err)
 	}
+}
+
+func TestImageAppliedEnrollmentClosesOnlyItsOwnWrite(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "accounts.db")
+	history, err := store.Open(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = history.Close() }()
+	s := &imageSupplyService{ctx: ctx, store: history, client: &imageSupplyClient{
+		base: "http://fixture.invalid", source: "auth-test", target: "image-test", http: &http.Client{}}}
+	if err = history.ConfigureImageSupply(ctx, s.client.source, s.client.target); err != nil {
+		t.Fatal(err)
+	}
+	establishImageSyncTestEpoch(t, s)
+	checkImageReleaseGate(t, history, path, "empty", 0)
+	active, _, err := history.SubmitImageLoginRequest(ctx, store.ImageLoginRequest{
+		RequestKey: imageTestKey, Email: "fixture@example.test", Password: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const removal = "00000000-0000-4000-8000-000000000002"
+	_, err = db.Exec(`
+UPDATE image_bindings SET state='validating', accepted_revision=1;
+UPDATE image_tasks SET phase='verify',sent=1,state='retry_wait',last_reason='quota_unreported_stopped',
+ unreported_active_observed_at=1,verification_closed_at=2,verification_close_reason='quota_unreported',
+ next_retry_at=NULL,payload_cipher=x'01',
+ login_progress_json=json_object('outcome','succeeded','input_revision',input_credential_revision) WHERE operation_id IS NOT NULL;
+INSERT INTO image_bindings(source_instance,target_instance,auth_account_id,managed_revision,desired_state,intent_reason,state,updated_at,enrollment_source)
+ VALUES('auth-test','image-test',999,2,'removed','operator_remove','validating',1,'direct_image');
+INSERT INTO image_tasks(binding_id,operation_id,desired_state,reason,managed_revision,state,phase,sent,created_at,updated_at,enrollment_source,last_reason)
+ VALUES(last_insert_rowid(),?,'removed','operator_remove',2,'retry_wait','verify',1,1,1,'direct_image','supply_paused')`, removal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkImageReleaseGate(t, history, path, "before reconciliation", 2)
+	removalBefore, err := history.GetImageOperationHistory(ctx, removal)
+	if err != nil || removalBefore == nil {
+		t.Fatalf("read removal checkpoint: %v", err)
+	}
+	reads := 0
+	s.client.http.Transport = recoveryConcurrencyTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.Path != "/internal/accounts" || r.URL.Query().Get("account_id") != "" {
+			t.Fatalf("unexpected management request %s %s", r.Method, r.URL.Path)
+		}
+		reads++
+		body := fmt.Sprintf(`{"target_instance":"image-test","next_after_account_id":null,"rows":[{
+ "source_instance":"auth-test","account_id":%d,"operation_id":%q,"desired_state":"active",
+ "state":"ready","accepted_revision":1,"active_revision":1,"credential_revision":1,"plan_type":"free",
+ "web_user_id":"test","workspace_id":"test","quota_remaining":null,"quota_reset_at":null,"quota_mode":"unreported"%s}]%s}`,
+			active.AccountID, active.OperationID, imageSyncTestRowRevision, imageSyncTestVersion)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	for range 2 {
+		s.reconcile()
+	}
+	if reads != 2 || s.storageFailed.Load() || s.snapshotUnavailable() {
+		t.Fatalf("reads=%d storage failed=%t broken snapshot=%t", reads, s.storageFailed.Load(), s.snapshotUnavailable())
+	}
+	checkImageReleaseGate(t, history, path, "after reconciliation and replay", 1)
+	if err = history.Close(); err != nil {
+		t.Fatal(err)
+	}
+	history, err = store.Open(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = history.ConfigureImageSupply(ctx, s.client.source, s.client.target); err != nil {
+		t.Fatal(err)
+	}
+	h, err := history.GetImageOperationHistory(ctx, active.OperationID)
+	if err != nil || h == nil || h.TaskState != "done" || h.OperationOutcome != "applied" || h.RemoteEffect != "applied" ||
+		h.OperationObservedAt == nil || h.OperationObservedAt.UnixMilli() != 1 ||
+		h.VerificationClosure == nil || h.VerificationClosure.ClosedAt.UnixMilli() != 2 {
+		t.Fatalf("reopened activation history=%+v err=%v", h, err)
+	}
+	removalAfter, err := history.GetImageOperationHistory(ctx, removal)
+	if err != nil || !reflect.DeepEqual(removalBefore, removalAfter) {
+		t.Fatalf("removal changed: before=%+v after=%+v err=%v", removalBefore, removalAfter, err)
+	}
+	q, err := history.QueryImageLoginRequests(ctx, []string{imageTestKey}, store.ImageLoginQueryOptions{TimelineRequestKey: imageTestKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := q.Items[0].Receipt
+	if r == nil || r.TaskState != "done" || r.OperationOutcome != "applied" || r.Schedulable || r.QuotaRemaining != nil ||
+		r.RetryAllowed || r.NextRetryAt != nil || r.AcceptedRevision != 1 || r.ActiveRevision != 1 || r.BindingState == nil || *r.BindingState != "ready" {
+		t.Fatalf("inconsistent reopened activation: %+v", r)
+	}
+	if steps := r.Timeline.Steps; steps["apply"].State != "done" || steps["verify"].State != "unknown" {
+		t.Fatalf("unexpected timeline: %+v", steps)
+	}
+	var sent, payloadCleared, retryCleared bool
+	if err = db.QueryRow("SELECT sent,payload_cipher IS NULL,next_retry_at IS NULL FROM image_tasks WHERE operation_id=?", active.OperationID).
+		Scan(&sent, &payloadCleared, &retryCleared); err != nil || !sent || !payloadCleared || !retryCleared {
+		t.Fatalf("sent=%t payload cleared=%t retry cleared=%t err=%v", sent, payloadCleared, retryCleared, err)
+	}
+	list, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{Q: "fixture@example.test"})
+	if err != nil || len(list.Rows) != 1 || list.Rows[0].ImageSupply.State != "quota_wait" || list.Rows[0].ImageSupply.Schedulable {
+		t.Fatalf("unexpected account availability: %+v err=%v", list.Rows, err)
+	}
+	checkImageReleaseGate(t, history, path, "reopened", 1)
+	t.Logf("enrollment=%s/%s quota=NULL schedulable=%t GET=%d PUT=0", r.TaskState, r.OperationOutcome, r.Schedulable, reads)
+}
+
+// Run the independent storage check and the actual release counters against
+// a temporary database without entering the deployment workflow.
+func checkImageReleaseGate(t *testing.T, history *store.Store, path, stage string, unresolved int) {
+	t.Helper()
+	pending, err := history.InspectImageStorage(t.Context())
+	if err != nil || pending != (unresolved != 0) {
+		t.Fatalf("%s: pending=%t err=%v", stage, pending, err)
+	}
+	gate := exec.Command("python3", "-IB", "-c", `
+from pathlib import Path
+import runpy, sys
+sys.path.insert(0, str(Path('../../scripts').resolve()))
+checks = runpy.run_path('../../scripts/auth-deploy-release.py')
+path = Path(sys.argv[1])
+want = int(sys.argv[2])
+counts = checks['counts'](path)
+assert counts['image_tasks_running'] == 0 and counts['image_writes_unresolved'] == want, counts
+try:
+    checks['assert_idle'](counts)
+except RuntimeError as e:
+    assert want and 'image_writes_unresolved' in str(e), e
+else:
+    assert not want, 'unconfirmed writes passed idle gate'
+`, path, strconv.Itoa(unresolved))
+	if out, err := gate.CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v %s", stage, err, out)
+	}
+	t.Logf("%s: image_writes_unresolved=%d idle=%t", stage, unresolved, unresolved == 0)
+}
+
+func TestImageRemovalRemainsUnresolvedUntilSuperseded(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "accounts.db")
+	history, err := store.Open(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	s := &imageSupplyService{ctx: ctx, store: history, client: &imageSupplyClient{
+		base: "http://fixture.invalid", source: "auth-test", target: "image-test", http: &http.Client{}}}
+	if err = history.ConfigureImageSupply(ctx, s.client.source, s.client.target); err != nil {
+		t.Fatal(err)
+	}
+	establishImageSyncTestEpoch(t, s)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const removal = "00000000-0000-4000-8000-000000000002"
+	const replacement = "00000000-0000-4000-8000-000000000003"
+	execute := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execute(`
+INSERT INTO image_bindings(id,source_instance,target_instance,auth_account_id,managed_revision,desired_state,intent_reason,state,enrollment_source,updated_at)
+ VALUES(1,'auth-test','image-test',999,2,'removed','operator_remove','validating','direct_image',1);
+INSERT INTO image_tasks(binding_id,operation_id,desired_state,reason,managed_revision,state,phase,sent,created_at,updated_at,enrollment_source)
+ VALUES(1,'00000000-0000-4000-8000-000000000001','active','enroll',1,'canceled','apply',0,1,1,'direct_image'),
+       (1,?,'removed','operator_remove',2,'retry_wait','verify',1,1,1,'direct_image');`, removal)
+	checkImageReleaseGate(t, history, path, "original checkpoint", 1)
+	reads, status, row := 0, http.StatusConflict, "null"
+	s.client.http.Transport = recoveryConcurrencyTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.Path != "/internal/accounts" || r.URL.Query().Get("account_id") != "999" {
+			t.Fatalf("unexpected management request %s %s", r.Method, r.URL)
+		}
+		reads++
+		body := `{"code":"stale_revision"}`
+		if status == http.StatusOK {
+			body = `{"target_instance":"image-test","row":` + row + imageSyncTestVersion + `}`
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	checkRemoval := func(state, outcome, reason string) *store.ImageOperationHistory {
+		t.Helper()
+		h, err := history.GetImageOperationHistory(ctx, removal)
+		if err != nil || h == nil || h.TaskState != state || h.OperationOutcome != outcome ||
+			reason != "" && (h.TaskReason == nil || *h.TaskReason != reason) {
+			t.Fatalf("removal history=%+v err=%v", h, err)
+		}
+		return h
+	}
+	s.executeControl(claimBatchWork(t, s, "control"))
+	checkRemoval("retry_wait", "unknown", "stale_revision")
+	checkImageReleaseGate(t, history, path, "rejected lookup", 1)
+	status = http.StatusOK
+	for range 2 {
+		execute("UPDATE image_tasks SET next_retry_at=1 WHERE operation_id=?", removal)
+		s.executeControl(claimBatchWork(t, s, "control"))
+	}
+	closed := checkRemoval("retry_wait", "unknown", "removal_unconfirmed_stopped").VerificationClosure
+	if closed == nil {
+		t.Fatal("missing audit for stopped verification")
+	}
+	checkImageReleaseGate(t, history, path, "repeated empty lookup", 1)
+
+	// Separate positive control. Seed a later local instruction as sent, then
+	// observe its real protocol receipt through the read-only client.
+	execute(`
+UPDATE image_bindings SET managed_revision=3 WHERE id=1;
+UPDATE image_tasks SET state='superseded_pending',next_retry_at=1 WHERE operation_id=?;`, removal)
+	execute(`
+INSERT INTO image_tasks(binding_id,operation_id,desired_state,reason,managed_revision,state,phase,sent,created_at,updated_at,enrollment_source)
+ VALUES(1,?,'removed','operator_remove',3,'retry_wait','verify',1,1,1,'direct_image');`, replacement)
+	row = fmt.Sprintf(`{"source_instance":"auth-test","account_id":999,"operation_id":%q,"desired_state":"removed",
+ "state":"removed","accepted_revision":3,"active_revision":3,"credential_revision":0%s}`, "unrelated", imageSyncTestRowRevision)
+	if !s.reconcileSuperseded() {
+		t.Fatal("superseded verification did not run")
+	}
+	checkRemoval("superseded_pending", "unknown", "")
+
+	row = strings.Replace(row, "unrelated", replacement, 1)
+	execute("UPDATE image_tasks SET next_retry_at=1 WHERE operation_id=?", removal)
+	if !s.reconcileSuperseded() {
+		t.Fatal("newer receipt was not reconciled")
+	}
+	h := checkRemoval("superseded", "superseded_unconfirmed", "")
+	if !reflect.DeepEqual(h.VerificationClosure, closed) {
+		t.Fatal("the original verification audit was rewritten")
+	}
+	s.executeControl(claimBatchWork(t, s, "control"))
+	checkImageReleaseGate(t, history, path, "known higher revision in synthetic control", 0)
+	if reads != 6 || s.storageFailed.Load() {
+		t.Fatalf("GET=%d storage_failed=%t", reads, s.storageFailed.Load())
+	}
+	t.Logf("original removal=%s GET=%d PUT=0", h.OperationOutcome, reads)
+}
+
+func TestImageOperatorRemovalReplacementClosesReleaseGate(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "accounts.db")
+	history, err := store.Open(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	s := &imageSupplyService{ctx: ctx, store: history, client: &imageSupplyClient{
+		base: "http://fixture.invalid", source: "auth-test", target: "image-test", http: &http.Client{}}}
+	if err = history.ConfigureImageSupply(ctx, s.client.source, s.client.target); err != nil {
+		t.Fatal(err)
+	}
+	establishImageSyncTestEpoch(t, s)
+	login, _, err := history.SubmitImageLoginRequest(ctx, store.ImageLoginRequest{
+		RequestKey: imageTestKey, Email: "fixture@example.test", Password: "fixture-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	listRow := func() store.ImageSupplyRow {
+		t.Helper()
+		list, err := history.ListImageSupplyAccounts(ctx, store.ImageSupplyFilter{})
+		if err != nil || len(list.Rows) != 1 {
+			t.Fatalf("list binding: %v", err)
+		}
+		return list.Rows[0]
+	}
+	request := func(key string) store.ImageSupplyAction {
+		row := listRow()
+		return store.ImageSupplyAction{RequestKey: key, AccountID: login.AccountID, Action: "remove",
+			ExpectedRevision: row.ImageSupply.Revision, ExpectedSourceVersion: row.SourceVersion}
+	}
+	submit := func(action store.ImageSupplyAction, want int) store.ImageSupplyReceipt {
+		t.Helper()
+		raw, err := json.Marshal(action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/image-supply/actions", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		s.handleActions(w, req)
+		var receipt store.ImageSupplyReceipt
+		if w.Code != want || json.Unmarshal(w.Body.Bytes(), &receipt) != nil {
+			t.Fatalf("remove HTTP status=%d want=%d body=%s", w.Code, want, w.Body)
+		}
+		return receipt
+	}
+	readHistory := func(op, state, result string) *store.ImageOperationHistory {
+		t.Helper()
+		h, err := history.GetImageOperationHistory(ctx, op)
+		if err != nil || h == nil || h.TaskState != state || h.OperationOutcome != result {
+			t.Fatalf("history=%+v state=%q outcome=%q err=%v", h, state, result, err)
+		}
+		return h
+	}
+	makeDue := func(op string) {
+		t.Helper()
+		if _, err := db.Exec("UPDATE image_tasks SET next_retry_at=1 WHERE operation_id=?", op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remote, held := batchTargetCommand{}, batchTargetCommand{}
+	var remoteRemovalConfirmed bool
+	var puts []batchTargetCommand
+	// Delay each PUT's outcome. The target's version rule rejects any command
+	// older than the committed revision for this binding.
+	apply := func(cmd batchTargetCommand) bool {
+		if cmd.Revision < remote.Revision {
+			return false
+		}
+		remote = cmd
+		return true
+	}
+	pointID := strconv.FormatInt(login.AccountID, 10)
+	s.client.http.Transport = recoveryConcurrencyTransport(func(r *http.Request) (*http.Response, error) {
+		switch r.Method {
+		case http.MethodPut:
+			if r.URL.Path != "/internal/accounts/auth-test/"+pointID {
+				t.Fatalf("wrong write binding: %s", r.URL.Path)
+			}
+			cmd := decodeBatchTargetCommand(t, r)
+			if cmd.Desired != "removed" || cmd.Reason != "operator_remove" || cmd.Credentials != nil {
+				t.Fatalf("wrong removal command: %+v", cmd)
+			}
+			puts = append(puts, cmd)
+			held = cmd
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+		case http.MethodGet:
+			if r.URL.Path != "/internal/accounts" || r.URL.Query().Get("account_id") != pointID {
+				t.Fatalf("wrong read binding: %s", r.URL)
+			}
+			row := "null"
+			if remote.OperationID != "" {
+				state, applied := "draining", int64(0)
+				if remoteRemovalConfirmed {
+					state, applied = "removed", remote.Revision
+				}
+				row = fmt.Sprintf(`{"source_instance":"auth-test","account_id":%d,"operation_id":%q,"desired_state":"removed",
+ "state":%q,"accepted_revision":%d,"active_revision":%d,"credential_revision":0%s}`,
+					login.AccountID, remote.OperationID, state, remote.Revision, applied, imageSyncTestRowRevision)
+			}
+			body := `{"target_instance":"image-test","row":` + row + imageSyncTestVersion + `}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		default:
+			t.Fatalf("unexpected remote method %s", r.Method)
+			return nil, nil
+		}
+	})
+
+	original := submit(request("original-removal"), http.StatusAccepted)
+	s.executeControl(claimBatchWork(t, s, "control"))
+	oldCommand := held
+	for range 2 {
+		makeDue(original.OperationID)
+		s.executeControl(claimBatchWork(t, s, "control"))
+	}
+	closed := readHistory(original.OperationID, "retry_wait", "unknown").VerificationClosure
+	if closed == nil || len(puts) != 1 {
+		t.Fatal("original removal was reissued or lost its verification audit")
+	}
+	checkImageReleaseGate(t, history, path, "one original uncertain removal", 1)
+	if row := listRow(); !slices.Contains(row.ImageActions, "remove") {
+		t.Fatal("confirmed operator action is unavailable for the unresolved removal")
+	}
+
+	replacementRequest := request("replacement-removal")
+	replacement := submit(replacementRequest, http.StatusAccepted)
+	if replacement.Operation == nil || original.Operation == nil || replacement.OperationID == original.OperationID ||
+		replacement.Operation.ManagedRevision != original.Operation.ManagedRevision+1 {
+		t.Fatalf("did not create a higher revision on the original binding: %+v", replacement.Operation)
+	}
+	if replay := submit(replacementRequest, http.StatusOK); replay.OperationID != replacement.OperationID {
+		t.Fatal("replayed request generated another removal")
+	}
+	replacementRequest.RequestKey = "replacement-with-stale-control"
+	submit(replacementRequest, http.StatusConflict)
+	submit(request("replacement-before-send"), http.StatusConflict)
+	readHistory(original.OperationID, "superseded_pending", "unknown")
+	checkImageReleaseGate(t, history, path, "replacement queued", 1)
+
+	if err = history.SetImageSupplyStatus(ctx, "integration_auth", nil); err != nil {
+		t.Fatal(err)
+	}
+	if task, err := history.ClaimImageTask(ctx, "control"); task != nil || err != nil {
+		t.Fatalf("replacement bypassed the pause: task=%+v err=%v", task, err)
+	}
+	if err = history.SetImageSupplyStatus(ctx, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	s.executeControl(claimBatchWork(t, s, "control"))
+	if len(puts) != 2 || held.OperationID != replacement.OperationID || held.Revision <= oldCommand.Revision {
+		t.Fatalf("wrong replacement write: %+v", puts)
+	}
+	readHistory(original.OperationID, "superseded_pending", "unknown")
+	readHistory(replacement.OperationID, "retry_wait", "unknown")
+	checkImageReleaseGate(t, history, path, "replacement response unavailable", 2)
+
+	if !apply(held) || apply(oldCommand) {
+		t.Fatal("late original command was not fenced by the higher revision")
+	}
+	if !s.reconcileSuperseded() {
+		t.Fatal("newer acceptance was not read")
+	}
+	readHistory(original.OperationID, "superseded_pending", "unknown")
+	checkImageReleaseGate(t, history, path, "higher acceptance without terminal removal", 2)
+
+	remoteRemovalConfirmed = true
+	makeDue(replacement.OperationID)
+	s.executeControl(claimBatchWork(t, s, "control"))
+	readHistory(replacement.OperationID, "done", "removed")
+	old := readHistory(original.OperationID, "superseded", "superseded_unconfirmed")
+	if !reflect.DeepEqual(old.VerificationClosure, closed) || len(puts) != 2 || listRow().ImageSupply.State != "removed" {
+		t.Fatal("lost original audit, retransmitted a removal, or failed to remove the binding")
+	}
+	submit(request("replacement-after-confirmation"), http.StatusConflict)
+	checkImageReleaseGate(t, history, path, "replacement confirmed and old write archived", 0)
 }

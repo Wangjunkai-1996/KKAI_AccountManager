@@ -25,7 +25,7 @@
     };
     const actionLabels = {enroll: '接入生图', retry: '重试', pause: '暂停供应', resume: '恢复供应', remove: '移出生图池', backfill: '手动接入'};
     const operationOutcomes = {
-        installed: '原操作已通过接入验收', paused: '原操作已确认暂停', removed: '原操作已确认移除',
+        applied: '原接入写入已生效，结案时额度未上报', installed: '原操作已通过接入验收', paused: '原操作已确认暂停', removed: '原操作已确认移除',
         validation_failed: '原操作未通过验收', superseded_unconfirmed: '原操作已被替代，接入结果未确认'
     };
     const reasons = {
@@ -196,7 +196,7 @@
         }
         if (!label) return '';
         const code = operation.operation_reason || operation.task_reason;
-        const reason = own(reasons, code) ? ' · ' + reasons[code] : '';
+        const reason = outcome === 'applied' && code === 'quota_unreported' ? '' : own(reasons, code) ? ' · ' + reasons[code] : '';
         return label + reason + '。当前供应状态见账号列表。';
     }
 

@@ -456,10 +456,19 @@ func (s *imageSupplyService) executeControl(task store.ImageTask) {
 	} else if err = s.store.CheckImagePointMissing(ctx, task, epoch); err != nil {
 		s.remoteError(task, err)
 		return
+	} else if task.Sent && task.Phase == "verify" && task.EnrollmentSource == store.ImageSourceDirect &&
+		task.DesiredState == "removed" && task.Reason == "operator_remove" && !task.Automatic && !task.Permanent {
+		// A valid empty point response proves neither removal nor permission to replay.
+		s.settle(task, "retry_wait", "removal_unconfirmed", time.Minute)
+		return
 	}
 	// Recheck both intent and the switch before every write. Sent work can
 	// still be read back while disabled.
 	if err = s.store.MarkImageTaskSent(ctx, task); err != nil {
+		if errors.Is(err, store.ErrImageConflict) {
+			s.remoteError(task, err)
+			return
+		}
 		if errors.Is(err, store.ErrImageReadOnly) {
 			if task.DesiredState == "removed" {
 				if task.Sent {
@@ -559,8 +568,13 @@ func (s *imageSupplyService) remoteError(task store.ImageTask, err error) {
 	}
 	switch code {
 	case "invalid_payload", "operation_conflict", "stale_revision", "binding_conflict", "terminal_binding":
-		// A fixed protocol rejection is definitive. A prior uncertain write
-		// was already checked by the point read for this attempt.
+		// A rejected lookup says nothing about an earlier removal write.
+		// Keep the sent checkpoint unresolved until a receipt can settle it.
+		if task.Sent && task.EnrollmentSource == store.ImageSourceDirect && task.DesiredState == "removed" &&
+			task.Reason == "operator_remove" && !task.Automatic && !task.Permanent && (failure == nil || !failure.writeRejection) {
+			s.settle(task, "retry_wait", code, delay)
+			return
+		}
 		s.settle(task, "review_required", code, 0)
 		return
 	}

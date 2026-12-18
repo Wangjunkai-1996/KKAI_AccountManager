@@ -30,6 +30,7 @@ type imageSupplyClient struct {
 }
 type imageManagementError struct {
 	code             string
+	writeRejection   bool
 	retryAfter       time.Duration
 	cursorInvalid    bool
 	snapshotInvalid  bool
@@ -132,7 +133,7 @@ func (c *imageSupplyClient) call(ctx context.Context, method, path string, paylo
 		case res.StatusCode >= 400:
 			code = "invalid_payload"
 		}
-		return &imageManagementError{code: code, retryAfter: imageRetryAfter(res.Header.Get("Retry-After"))}
+		return &imageManagementError{code: code, writeRejection: method == http.MethodPut, retryAfter: imageRetryAfter(res.Header.Get("Retry-After"))}
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
 	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, response) != nil {

@@ -412,6 +412,10 @@ func imageLoginTimeline(receipt *ImageLoginReceipt, op imageLoginOperation, evid
 		}
 	}
 	switch receipt.OperationOutcome {
+	case "applied":
+		accepted = true
+		apply = ImageLoginStep{State: "done", ObservedAt: receipt.OperationObservedAt}
+		verify = ImageLoginStep{State: "unknown", ReasonCode: receipt.OperationReason}
 	case "installed":
 		accepted = true
 		verify = ImageLoginStep{State: "done", ObservedAt: receipt.OperationObservedAt}
@@ -483,6 +487,12 @@ func imageLoginTimeline(receipt *ImageLoginReceipt, op imageLoginOperation, evid
 	}
 	if receipt.Relation == "superseded" && verify.State == "pending" && login.State != "failed" {
 		verify.State = "unknown"
+	}
+	if c := receipt.VerificationClosure; c != nil && receipt.OperationOutcome == "unknown" {
+		verify = ImageLoginStep{State: c.State, ObservedAt: &c.ClosedAt, ReasonCode: &c.Reason}
+		if !accepted {
+			apply.State = "unknown"
+		}
 	}
 	return &ImageLoginTimeline{
 		Steps:        map[string]ImageLoginStep{"admission": admission, "login": login, "apply": apply, "verify": verify},

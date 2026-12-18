@@ -41,6 +41,9 @@ type ImageLoginRequest struct {
 }
 
 type ImageLoginReceipt struct {
+	RemoteEffect        string                    `json:"remote_effect,omitempty"`
+	VerificationClosure *ImageVerificationClosure `json:"verification_closure,omitempty"`
+
 	Schedulable             bool                `json:"schedulable"`
 	QuotaMode               string              `json:"quota_mode,omitempty"`
 	QuotaRecheckNotBefore   *time.Time          `json:"quota_recheck_not_before,omitempty"`
@@ -256,6 +259,9 @@ func (s *Store) imageLoginRequestHash(cfg imageConfig, req ImageLoginRequest) st
 }
 
 type imageLoginOperation struct {
+	unreportedActiveAt                                       sql.NullInt64
+	closedAt                                                 sql.NullInt64
+	closeReason                                              sql.NullString
 	ID, ManagedRevision                                      int64
 	OperationID, Source, State, Phase, DesiredState          string
 	Automatic, Sent                                          bool
@@ -270,6 +276,10 @@ type imageLoginOperation struct {
 // Missing evidence is valid on legacy tasks. Damaged evidence never grants a retry.
 func (op imageLoginOperation) stopStatus() (stopped, blocked bool) {
 	switch op.Phase {
+	case "verify":
+		if op.Sent && op.State == "retry_wait" && op.Reason != nil && (*op.Reason == imageRemovalStopped || *op.Reason == imageQuotaStopped) {
+			return true, true
+		}
 	case "review":
 		var result imageOperationResult
 		if json.Unmarshal([]byte(op.Result), &result) != nil {
@@ -288,7 +298,7 @@ func (op imageLoginOperation) stopStatus() (stopped, blocked bool) {
 	return false, false
 }
 
-const imageLoginOperationColumns = `id,managed_revision,operation_id,enrollment_source,state,phase,desired_state,automatic,sent,last_reason,result_json,next_retry_at,created_at,claim_generation,source_auth_version,input_credential_revision,login_progress_json`
+const imageLoginOperationColumns = `id,managed_revision,operation_id,enrollment_source,state,phase,desired_state,automatic,sent,last_reason,result_json,next_retry_at,created_at,claim_generation,source_auth_version,input_credential_revision,login_progress_json,verification_closed_at,verification_close_reason,unreported_active_observed_at`
 
 // A primary-key lookup follows the exact removal link stored with the
 // originating login. Invalid or absent optional evidence yields NULL.
@@ -313,7 +323,7 @@ const imageLoginRemovalResultSQL = `CASE WHEN json_valid(t.login_progress_json) 
 
 func (op *imageLoginOperation) scanValues() []any {
 	return []any{&op.ID, &op.ManagedRevision, &op.OperationID, &op.Source, &op.State, &op.Phase, &op.DesiredState, &op.Automatic, &op.Sent, &op.Reason, &op.Result, &op.NextRetryAt,
-		&op.CreatedAt, &op.ClaimGeneration, &op.SourceVersion, &op.InputRevision, &op.Progress, &op.RemovalResult, &op.PoolRemovalResult, &op.operatorRemoval}
+		&op.CreatedAt, &op.ClaimGeneration, &op.SourceVersion, &op.InputRevision, &op.Progress, &op.closedAt, &op.closeReason, &op.unreportedActiveAt, &op.RemovalResult, &op.PoolRemovalResult, &op.operatorRemoval}
 }
 
 func readImageLoginOperation(row scanner) (imageLoginOperation, error) {
@@ -396,10 +406,19 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 	if err := json.Unmarshal([]byte(op.Result), &result); err != nil {
 		return out, err
 	}
+	closure, err := op.verificationClosure()
+	if err != nil {
+		return out, err
+	}
+	out.VerificationClosure = closure
+	out.RemoteEffect, _, err = op.remoteActivation()
+	if err != nil {
+		return out, err
+	}
 	out.TaskStopped = op.Phase == "review" && result.Stopped
 	switch result.Outcome {
 	case "":
-	case "installed", "paused", "removed", "validation_failed", "superseded_unconfirmed":
+	case "applied", "installed", "paused", "removed", "validation_failed", "superseded_unconfirmed":
 		out.OperationOutcome = result.Outcome
 	default:
 		return out, ErrImageInvalid
@@ -448,13 +467,16 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 		if !cfg.Configured || cfg.PausedReason != "" {
 			out.RequiredAction = "repair_configuration"
 		}
-		if b.Permanent || b.TerminalBlocked || b.DesiredState != "active" || out.OperationOutcome == "installed" {
+		if b.Permanent || b.TerminalBlocked || b.DesiredState != "active" || out.OperationOutcome == "installed" || out.OperationOutcome == "applied" {
 			out.RequiredAction = "view_supply"
 		}
 	}
 	projectImageLoginProgress(&out, op, opts)
 	if _, blocked := op.stopStatus(); blocked {
 		out.RetryAllowed, out.RequiredAction = false, "none"
+		if op.Phase == "verify" {
+			out.TaskStopped = true
+		}
 		if out.Stopped() {
 			out.NextRetryAt = nil
 		}
@@ -692,7 +714,7 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string, opti
  `+qualifiedImageColumns("b", imageBindingColumns)+`,`+qualifiedImageColumns("t", imageLoginOperationColumns)+","+imageLoginRemovalResultSQL+`,
  COALESCE(current.id,0),COALESCE(current.operation_id,''),COALESCE(current.phase,''),current.login_progress_json,
  COALESCE(current.source_auth_version,0),COALESCE(current.input_credential_revision,0),COALESCE(current.sent,0),
- COALESCE(current.result_json,'{}'),COALESCE(a.email,''),COALESCE(a.status,''),
+ COALESCE(current.result_json,'{}'),COALESCE(current.state,''),current.last_reason,COALESCE(a.email,''),COALESCE(a.status,''),
  COALESCE(a.sub2_policy,''),COALESCE(p.plan,''),COALESCE(length(a.password_cipher)>0,0)
  FROM image_tasks r JOIN image_bindings b ON b.id=r.binding_id
  JOIN image_tasks t ON t.id=r.effective_task_id AND t.binding_id=b.id
@@ -712,7 +734,7 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string, opti
 		fields := append([]any{&key, &disposition}, b.scanValues(&raw)...)
 		fields = append(fields, op.scanValues()...)
 		fields = append(fields, &current.ID, &current.OperationID, &current.Phase, &current.Progress, &current.SourceVersion,
-			&current.InputRevision, &current.Sent, &current.Result, &a.Email, &a.Status, &a.Policy, &a.Plan, &a.HasLogin)
+			&current.InputRevision, &current.Sent, &current.Result, &current.State, &current.Reason, &a.Email, &a.Status, &a.Policy, &a.Plan, &a.HasLogin)
 		if err = rows.Scan(fields...); err != nil {
 			return query, err
 		}

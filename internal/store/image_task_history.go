@@ -16,6 +16,9 @@ func migrateImageOperationHistory(tx *sql.Tx) error {
 	for _, column := range []struct{ name, definition string }{
 		{"last_reason", "TEXT"},
 		{"result_json", "TEXT NOT NULL DEFAULT '{}'"},
+		{"verification_closed_at", "INTEGER"},
+		{"verification_close_reason", "TEXT"},
+		{"unreported_active_observed_at", "INTEGER"},
 	} {
 		var present bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('image_tasks') WHERE name=?)`, column.name).Scan(&present); err != nil {
@@ -30,9 +33,75 @@ func migrateImageOperationHistory(tx *sql.Tx) error {
 	return nil
 }
 
+// ImageVerificationClosure ends the local investigation. The operation's
+// remote outcome and its sent checkpoint are independent of this decision.
+type ImageVerificationClosure struct {
+	State    string    `json:"state"`
+	Reason   string    `json:"reason"`
+	ClosedAt time.Time `json:"closed_at"`
+}
+
+// The exact operation was observed active, independently of local quota checks.
+// A stop reason alone is never evidence that a write took effect.
+func (op imageLoginOperation) remoteActivation() (string, *time.Time, error) {
+	if !op.unreportedActiveAt.Valid {
+		return "", nil, nil
+	}
+	if !op.Sent || op.unreportedActiveAt.Int64 <= 0 {
+		return "", nil, ErrImageInvalid
+	}
+	at := time.UnixMilli(op.unreportedActiveAt.Int64).UTC()
+	return "applied", &at, nil
+}
+
+func (op imageLoginOperation) verificationClosure() (*ImageVerificationClosure, error) {
+	if !op.closedAt.Valid && !op.closeReason.Valid {
+		return nil, nil
+	}
+	if !op.Sent || op.closedAt.Int64 <= 0 || (op.closeReason.String != "removal_unconfirmed" && op.closeReason.String != "quota_unreported") {
+		return nil, ErrImageInvalid
+	}
+	return &ImageVerificationClosure{State: "closed_unknown", Reason: op.closeReason.String, ClosedAt: time.UnixMilli(op.closedAt.Int64).UTC()}, nil
+}
+
+// Record the closure once, under the same transaction as the stop decision.
+// On upgrade, close only matching legacy stops, dated at upgrade time.
+func closeImageVerification(ctx context.Context, tx *sql.Tx, taskID, now int64) error {
+	query := `UPDATE image_tasks SET verification_closed_at=?,
+ verification_close_reason=CASE last_reason WHEN ? THEN 'removal_unconfirmed' ELSE 'quota_unreported' END
+ WHERE state='retry_wait' AND sent=1 AND phase='verify' AND next_retry_at IS NULL
+ AND verification_closed_at IS NULL AND verification_close_reason IS NULL AND result_json='{}'
+ AND enrollment_source='direct_image' AND permanent=0 AND operation_id IS NOT NULL
+ AND ((last_reason=? AND desired_state='removed' AND reason='operator_remove' AND automatic=0)
+   OR (last_reason=? AND desired_state='active' AND reason='enroll'))
+ AND EXISTS (SELECT 1 FROM image_bindings b WHERE b.id=image_tasks.binding_id
+ AND b.managed_revision=image_tasks.managed_revision AND b.desired_state=image_tasks.desired_state
+ AND b.enrollment_source=image_tasks.enrollment_source AND b.permanent=0 AND b.terminal_blocked=0
+ AND (b.desired_state='active' OR (b.accepted_revision=0 AND b.active_revision=0)))`
+	args := []any{now, imageRemovalStopped, imageRemovalStopped, imageQuotaStopped}
+	if taskID != 0 {
+		query += " AND id=?"
+		args = append(args, taskID)
+	}
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil || taskID == 0 {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrImageConflict
+	}
+	return err
+}
+
 // ImageOperationHistory describes the requested operation without disclosing
 // login material or mixing in status from the current binding.
 type ImageOperationHistory struct {
+	// Recorded separately from local verification and current availability.
+	RemoteEffect               string                    `json:"remote_effect,omitempty"`
+	UnreportedActiveObservedAt *time.Time                `json:"unreported_active_observed_at,omitempty"`
+	VerificationClosure        *ImageVerificationClosure `json:"verification_closure,omitempty"`
+
 	Stopped             bool       `json:"stopped,omitempty"`
 	OperationID         string     `json:"operation_id"`
 	AccountID           int64      `json:"account_id"`
@@ -79,12 +148,12 @@ func imageOperationHistory(ctx context.Context, q imageQuerier, cfg imageConfig,
 	var raw string
 	var op imageLoginOperation
 	err := q.QueryRowContext(ctx, `SELECT b.auth_account_id,t.managed_revision,t.state,t.phase,t.last_reason,t.result_json,
- t.login_progress_json,t.source_auth_version,t.input_credential_revision,t.sent,
+ t.login_progress_json,t.source_auth_version,t.input_credential_revision,t.sent,t.verification_closed_at,t.verification_close_reason,t.unreported_active_observed_at,
  b.managed_revision>t.managed_revision OR t.state IN ('superseded_pending','superseded')
  FROM image_tasks t JOIN image_bindings b ON b.id=t.binding_id
  WHERE t.operation_id=? AND b.source_instance=? AND b.target_instance=?`, operationID, cfg.Source, cfg.Target).
 		Scan(&h.AccountID, &h.ManagedRevision, &h.TaskState, &h.TaskPhase, &h.TaskReason, &raw,
-			&op.Progress, &op.SourceVersion, &op.InputRevision, &op.Sent, &h.Superseded)
+			&op.Progress, &op.SourceVersion, &op.InputRevision, &op.Sent, &op.closedAt, &op.closeReason, &op.unreportedActiveAt, &h.Superseded)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -95,11 +164,18 @@ func imageOperationHistory(ctx context.Context, q imageQuerier, cfg imageConfig,
 	if err := json.Unmarshal([]byte(raw), &result); err != nil {
 		return nil, err
 	}
-	op.Phase, op.Result = h.TaskPhase, raw
+	h.RemoteEffect, h.UnreportedActiveObservedAt, err = op.remoteActivation()
+	if err != nil {
+		return nil, err
+	}
+	op.Phase, op.Result, op.State, op.Reason = h.TaskPhase, raw, h.TaskState, h.TaskReason
 	h.Stopped, _ = op.stopStatus()
+	if h.VerificationClosure, err = op.verificationClosure(); err != nil {
+		return nil, err
+	}
 	switch result.Outcome {
 	case "":
-	case "installed", "removed", "paused", "validation_failed", "superseded_unconfirmed":
+	case "applied", "installed", "removed", "paused", "validation_failed", "superseded_unconfirmed":
 		h.OperationOutcome, h.OperationReason, h.OperationObservedAt = result.Outcome, result.Reason, result.ObservedAt
 	default:
 		return nil, ErrImageInvalid
@@ -113,11 +189,17 @@ func imageOperationHistory(ctx context.Context, q imageQuerier, cfg imageConfig,
 	return &h, nil
 }
 
+const (
+	imageRemovalStopped = "removal_unconfirmed_stopped"
+	imageQuotaStopped   = "quota_unreported_stopped"
+)
+
 func imageTaskReason(reason string) *string {
 	switch reason {
 	case "":
 		return nil
-	case "account_busy", "account_missing", "account_unavailable", "account_deleted", "account_deactivated", "deleted_or_deactivated", "auth_page_timeout", "auth_page_timeout_exhausted",
+	case imageRemovalStopped, imageQuotaStopped, "removal_unconfirmed",
+		"account_busy", "account_missing", "account_unavailable", "account_deleted", "account_deactivated", "deleted_or_deactivated", "auth_page_timeout", "auth_page_timeout_exhausted",
 		"binding_conflict", "browser_runtime_permission", "challenge", "cloudflare", "cloudflare_challenge", "credentials_missing", "credentials_changed", "credentials_incomplete", "credentials_rejected",
 		"egress_unavailable", "email_verification_required", "identity_mismatch", "incorrect_password", "integration_auth",
 		"interrupted", "invalid_client", "invalid_grant", "invalid_mfa", "invalid_otp", "invalid_password", "invalid_payload", "invalid_totp",
@@ -221,7 +303,10 @@ func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask
 				b.ID, row.OperationID, row.AcceptedRevision, row.DesiredState, row.Permanent).Scan(&known); err != nil {
 				return err
 			}
-			if known && row.AcceptedRevision > task.ManagedRevision {
+			// Require the newer removal's terminal receipt before archiving the old removal.
+			awaitingRemoval := task.DesiredState == "removed" && row.DesiredState == "removed" &&
+				imageReceiptResult(b, *row, created, now).Outcome != "removed"
+			if known && row.AcceptedRevision > task.ManagedRevision && !awaitingRemoval {
 				outcome := "superseded_unconfirmed"
 				// An accepted replacement can coexist with the previously
 				// installed credentials while its own validation is pending.
@@ -350,6 +435,29 @@ func archiveSupersededImageResult(ctx context.Context, tx *sql.Tx, taskID int64,
  result_json=CASE WHEN result_json='{}' THEN ? ELSE result_json END
  WHERE id=? AND operation_id=? AND state='superseded_pending'`, time.Now().UnixMilli(), string(raw), taskID, operationID)
 	return err
+}
+
+// Finish the write and persist its evidence together. Earlier verification
+// closure fields remain part of the original operation's audit history.
+func finishUnreportedImageEnrollmentTx(ctx context.Context, tx *sql.Tx, taskID int64, result imageOperationResult, now int64) error {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE image_tasks SET state='done',phase='verify',result_json=?,
+ unreported_active_observed_at=COALESCE(unreported_active_observed_at,?),
+ last_reason=NULL,next_retry_at=NULL,payload_cipher=NULL,updated_at=?
+ WHERE id=? AND sent=1 AND desired_state='active' AND reason='enroll' AND state IN `+imageWorkStates+` AND result_json='{}'`,
+		string(raw), result.ObservedAt.UnixMilli(), now, taskID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrImageStale
+	}
+	return nil
 }
 
 func recordImageReceiptResult(ctx context.Context, tx *sql.Tx, taskID int64, result imageOperationResult) error {

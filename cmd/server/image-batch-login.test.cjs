@@ -555,6 +555,13 @@ test('batch displays confirmed unreported quota only with complete evidence from
     response = {...response, quota_reset_at: '2026-11-30T09:00:00Z'};
     await ui.timer(60000);
     assert.match(ui.els.imageBatchDetailReason.textContent, /剩余额度 0 张。预计.*恢复额度/);
+
+    response = {...confirmed, operation_outcome: 'applied', operation_reason: 'quota_unreported', schedulable: false};
+    delete response.quota_mode;
+    await ui.timer(60000);
+    assert.equal(ui.els.imageBatchDetailState.textContent, '接入写入已生效');
+    assert.notEqual(pool(), '可调度');
+    assert.match(ui.els.imageBatchTechnical.textContent, /额度 未知/);
 });
 
 for (const status of [401, 403]) {

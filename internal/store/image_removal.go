@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -14,6 +15,41 @@ const operatorRemovalSQL = `EXISTS (SELECT 1 FROM image_tasks r WHERE r.effectiv
 
 const operatorRetrySQL = `t.sent=0 AND t.automatic=0 AND t.permanent=0 AND t.reason='operator_remove'
  AND t.state IN ('retry_wait','review_required') AND ` + operatorRemovalSQL
+
+// An explicit remove action may replace a sent operator removal with a new
+// revision on the same binding. The earlier request is never sent again.
+func canReplaceImageRemoval(ctx context.Context, q imageQuerier, cfg imageConfig, a imageSource, b imageBinding) (bool, error) {
+	if b.ID == 0 || !cfg.Configured || cfg.InventoryEpochPending || b.EnrollmentSource != ImageSourceDirect ||
+		b.DesiredState != "removed" || b.IntentReason != "operator_remove" || b.State == "removed" ||
+		b.Permanent || b.TerminalBlocked || (Account{Status: a.Status, Sub2Policy: a.Policy}).IsTerminalUnavailable() ||
+		b.ManagedRevision >= maxImageSafeInteger ||
+		b.AcceptedRevision != 0 || b.ActiveRevision != 0 {
+		return false, nil
+	}
+	var allowed bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM image_tasks t
+ WHERE t.binding_id=? AND t.managed_revision=? AND t.enrollment_source=? AND t.state='retry_wait'
+ AND t.phase='verify' AND t.sent=1 AND t.desired_state='removed' AND t.reason='operator_remove'
+ AND t.automatic=0 AND t.permanent=0 AND t.result_json='{}' AND `+operatorRemovalSQL+`)`,
+		b.ID, b.ManagedRevision, b.EnrollmentSource).Scan(&allowed)
+	return allowed, err
+}
+
+// A later, confirmed removal fences out older revisions without establishing
+// whether any of the older removals ever took effect.
+func archiveReplacedImageRemovalsTx(ctx context.Context, tx *sql.Tx, bindingID int64, row ImageRemoteAccount, now time.Time) error {
+	result := imageResult(row, "superseded_unconfirmed", nil, now)
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE image_tasks SET state='superseded',result_json=?,next_retry_at=NULL,updated_at=?
+ WHERE binding_id=? AND managed_revision<? AND enrollment_source='direct_image'
+ AND sent=1 AND phase IN ('apply','verify') AND state='superseded_pending' AND result_json='{}'
+ AND desired_state='removed' AND reason='operator_remove' AND automatic=0 AND permanent=0`,
+		string(raw), now.UnixMilli(), bindingID, row.AcceptedRevision)
+	return err
+}
 
 // A failure may revoke this pool binding only. Do not change the account or
 // treat a request to revoke as evidence of its completion.

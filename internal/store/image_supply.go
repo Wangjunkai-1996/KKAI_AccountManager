@@ -131,6 +131,9 @@ CREATE INDEX IF NOT EXISTS image_tasks_due ON image_tasks(state,phase,next_retry
 	if err = migrateImageLoginProgress(tx); err != nil {
 		return err
 	}
+	if err = closeImageVerification(context.Background(), tx, 0, time.Now().UnixMilli()); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -846,6 +849,8 @@ type ImageSupplyStatus struct {
 // Attempts counts browser logins started by this task, including those before
 // it advanced to delivery. Claiming an existing task does not add an attempt.
 type ImageSupplyTaskStatus struct {
+	VerificationClosure *ImageVerificationClosure `json:"verification_closure,omitempty"`
+
 	Stopped           bool `json:"stopped,omitempty"`
 	retryBlocked      bool
 	OperationID       string                    `json:"operation_id"`
@@ -878,14 +883,14 @@ func currentImageTask(ctx context.Context, q imageQuerier, cfg imageConfig, b im
 	var sent, active, breakerTrial bool
 	err := q.QueryRowContext(ctx, `SELECT phase,state,automatic,reason='reauthorize',attempts,created_at,updated_at,next_retry_at,
  invalid_active_revision,invalid_credential_revision,source_observation_id,sent,desired_state='active',breaker_trial,operation_id,last_reason,
- login_progress_json,source_auth_version,input_credential_revision,result_json,
+ login_progress_json,source_auth_version,input_credential_revision,result_json,verification_closed_at,verification_close_reason,
  CASE WHEN phase='apply' AND desired_state='removed' THEN `+operatorRetrySQL+` ELSE 0 END
  FROM image_tasks t WHERE binding_id=? AND managed_revision=? AND operation_id IS NOT NULL
  AND (state IN `+imageWorkStates+` OR (state='review_required' AND ?='review_required'))
  ORDER BY (state='review_required'),id DESC LIMIT 1`, b.ID, b.ManagedRevision, b.State).Scan(
 		&task.Phase, &task.State, &task.Automatic, &task.Reauthorization, &task.Attempts, &created, &updated,
 		&next, &invalidActive, &invalidCredential, &observation, &sent, &active, &breakerTrial, &task.OperationID, &lastReason,
-		&op.Progress, &op.SourceVersion, &op.InputRevision, &op.Result, &op.operatorRemoval)
+		&op.Progress, &op.SourceVersion, &op.InputRevision, &op.Result, &op.closedAt, &op.closeReason, &op.operatorRemoval)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -901,8 +906,11 @@ func currentImageTask(ctx context.Context, q imageQuerier, cfg imageConfig, b im
 		(!cfg.Configured || !sent && (cfg.PausedReason != "" || active &&
 			(task.Automatic && !cfg.Enabled || cfg.BreakerOpened != nil && (!breakerTrial || created <= imageBreakerOpenedMillis(cfg)))))
 	task.RequiredAction = "none"
-	op.Phase, op.Sent = task.Phase, sent
+	op.Phase, op.Sent, op.State, op.Reason = task.Phase, sent, task.State, imageTaskReason(lastReason.String)
 	task.Stopped, task.retryBlocked = op.stopStatus()
+	if task.VerificationClosure, err = op.verificationClosure(); err != nil {
+		return nil, err
+	}
 	if b.DesiredState == "removed" && b.EnrollmentSource == ImageSourceDirect {
 		task.retryBlocked = !op.operatorRemoval
 	}
@@ -1049,6 +1057,15 @@ func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid in
 			row.ImageActions = noImageRetry(row.ImageActions)
 		} else if task != nil && b.DesiredState == "removed" && b.EnrollmentSource == ImageSourceDirect {
 			row.ImageActions = imageActions(cfg, a, b, backfill, true)
+		}
+		if task != nil && task.State == "retry_wait" && task.Phase == "verify" {
+			replace, err := canReplaceImageRemoval(ctx, q, cfg, a, b)
+			if err != nil {
+				return row, err
+			}
+			if replace {
+				row.ImageActions = append(row.ImageActions, "remove")
+			}
 		}
 		status := ImageSupplyStatus{EnrollmentSource: b.EnrollmentSource, ImageUsageSnapshot: b.Remote.ImageUsageSnapshot, Revision: b.ControlRevision, State: b.State, Reason: b.Reason,
 			QuotaRemaining: b.Remote.QuotaRemaining, QuotaResetAt: b.Remote.QuotaResetAt, CheckedAt: b.Remote.CheckedAt,
@@ -1424,6 +1441,12 @@ func (s *Store) ApplyImageSupplyAction(ctx context.Context, req ImageSupplyActio
 				allowed = true
 			}
 		}
+		if !allowed && req.Action == "remove" {
+			allowed, err = canReplaceImageRemoval(ctx, tx, cfg, a, b)
+			if err != nil {
+				return receipt, false, err
+			}
+		}
 		if !allowed {
 			return receipt, false, ErrImageConflict
 		}
@@ -1506,6 +1529,7 @@ func (s *Store) ApplyImageSupplyAction(ctx context.Context, req ImageSupplyActio
 }
 
 type ImageTask struct {
+	lastReason                                                                string
 	ID, BindingID, AccountID, ManagedRevision, SourceVersion, ClaimGeneration int64
 	SourceInstance, TargetInstance, OperationID, DesiredState, Reason, Phase  string
 	Permanent, Automatic, Sent, BreakerTrial                                  bool
@@ -1516,13 +1540,13 @@ type ImageTask struct {
 }
 
 const imageTaskColumns = `t.id,t.binding_id,b.auth_account_id,t.managed_revision,t.source_auth_version,t.claim_generation,
- b.source_instance,b.target_instance,t.operation_id,t.desired_state,t.reason,t.phase,t.permanent,t.automatic,t.sent,t.attempts,t.payload_cipher,t.enrollment_source,t.input_credential_revision,t.breaker_trial`
+ b.source_instance,b.target_instance,t.operation_id,t.desired_state,t.reason,t.phase,t.permanent,t.automatic,t.sent,t.attempts,t.payload_cipher,t.enrollment_source,t.input_credential_revision,t.breaker_trial,coalesce(t.last_reason,'')`
 
 func (s *Store) scanImageTask(row scanner) (ImageTask, error) {
 	var task ImageTask
 	var cipher []byte
 	err := row.Scan(&task.ID, &task.BindingID, &task.AccountID, &task.ManagedRevision, &task.SourceVersion, &task.ClaimGeneration,
-		&task.SourceInstance, &task.TargetInstance, &task.OperationID, &task.DesiredState, &task.Reason, &task.Phase, &task.Permanent, &task.Automatic, &task.Sent, &task.Attempts, &cipher, &task.EnrollmentSource, &task.InputCredentialRevision, &task.BreakerTrial)
+		&task.SourceInstance, &task.TargetInstance, &task.OperationID, &task.DesiredState, &task.Reason, &task.Phase, &task.Permanent, &task.Automatic, &task.Sent, &task.Attempts, &cipher, &task.EnrollmentSource, &task.InputCredentialRevision, &task.BreakerTrial, &task.lastReason)
 	if err != nil || len(cipher) == 0 {
 		return task, err
 	}
@@ -1561,12 +1585,14 @@ func (s *Store) ClaimImageTask(ctx context.Context, lane string) (*ImageTask, er
 		task, err = s.scanImageTask(tx.QueryRowContext(ctx, `SELECT `+imageTaskColumns+` FROM image_tasks t JOIN image_bindings b ON b.id=t.binding_id
  WHERE b.source_instance=? AND b.target_instance=? AND b.managed_revision=t.managed_revision AND b.enrollment_source=t.enrollment_source
  AND t.state IN ('queued','retry_wait') AND (t.next_retry_at IS NULL OR t.next_retry_at<=?)
+ AND t.verification_closed_at IS NULL
+ AND NOT (t.sent=1 AND t.phase='verify' AND t.state='retry_wait' AND coalesce(t.last_reason,'') IN (?,?))
  AND ((? AND t.phase='login') OR (? AND t.phase<>'login'))
  AND (t.sent=1 OR (? AND t.desired_state<>'active') OR
    (? AND (t.automatic=0 OR ?) AND
      (? OR (t.breaker_trial=1 AND t.created_at>?))))
  ORDER BY CASE t.desired_state WHEN 'removed' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,coalesce(t.next_retry_at,0),t.id LIMIT 1`,
-			cfg.Source, cfg.Target, now, lane == "login", lane == "control", cfg.PausedReason == "", cfg.PausedReason == "", cfg.Enabled,
+			cfg.Source, cfg.Target, now, imageRemovalStopped, imageQuotaStopped, lane == "login", lane == "control", cfg.PausedReason == "", cfg.PausedReason == "", cfg.Enabled,
 			cfg.BreakerOpened == nil, imageBreakerOpenedMillis(cfg)))
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, tx.Commit()
@@ -1711,9 +1737,10 @@ func (s *Store) CheckImagePointMissing(ctx context.Context, task ImageTask, epoc
 	if err = cfg.checkInventoryResponse(responseEpoch(epoch), &task); err != nil {
 		return err
 	}
-	var accepted, active int64
-	err = tx.QueryRowContext(ctx, `SELECT accepted_revision,active_revision FROM image_bindings WHERE id=?`, task.BindingID).Scan(&accepted, &active)
-	if errors.Is(err, sql.ErrNoRows) || accepted > 0 || active > 0 {
+	var observed bool
+	err = tx.QueryRowContext(ctx, `SELECT b.accepted_revision>0 OR b.active_revision>0 OR t.unreported_active_observed_at IS NOT NULL
+ FROM image_bindings b JOIN image_tasks t ON t.binding_id=b.id WHERE b.id=? AND t.id=?`, task.BindingID, task.ID).Scan(&observed)
+	if errors.Is(err, sql.ErrNoRows) || observed {
 		return ErrImageStale
 	}
 	return err
@@ -1816,9 +1843,17 @@ func (s *Store) MarkImageTaskSent(ctx context.Context, task ImageTask) error {
 			return ErrImageReadOnly
 		}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE image_tasks SET sent=1,last_reason=NULL,updated_at=? WHERE id=?`, time.Now().UnixMilli(), task.ID)
+	// A concurrent inventory scan may have observed activation since the point
+	// read. Never replay a write that is waiting only on local quota verification.
+	res, err := tx.ExecContext(ctx, `UPDATE image_tasks SET sent=1,last_reason=NULL,updated_at=?
+ WHERE id=? AND unreported_active_observed_at IS NULL`, time.Now().UnixMilli(), task.ID)
 	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrImageConflict
 	}
 	return tx.Commit()
 }
@@ -1856,11 +1891,23 @@ func (s *Store) settleImageTaskTx(ctx context.Context, tx *sql.Tx, task ImageTas
 	if next != nil {
 		nextAt = next.UnixMilli()
 	}
+	// Stop polling after a repeated observation on the same claimed operation.
+	// Keep the sent checkpoint, payload and unresolved result intact.
+	taskReason := reason
+	if state == "retry_wait" && task.Sent && task.Phase == "verify" && task.EnrollmentSource == ImageSourceDirect &&
+		!task.Permanent && reason == task.lastReason {
+		switch {
+		case reason == "removal_unconfirmed" && task.Reason == "operator_remove" && task.DesiredState == "removed" && !task.Automatic:
+			taskReason, nextAt = imageRemovalStopped, nil
+		case reason == "quota_unreported" && task.Reason == "enroll" && task.DesiredState == "active":
+			taskReason, nextAt = imageQuotaStopped, nil
+		}
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE image_tasks SET phase=CASE WHEN sent=1 AND phase='apply' THEN 'verify' ELSE phase END,
  state=?,last_reason=?,next_retry_at=?,updated_at=?,payload_cipher=CASE WHEN ? IN ('review_required','canceled') THEN NULL ELSE payload_cipher END
  WHERE id=? AND operation_id=? AND claim_generation=? AND state='running' AND phase=? AND EXISTS
  (SELECT 1 FROM image_bindings b WHERE b.id=image_tasks.binding_id AND b.managed_revision=image_tasks.managed_revision)`,
-		state, imageTaskReason(reason), nextAt, now, state, task.ID, task.OperationID, task.ClaimGeneration, task.Phase)
+		state, imageTaskReason(taskReason), nextAt, now, state, task.ID, task.OperationID, task.ClaimGeneration, task.Phase)
 	if err != nil {
 		return err
 	}
@@ -1869,6 +1916,11 @@ func (s *Store) settleImageTaskTx(ctx context.Context, tx *sql.Tx, task ImageTas
 			return err
 		}
 		return ErrImageStale
+	}
+	if taskReason != reason {
+		if err := closeImageVerification(ctx, tx, task.ID, now); err != nil {
+			return err
+		}
 	}
 	if state == "review_required" && task.Phase == "login" {
 		evidence, err := imageLoginEvidenceTx(ctx, tx, task)
@@ -2064,9 +2116,9 @@ func (s *Store) reconcileImageAccount(ctx context.Context, target string, row Im
 		switch {
 		case errors.Is(err, ErrImageInventoryProtocol):
 			markErr = markImageInventoryRowStale(ctx, tx, cfg, row.AccountID)
-		case guard != nil && ImageReconcileConflictReason(err) == "quota_unreported":
-			// The receipt was rejected before any installation writes. Keep
-			// only the diagnostic on the matching pending binding.
+		case ImageReconcileConflictReason(err) == "quota_unreported":
+			// Commit the exact delivery acknowledgement and pending diagnostic
+			// together. Neither confirms installation or a usable balance.
 			_, markErr = tx.ExecContext(ctx, `UPDATE image_bindings SET reason='quota_unreported',updated_at=?
  WHERE source_instance=? AND target_instance=? AND auth_account_id=? AND managed_revision=?
  AND state='validating' AND reason<>'quota_unreported'`, time.Now().UnixMilli(), cfg.Source, cfg.Target, row.AccountID, row.ActiveRevision)
@@ -2102,15 +2154,22 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 		return &imageReconcileError{ErrImageStale, "revision_regressed"}
 	}
 	var receiptID, receiptCreated int64
-	var receiptState, receiptResult string
+	var receiptState, receiptResult, receiptReason string
+	var firstActive sql.NullInt64
 	var breakerTrial bool
-	if err = tx.QueryRowContext(ctx, `SELECT id,created_at,breaker_trial,state,result_json FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id=?
+	if err = tx.QueryRowContext(ctx, `SELECT id,created_at,breaker_trial,state,result_json,reason,unreported_active_observed_at FROM image_tasks WHERE binding_id=? AND managed_revision=? AND operation_id=?
  AND desired_state=? AND permanent=? AND sent=1 AND phase IN ('apply','verify')`, b.ID, row.AcceptedRevision, row.OperationID,
-		row.DesiredState, row.Permanent).Scan(&receiptID, &receiptCreated, &breakerTrial, &receiptState, &receiptResult); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		row.DesiredState, row.Permanent).Scan(&receiptID, &receiptCreated, &breakerTrial, &receiptState, &receiptResult, &receiptReason, &firstActive); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if receiptID == 0 {
 		return &imageReconcileError{ErrImageConflict, "receipt_missing"}
+	}
+	pendingReceipt := receiptState == "queued" || receiptState == "running" || receiptState == "retry_wait"
+	// A pending write and a saved final result cannot both be authoritative.
+	// Do not let a no-op history update leave a contradictory task marked done.
+	if pendingReceipt && receiptResult != "{}" {
+		return &imageReconcileError{ErrImageConflict, "saved_receipt_mismatch"}
 	}
 	webUser := b.WebUserID
 	if row.WebUserID != nil {
@@ -2128,11 +2187,59 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 			quotaWait := row.State == "quota_wait"
 			authInvalid := row.State == "reauth_required" && row.WebUserID != nil && activeObservation && imageAuthInvalid(ob, *row.WebUserID)
 			storedReady := receiptState == "done" && row.State == "ready" && row.QuotaRemaining == nil
-			// A pending receipt has no prior installation to fall back on.
-			if b.EnrollmentSource == ImageSourceDirect && row.State == "ready" && row.QuotaMode == "unreported" &&
-				row.QuotaRemaining == nil && !b.TerminalBlocked && !b.Permanent && b.DesiredState == "active" &&
-				b.ManagedRevision == row.ActiveRevision && imageInstalledProfile(b, row) &&
-				(receiptState == "queued" || receiptState == "running" || receiptState == "retry_wait") {
+			currentEnrollment := b.EnrollmentSource == ImageSourceDirect && receiptReason == "enroll" && b.IntentReason == "enroll" &&
+				b.DesiredState == "active" && !b.Permanent && !row.Permanent && !b.TerminalBlocked &&
+				b.ManagedRevision == row.ActiveRevision && b.AcceptedRevision == row.AcceptedRevision &&
+				(b.ActiveRevision == 0 || b.ActiveRevision == row.ActiveRevision) && imageInstalledProfile(b, row)
+			unreported := row.State == "ready" && row.QuotaMode == "unreported" && row.QuotaRemaining == nil
+			if currentEnrollment && pendingReceipt && b.State == "validating" && unreported {
+				now := time.Now().UTC()
+				observedAt := now.Truncate(time.Millisecond)
+				if firstActive.Valid {
+					if firstActive.Int64 <= 0 {
+						return ErrImageInvalid
+					}
+					observedAt = time.UnixMilli(firstActive.Int64).UTC()
+				}
+				if err = recordImageLoginAcceptanceTx(ctx, tx, receiptID, observedAt); err != nil {
+					return err
+				}
+				if err = saveUnreportedImageActivationTx(ctx, tx, b, row, now.UnixMilli()); err != nil {
+					return err
+				}
+				return finishUnreportedImageEnrollmentTx(ctx, tx, receiptID, imageResult(row, "applied", imageTaskReason("quota_unreported"), observedAt), now.UnixMilli())
+			}
+			if currentEnrollment && receiptState == "done" && firstActive.Valid && (row.State == "ready" || quotaWait) {
+				var result imageOperationResult
+				if err := json.Unmarshal([]byte(receiptResult), &result); err != nil {
+					return err
+				}
+				if result.Outcome == "applied" {
+					if result.AcceptedRevision != row.AcceptedRevision || result.ActiveRevision != row.ActiveRevision ||
+						result.CredentialRevision <= 0 || result.CredentialRevision > row.CredentialRevision ||
+						result.ObservedAt == nil || result.ObservedAt.UnixMilli() != firstActive.Int64 || firstActive.Int64 <= 0 ||
+						!b.effectiveActiveRemote(cfg.Source, row.AccountID) || b.Remote.OperationID != row.OperationID {
+						return &imageReconcileError{ErrImageConflict, "saved_receipt_mismatch"}
+					}
+					return saveUnreportedImageActivationTx(ctx, tx, b, row, time.Now().UnixMilli())
+				}
+			}
+			if b.EnrollmentSource == ImageSourceDirect && unreported &&
+				!b.TerminalBlocked && !b.Permanent && b.DesiredState == "active" &&
+				b.ManagedRevision == row.ActiveRevision && imageInstalledProfile(b, row) && pendingReceipt {
+				// Preserve the observation on the exact operation even for older
+				// tasks without login progress. Do not manufacture a final result.
+				now := time.Now().UTC()
+				if _, err = tx.ExecContext(ctx, `UPDATE image_tasks SET unreported_active_observed_at=?
+ WHERE id=? AND unreported_active_observed_at IS NULL`, now.UnixMilli(), receiptID); err != nil {
+					return err
+				}
+				if err = recordImageLoginAcceptanceTx(ctx, tx, receiptID, now); err != nil {
+					return err
+				}
+				if err = saveImageVersionOnlyTx(ctx, tx, b, row); err != nil {
+					return err
+				}
 				return &imageReconcileError{ErrImageConflict, "quota_unreported"}
 			}
 			if b.EnrollmentSource != ImageSourceDirect || !quotaWait && !authInvalid && !storedReady || row.QuotaRemaining != nil && !row.quotaUnverified() ||
@@ -2252,6 +2359,11 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
  WHERE id=? AND state IN `+imageWorkStates, now, receiptID)
 			if err != nil {
 				return err
+			}
+			if operationResult.Outcome == "removed" && !permanent && b.EnrollmentSource == ImageSourceDirect && receiptReason == "operator_remove" {
+				if err = archiveReplacedImageRemovalsTx(ctx, tx, b.ID, row, time.UnixMilli(now).UTC()); err != nil {
+					return err
+				}
 			}
 			if state == "ready" || state == "quota_wait" {
 				if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET review_streak=0 WHERE id=?`, b.ID); err != nil {

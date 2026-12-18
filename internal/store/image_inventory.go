@@ -294,6 +294,32 @@ func imageProjectionTimeEqual(a, b *time.Time) bool {
 	return a == nil && b == nil || a != nil && b != nil && a.Equal(*b)
 }
 
+// Track the effect of an already accepted enrollment without promoting the
+// binding to ready or replacing an installed revision during reauthorization.
+func saveUnreportedImageActivationTx(ctx context.Context, tx *sql.Tx, b imageBinding, row ImageRemoteAccount, now int64) error {
+	old := b.Remote
+	if old.OperationID != "" && (old.OperationID != row.OperationID || old.SourceInstance != row.SourceInstance ||
+		old.AccountID != row.AccountID || old.AcceptedRevision != row.AcceptedRevision ||
+		old.WebUserID != nil && !sameImageIdentity(old.WebUserID, row.WebUserID)) {
+		return &imageReconcileError{ErrImageConflict, "cached_profile_mismatch"}
+	}
+	if row.RowRevision == nil {
+		row.mergeUsage(old)
+	}
+	row.ProjectionStale = true
+	row.QuotaRemaining, row.QuotaTotal, row.CycleSuccessRanges = nil, nil, nil
+	raw, err := json.Marshal(row)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE image_bindings SET remote_json=?,active_revision=?,credential_revision=?,
+ web_user_id=?,control_revision=control_revision+(state<>'quota_wait'),
+ updated_at=CASE WHEN state<>'quota_wait' OR reason<>'quota_unreported' THEN ? ELSE updated_at END,
+ state='quota_wait',reason='quota_unreported' WHERE id=?`,
+		string(raw), row.ActiveRevision, row.CredentialRevision, *row.WebUserID, now, b.ID)
+	return err
+}
+
 // A pending delivery can advance the observed version without replacing a
 // previously installed receipt that still proves the local binding.
 func saveImageVersionOnlyTx(ctx context.Context, tx *sql.Tx, b imageBinding, observed ImageRemoteAccount) error {
