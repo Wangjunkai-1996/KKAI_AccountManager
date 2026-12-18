@@ -16,14 +16,18 @@ import (
 type PlusBatchInput struct {
 	BatchID  string `json:"batch_id"`
 	PriceFen *int64 `json:"price_fen"`
+	Supplier string `json:"-"` // Validated delivery merchant for this purchase.
 }
 
 type PlusCost struct {
 	ID          int64    `json:"id"`
 	AccountID   int64    `json:"account_id"`
 	Email       string   `json:"email"`
+	Supplier    string   `json:"supplier"`
 	BatchID     string   `json:"batch_id"`
 	PriceFen    *int64   `json:"price_fen"`
+	RefundFen   int64    `json:"refund_fen"`
+	RefundedAt  int64    `json:"refunded_at"`
 	StartedAt   int64    `json:"started_at"`
 	EndedAt     int64    `json:"ended_at"`
 	Reason      string   `json:"reason"`
@@ -38,8 +42,9 @@ type PlusCost struct {
 }
 
 var (
-	plusBatchPattern   = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
-	ErrInvalidPlusCost = errors.New("无效的 Plus 账务参数")
+	plusBatchPattern        = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
+	ErrInvalidPlusCost      = errors.New("无效的 Plus 账务参数")
+	ErrPlusPriceBelowRefund = errors.New("整批单价不能低于本批已登记的最高退款金额")
 )
 
 func IsValidPlusBatch(input *PlusBatchInput) bool {
@@ -52,14 +57,44 @@ func (s *Store) SetPlusPrice(ctx context.Context, batchID string, priceFen int64
 		return ErrInvalidPlusCost
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE plus_batches SET price_fen=? WHERE id=?
-		AND EXISTS(SELECT 1 FROM plus_costs WHERE batch_id=plus_batches.id)`, priceFen, batchID)
+		AND EXISTS(SELECT 1 FROM plus_costs WHERE batch_id=plus_batches.id)
+		AND NOT EXISTS(SELECT 1 FROM plus_costs WHERE batch_id=plus_batches.id AND refund_fen>?)`, priceFen, batchID, priceFen)
 	if err != nil {
 		return err
 	}
 	if n, err := result.RowsAffected(); err != nil {
 		return err
 	} else if n == 0 {
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plus_costs WHERE batch_id=?)`, batchID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return ErrPlusPriceBelowRefund
+		}
 		return ErrAccountNotFound
+	}
+	return nil
+}
+
+// Set the total received for this purchase. Retrying the same amount leaves
+// the timestamp unchanged. Zero clears the refund.
+func (s *Store) SetPlusRefund(ctx context.Context, id, fen int64) error {
+	if id <= 0 || fen < 0 || fen > 99999999 {
+		return ErrInvalidPlusCost
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE plus_costs SET refund_fen=?,
+		refunded_at=CASE WHEN ?=0 THEN 0 WHEN refund_fen=? THEN refunded_at ELSE unixepoch() END
+		WHERE id=? AND ended_at>0 AND pending=0 AND excluded=0
+		AND EXISTS(SELECT 1 FROM plus_batches WHERE id=plus_costs.batch_id AND price_fen>0 AND price_fen>=?)`,
+		fen, fen, fen, id, fen)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrAccountBusy
 	}
 	return nil
 }
@@ -141,7 +176,7 @@ func (s *Store) ResolvePlusPurchase(ctx context.Context, id int64, purchased boo
 
 // A live binding must match the original operation and have a single owner.
 // Ended rows retain their snapshots even after local/remote cleanup.
-const plusCostSelect = `SELECT c.id,c.account_id,c.email,c.batch_id,b.price_fen,c.started_at,c.ended_at,c.reason,
+const plusCostSelect = `SELECT c.id,c.account_id,c.email,c.supplier,c.batch_id,b.price_fen,c.refund_fen,c.refunded_at,c.started_at,c.ended_at,c.reason,
 	c.usd,c.checked_at,c.settled,c.pending,COALESCE(i.sub2_account_id,0),
 	COALESCE(i.operation_id NOT LIKE 'linked-%' AND i.created_at>=c.started_at
 	AND NOT EXISTS(SELECT 1 FROM plus_costs prior WHERE prior.id<c.id AND prior.destination=i.destination_key AND prior.remote_id=i.sub2_account_id),0)
@@ -155,7 +190,8 @@ const plusCostSelect = `SELECT c.id,c.account_id,c.email,c.batch_id,b.price_fen,
 
 func scanPlusCost(record scanner, destination string) (PlusCost, error) {
 	var row PlusCost
-	err := record.Scan(&row.ID, &row.AccountID, &row.Email, &row.BatchID, &row.PriceFen, &row.StartedAt, &row.EndedAt, &row.Reason, &row.USD, &row.CheckedAt, &row.Settled, &row.Pending, &row.RemoteID, &row.Exclusive)
+	err := record.Scan(&row.ID, &row.AccountID, &row.Email, &row.Supplier, &row.BatchID, &row.PriceFen, &row.RefundFen, &row.RefundedAt,
+		&row.StartedAt, &row.EndedAt, &row.Reason, &row.USD, &row.CheckedAt, &row.Settled, &row.Pending, &row.RemoteID, &row.Exclusive)
 	if errors.Is(err, sql.ErrNoRows) {
 		return row, ErrAccountNotFound
 	}
@@ -274,10 +310,47 @@ END;`)
 	if err != nil {
 		return err
 	}
+	for _, column := range []struct{ name, ddl string }{
+		{"supplier", "ALTER TABLE plus_costs ADD COLUMN supplier TEXT NOT NULL DEFAULT ''"},
+		{"refund_fen", "ALTER TABLE plus_costs ADD COLUMN refund_fen INTEGER NOT NULL DEFAULT 0 CHECK(refund_fen BETWEEN 0 AND 99999999)"},
+		{"refunded_at", "ALTER TABLE plus_costs ADD COLUMN refunded_at INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var present bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('plus_costs') WHERE name=?)`, column.name).Scan(&present); err != nil {
+			return err
+		}
+		if !present {
+			if _, err := tx.ExecContext(ctx, column.ddl); err != nil {
+				return err
+			}
+		}
+	}
 	if err = backfillPlusTx(ctx, tx); err != nil {
 		return err
 	}
+	if err = migratePlusSuppliers(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// A batch can include several suppliers. Snapshot the original delivery for
+// each purchase, before its local account or delivery history is removed.
+func migratePlusSuppliers(ctx context.Context, tx *sql.Tx) error {
+	// Ignore old periods, conflicting names, incomplete or malformed receipts.
+	const snapshot = `UPDATE plus_costs SET supplier=COALESCE((
+	 SELECT min(name) FROM (
+	  SELECT CASE WHEN json_valid(d.options_json) THEN CASE WHEN json_type(d.options_json,'$.merchant')='text'
+	    THEN trim(json_extract(d.options_json,'$.merchant')) END END AS name
+	  FROM account_deliveries d WHERE d.account_id=plus_costs.account_id AND d.destination_key=plus_costs.destination
+	   AND d.import_operation_id=plus_costs.operation AND d.created_at>=plus_costs.started_at*1000
+	   AND (plus_costs.ended_at=0 OR d.created_at<(plus_costs.ended_at+1)*1000)
+	 ) HAVING count(DISTINCT name)=1 AND length(min(name)) BETWEEN 1 AND 32
+	),'') WHERE supplier='' AND operation<>'' AND excluded=0 AND blocked=0`
+	_, err := tx.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS plus_supplier_binding AFTER UPDATE OF operation ON plus_costs
+	 WHEN NEW.supplier='' AND NEW.operation<>'' BEGIN `+snapshot+` AND id=NEW.id; END;
+	 `+snapshot)
+	return err
 }
 
 // Price the initial inventory once, including retired accounts whose recorded
@@ -356,7 +429,7 @@ func stagePlusBatchTx(ctx context.Context, tx *sql.Tx, accountID, attemptID, now
 	} else if n != 1 {
 		return ErrAccountBusy
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO plus_costs(account_id,email,batch_id,started_at,pending,fresh) SELECT id,email,?,?,1,? FROM accounts WHERE id=?`, input.BatchID, now, fresh, accountID)
+	_, err = tx.ExecContext(ctx, `INSERT INTO plus_costs(account_id,email,batch_id,started_at,pending,fresh,supplier) SELECT id,email,?,?,1,?,? FROM accounts WHERE id=?`, input.BatchID, now, fresh, input.Supplier, accountID)
 	return err
 }
 

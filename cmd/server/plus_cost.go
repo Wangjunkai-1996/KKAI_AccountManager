@@ -59,11 +59,13 @@ func (s *sub2ImportService) markStalePlusCosts(rows []store.PlusCost, now time.T
 }
 
 func (s *sub2ImportService) updatePlusCosts(w http.ResponseWriter, r *http.Request) {
-	body, ok := confirmationBody(w, r, "action", "batch_id", "price_fen", "ids", "id", "reason", "purchased")
+	body, ok := confirmationBody(w, r, "action", "batch_id", "price_fen", "ids", "id", "reason", "purchased", "refund_fen")
 	if !ok {
 		return
 	}
-	invalid := func() { checkAPIError(w, 400, "invalid_request", "请核对操作、批次、单价和结束原因") }
+	invalid := func() {
+		checkAPIError(w, 400, "invalid_request", "请核对成本记录的操作、批次、金额和结束原因")
+	}
 	var action string
 	if len(body) != 3 || json.Unmarshal(body["action"], &action) != nil {
 		invalid()
@@ -106,11 +108,20 @@ func (s *sub2ImportService) updatePlusCosts(w http.ResponseWriter, r *http.Reque
 			batch.BatchID = "backfill-" + key
 			err = s.store.GroupPlusCosts(ctx, ids, batch.BatchID, *batch.PriceFen)
 		}
-	case "resolve", "end":
+	case "resolve", "end", "refund":
 		var id int64
 		if json.Unmarshal(body["id"], &id) != nil || id <= 0 {
 			invalid()
 			return
+		}
+		if action == "refund" {
+			var fen *int64
+			if json.Unmarshal(body["refund_fen"], &fen) != nil || fen == nil {
+				invalid()
+				return
+			}
+			err = s.store.SetPlusRefund(ctx, id, *fen)
+			break
 		}
 		if action == "resolve" {
 			var purchased *bool
@@ -145,6 +156,10 @@ func (s *sub2ImportService) updatePlusCosts(w http.ResponseWriter, r *http.Reque
 		respondJSON(w, map[string]bool{"success": true})
 	case errors.Is(err, store.ErrInvalidPlusCost):
 		invalid()
+	case errors.Is(err, store.ErrPlusPriceBelowRefund):
+		checkAPIError(w, 409, "price_below_refund", err.Error())
+	case action == "refund" && errors.Is(err, store.ErrAccountBusy):
+		checkAPIError(w, 409, "refund_conflict", "请刷新核对成本记录。仅已结束且已确认购入的付费账号可登记退款，退款金额不能超过购入价。")
 	case errors.Is(err, store.ErrAccountNotFound):
 		checkAPIError(w, 404, "not_found", "找不到该成本记录或批次")
 	case errors.Is(err, store.ErrAccountBusy):

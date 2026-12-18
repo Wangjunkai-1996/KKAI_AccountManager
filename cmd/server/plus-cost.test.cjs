@@ -164,3 +164,153 @@ test('a closed unknown purchase retains the reason and requires an explicit choi
     await $('plusEditForm').emit('submit');
     assert.deepEqual(posts, [{ action: 'resolve', id: 3, purchased: true }]);
 });
+
+test('supplier filter intersects batches, scopes and totals without changing the price edit scope', async () => {
+    const { $, records } = fixture();
+    records[0].supplier = '甲';
+    records[1].supplier = '乙';
+    records[2].supplier = ' 甲 ';
+    records.push({ ...records[0], id: 4, email: 'open@example.test', batch_id: 'batch-b', usd: 50, ended_at: 0, settled: false });
+    await $('openPlusCosts').emit('click');
+    $('plusSupplierRows').emit('click', { dataset: { supplier: 's:甲' } });
+    assert.equal($('plusSupplier').value, 's:甲');
+    assert.match($('plusTotals').innerHTML, /甲.*¥15\.00.*\$150\.00.*当前倍率 0\.1000/);
+    assert.doesNotMatch($('plusRows').innerHTML, /acct1@/);
+    assert.match($('plusCompareRows').innerHTML, /0\.1000/);
+    assert.doesNotMatch($('plusCompareRows').innerHTML, /0\.1200/);
+    $('plusScope').value = 'ended';
+    $('plusScope').emit('change');
+    assert.match($('plusTotals').innerHTML, /仅已结束.*¥10\.00.*\$100\.00.*最终倍率 0\.1000/);
+    assert.doesNotMatch($('plusRows').innerHTML, /open@example/);
+    $('plusCompareRows').emit('click', { dataset: { batch: 'batch-a' } });
+    await $('plusRefresh').emit('click');
+    assert.equal($('plusSupplier').value, 's:甲');
+    assert.match($('plusTotals').innerHTML, /甲.*已确认 Plus 2 个/s);
+    assert.match($('plusSupplierRows').innerHTML, /乙/);
+    $('plusEditBatch').emit('click');
+    assert.match($('plusEditHint').textContent, /整批 3 条/);
+});
+
+test('supplier grades use complete weighted totals, compare peers and ignore unassigned or incomplete groups', async () => {
+    const { $, records } = fixture();
+    const template = records[0];
+    records.length = 0;
+    const add = (supplier, usage, extra = {}) => usage.forEach(usd => {
+        records.push({ ...template, id: records.length + 1, account_id: records.length + 1, supplier, usd, ...extra });
+    });
+    add('甲', [500,0,0,0,0]);
+    add('乙', [50,50,50,50,50]);
+    add('丙', [25,25,25,25,25]);
+    add('小样本', [10000]);
+    add('', [1,1,1,1,1]);
+    add('<测试>', [1,1,1,1,1], { review: true });
+    add('待定价', [1,1,1,1,1], { price_fen: null });
+    add('无使用', [0,0,0,0,0]);
+    await $('openPlusCosts').emit('click');
+    assert.match($('plusRatingNote').textContent, /中位数 0\.1000/);
+    const html = $('plusSupplierRows').innerHTML;
+    assert.match(html, /甲[\s\S]*0\.0500[\s\S]*>A<[\s\S]*乙[\s\S]*>B<[\s\S]*丙[\s\S]*>C</);
+    for (const text of ['样本不足','不评级','待核对','待补价','无用量']) assert.ok(html.includes(text));
+    assert.doesNotMatch(html + $('plusSupplier').innerHTML, /<测试>/);
+    $('plusSupplier').value = 's:丙';
+    $('plusSupplier').emit('change');
+    assert.match($('plusRatingNote').textContent, /中位数 0\.1000/);
+    assert.match($('plusTotals').innerHTML, /0\.2000/);
+    records.splice(5);
+    await $('plusRefresh').emit('click');
+    assert.equal($('plusSupplier').value, '');
+    assert.match($('plusSupplierRows').innerHTML, /暂无对照/);
+});
+
+test('cost grade includes exact ten percent boundaries', async () => {
+    const { $, records } = fixture();
+    const first = records[0];
+    records.length = 0;
+    for (const price_fen of [450, 500, 550]) {
+        for (let i = 0; i < 5; i++) {
+            const id = records.length + 1;
+            records.push({ ...first, id, account_id: id, price_fen, batch_id: 'batch-' + price_fen, supplier: String(price_fen), usd: 50 });
+        }
+    }
+    await $('openPlusCosts').emit('click');
+    assert.match($('plusSupplierRows').innerHTML, /450.*>A<.*500.*>B<.*550.*>C</s);
+});
+
+test('refund totals, detail, sorting and filters retain original price and usage', async () => {
+    const { $, ui, records } = fixture();
+    Object.assign(records[0], { refund_fen: 225, refunded_at: 20 });
+    records[1].refund_fen = 500;
+    await $('openPlusCosts').emit('click');
+    assert.match($('plusTotals').innerHTML, /实际成本 ¥7\.75.*\$125\.00.*0\.0620.*购入总额 ¥15\.00 · 已退款 ¥7\.25（2 个）/s);
+    for (const id of ['plusCompareRows', 'plusSupplierRows']) {
+        assert.match($(id).innerHTML, /¥7\.75.*已退 ¥7\.25.*\$125\.00.*0\.0620/s);
+    }
+    await ui.showDetail('10', $('plusTitle'), new AbortController().signal);
+    assert.match($('plusTitle').innerHTML, /购入价 ¥5\.00.*已退款 ¥2\.25 · 实际成本 ¥2\.75 · 登记于 20.*倍率 0\.0275/s);
+    $('plusSort').value = 'asc';
+    $('plusSort').emit('change');
+    assert.match($('plusRows').innerHTML, /全额退款.*0\.0000.*部分退款.*0\.0275.*未使用/s);
+    for (const [value, expected] of [['full', [1]], ['partial', [0]], ['refunded', [1, 0]], ['unrefunded', [2]]]) {
+        $('plusReason').value = value;
+        $('plusReason').emit('change');
+        assert.deepEqual([...$('plusRows').innerHTML.matchAll(/acct(\d)@/g)].map(m => Number(m[1])), expected);
+        assert.match($('plusTotals').innerHTML, /0\.0620/);
+    }
+    $('plusRows').emit('click', { dataset: { batch: 'batch-a' } });
+    $('plusEditBatch').emit('click');
+    $('plusEditValue').value = '4.99';
+    await $('plusEditForm').emit('submit');
+    assert.match($('plusEditStatus').textContent, /不能低于/);
+});
+
+test('record, replace and clear the total refund only for eligible purchases', async () => {
+    const { $, records, posts } = fixture();
+    records[0].ended_at = 0;
+    records[1].pending = true;
+    records.push({ ...records[2], id: 4, price_fen: 0 }, { ...records[2], id: 5, price_fen: null });
+    await $('openPlusCosts').emit('click');
+    assert.deepEqual($('plusRows').innerHTML.match(/data-refund="\d+"/g), ['data-refund="3"']);
+    const open = () => $('plusRows').emit('click', { dataset: { refund: '3' } });
+    const input = $('plusEditValue'), submit = () => $('plusEditForm').emit('submit');
+    open();
+    assert.equal($('plusRefundClear').hidden, true);
+    for (const value of ['', '0', '-1', '1.234', '5.01']) {
+        input.value = value;
+        await submit();
+    }
+    assert.equal(posts.length, 0);
+    assert.match($('plusEditStatus').textContent, /不能超过/);
+    input.value = '2.33';
+    input.emit('input');
+    assert.match($('plusEditStatus').textContent, /¥2\.67/);
+    records[2].refund_fen = 233;
+    await submit();
+    open();
+    assert.equal(input.value, '2.33');
+    $('plusRefundFull').emit('click');
+    assert.equal(input.value, '5.00');
+    assert.match($('plusEditStatus').textContent, /¥0\.00/);
+    records[2].refund_fen = 500;
+    await submit();
+    open();
+    assert.equal($('plusRefundClear').hidden, false);
+    $('plusRefundClear').emit('click');
+    assert.match($('plusSave').textContent, /确认撤销/);
+    assert.match($('plusEditStatus').textContent, /¥5\.00/);
+    await submit();
+    assert.deepEqual(posts, [233, 500, 0].map(refund_fen => ({ action: 'refund', id: 3, refund_fen })));
+});
+
+test('supplier grades include refunds and handle a zero median', async () => {
+    const { $, records } = fixture();
+    const [base] = records;
+    records.length = 0;
+    for (const supplier of ['甲', '乙', '丙']) {
+        for (let i = 0; i < 5; i++) {
+            records.push({ ...base, id: records.length + 1, supplier, refund_fen: supplier === '丙' ? 100 : 500 });
+        }
+    }
+    await $('openPlusCosts').emit('click');
+    assert.match($('plusRatingNote').textContent, /中位数 0\.0000/);
+    assert.match($('plusSupplierRows').innerHTML, /0\.0000.*>B<.*0\.0000.*>B<.*丙.*0\.0400.*>C</s);
+});

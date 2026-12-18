@@ -276,3 +276,108 @@ func TestPlusFirstPlanRecheckPreservesPurchase(t *testing.T) {
 		t.Fatalf("confirmed unused purchase lost: %+v", row)
 	}
 }
+
+func TestPlusSupplierSnapshots(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	delivery := func(id, version int64, op, options string) {
+		t.Helper()
+		exec(`INSERT INTO account_deliveries(account_id,credential_version,destination_key,state,created_at,updated_at,options_json,import_operation_id)
+		 VALUES(?,?,'fixture','completed',unixepoch()*1000,unixepoch()*1000,?,?)`, id, version, options, op)
+	}
+	bind := func(id int64, op string) {
+		t.Helper()
+		task, _, err := s.CreateOrGetSub2Import(ctx, "fixture", id, op, op+"-key", []byte("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.UpdateSub2Import(ctx, task.ID, "imported", true, 100+id, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch := &PlusBatchInput{BatchID: "batch-mixed"}
+	a := plusObservation(t, s, "one@example.test", batch, "plus", nil)
+	b := plusObservation(t, s, "two@example.test", batch, "plus", nil)
+	c := plusObservation(t, s, "three@example.test", batch, "plus", nil)
+	delivery(a, 1, "original", `{"merchant":"  甲  "}`)
+	delivery(a, 2, "other", `{"merchant":"错配"}`)
+	bind(a, "original")
+	if got := plusRow(t, s, a); got.Supplier != "甲" {
+		t.Fatalf("binding did not capture supplier: %+v", got)
+	}
+	// Simulate an upgrade from the first ledger schema.
+	exec(`DROP TRIGGER plus_supplier_binding; ALTER TABLE plus_costs DROP COLUMN supplier`)
+	delivery(b, 3, "second", `{"merchant":"乙"}`)
+	bind(b, "second")
+	delivery(c, 4, "unreliable", `{"merchant":"甲"}`)
+	delivery(c, 5, "unreliable", `{"merchant":"乙"}`)
+	delivery(c, 6, "unreliable", "invalid")
+	bind(c, "unreliable")
+	if err := s.migratePlusCosts(); err != nil {
+		t.Fatal(err)
+	}
+	if plusRow(t, s, a).Supplier != "甲" || plusRow(t, s, b).Supplier != "乙" || plusRow(t, s, c).Supplier != "" {
+		t.Fatal("supplier migration mismatched original operations")
+	}
+	exec(`UPDATE account_deliveries SET options_json='{"merchant":"改名"}' WHERE account_id=?`, a)
+	if err := s.migratePlusCosts(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteAccountByID(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if got := plusRow(t, s, a); got.Supplier != "甲" || got.EndedAt == 0 {
+		t.Fatalf("historical supplier changed: %+v", got)
+	}
+}
+
+func TestPlusRefundMigrationAndNewPurchase(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := t.Context()
+	price := int64(549)
+	batch := &PlusBatchInput{BatchID: "priced", PriceFen: &price}
+	account := plusObservation(t, s, "again@example.test", batch, "plus", nil)
+	plusObservation(t, s, "again@example.test", nil, "free", nil)
+	if _, err := s.db.Exec(`ALTER TABLE plus_costs DROP COLUMN refund_fen; ALTER TABLE plus_costs DROP COLUMN refunded_at`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migratePlusCosts(); err != nil {
+		t.Fatal(err)
+	}
+	old := plusRow(t, s, account)
+	if old.RefundFen != 0 || old.RefundedAt != 0 || old.EndedAt == 0 || *old.PriceFen != price {
+		t.Fatalf("migrated purchase: %+v", old)
+	}
+	if err := s.SetPlusRefund(ctx, old.ID, price); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPlusPrice(ctx, batch.BatchID, 600); err != nil {
+		t.Fatal(err)
+	}
+	plusObservation(t, s, old.Email, batch, "plus", nil)
+	if err := s.migratePlusCosts(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.ListPlusCosts(ctx, "fixture")
+	if err != nil || len(rows) != 2 || rows[0].ID == old.ID || rows[0].RefundFen != 0 || rows[0].RefundedAt != 0 ||
+		rows[1].ID != old.ID || rows[1].RefundFen != price || rows[1].RefundedAt <= 0 || *rows[1].PriceFen != 600 ||
+		rows[1].Reason != old.Reason || rows[1].CheckedAt != old.CheckedAt {
+		t.Fatalf("refund moved or changed: %+v, %v", rows, err)
+	}
+	for _, b := range []*PlusBatchInput{{BatchID: "unknown"}, {BatchID: "free", PriceFen: new(int64)}} {
+		id := plusObservation(t, s, b.BatchID+"@example.test", b, "plus", nil)
+		row := plusRow(t, s, id)
+		if _, err := s.EndPlusCost(ctx, row.ID, "done"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetPlusRefund(ctx, row.ID, 1); !errors.Is(err, ErrAccountBusy) {
+			t.Fatalf("refund for %s: %v", b.BatchID, err)
+		}
+	}
+}

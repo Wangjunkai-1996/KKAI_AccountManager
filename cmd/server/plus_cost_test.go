@@ -15,6 +15,27 @@ import (
 
 const plusPath = "/api/plus-costs"
 
+func TestPlusCostSupplierFromPurchase(t *testing.T) {
+	history := newTestHistory(t)
+	previous := sub2Importer
+	sub2Importer = &sub2ImportService{store: history, baseURL: "http://unused.invalid", adminAPIKey: "fixture", destinationKey: "fixture"}
+	t.Cleanup(func() { sub2Importer = previous })
+	batch := &store.PlusBatchInput{BatchID: "batch-initial"}
+	options := store.DefaultDeliveryOptions()
+	options.Merchant, options.Deadline = "  来源甲  ", "2026-12-31"
+	req := LoginRequest{Email: "plus@example.test", Password: "fixture", PlusBatch: batch, AutoDeliver: true, DeliveryOptions: &options}
+	_, err := runWithHistory(t.Context(), req, func(context.Context) (*login.LoginResult, error) {
+		return &login.LoginResult{Email: req.Email, PlanType: "plus", AccessToken: "fixture-at", RefreshToken: "fixture-rt"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := history.ListPlusCosts(t.Context(), "fixture")
+	if err != nil || len(rows) != 1 || rows[0].Supplier != "来源甲" || batch.Supplier != "" {
+		t.Fatalf("wrong purchase supplier: %+v %v", rows, err)
+	}
+}
+
 func TestPlusCostAPI(t *testing.T) {
 	f := newConfirmationFixture(t)
 	service := &sub2ImportService{store: f.store, destinationKey: "private-fixture-destination"}
@@ -77,6 +98,27 @@ func TestPlusCostAPI(t *testing.T) {
 			t.Fatalf("missing closing record: %+v", row)
 		}
 	}
+	refund := func(id, fen int64, status int) {
+		t.Helper()
+		f.call(t, "POST", plusPath, fmt.Sprintf(`{"action":"refund","id":%d,"refund_fen":%d}`, id, fen), status)
+	}
+	refund(rows[1].ID, 100, 409)
+	refund(first.ID, 626, 409)
+	refund(first.ID, 225, 200)
+	refund(first.ID, 225, 200)
+	got := list(2)
+	if got[0].RefundFen != 225 || got[0].RefundedAt <= 0 || *got[0].PriceFen != 625 || got[1].RefundFen != 0 {
+		t.Fatalf("partial refund: %+v", got)
+	}
+	refund(first.ID, 625, 200)
+	f.call(t, "POST", plusPath, `{"action":"price","batch_id":"batch-one","price_fen":624}`, 409)
+	if row := list(2)[0]; row.RefundFen != 625 || *row.PriceFen != 625 || !row.Settled || row.USD == nil || *row.USD != 0 {
+		t.Fatalf("full refund: %+v", row)
+	}
+	refund(first.ID, 0, 200)
+	if row := list(2)[0]; row.RefundFen != 0 || row.RefundedAt != 0 || *row.PriceFen != 625 {
+		t.Fatalf("clear refund: %+v", row)
+	}
 	f.account(t, "unpriced@example.test", "plus")
 	f.account(t, "more@example.test", "plus")
 	var ids []int64
@@ -115,6 +157,11 @@ func TestPlusCostValidation(t *testing.T) {
 		`{"action":"price","batch_id":"batch-test","price_fen":1.2}`,
 		`{"action":"price","batch_id":"batch-test","price_fen":1,"price_fen":2}`,
 		`{"action":"group","ids":[1,1],"price_fen":10}`,
+		`{"action":"refund","id":1,"refund_fen":null}`,
+		`{"action":"refund","id":1,"refund_fen":-1}`,
+		`{"action":"refund","id":1,"refund_fen":1.5}`,
+		`{"action":"refund","id":1,"price_fen":1}`,
+		`{"action":"refund","id":1,"refund_fen":0,"refund_fen":1}`,
 		`{"action":"end","id":1,"reason":"  "}`,
 		`{"action":"end","id":1,"reason":"bad\ntext"}`,
 		`{"action":"end","id":1,"reason":"test","extra":1}`,
@@ -169,6 +216,7 @@ func TestPlusCostResolvePurchase(t *testing.T) {
 	resolve := func(index int, purchased bool, status int) {
 		f.call(t, "POST", plusPath, fmt.Sprintf(`{"action":"resolve","id":%d,"purchased":%t}`, before[index].ID, purchased), status)
 	}
+	f.call(t, "POST", plusPath, fmt.Sprintf(`{"action":"refund","id":%d,"refund_fen":100}`, before[0].ID), 409)
 	resolve(2, false, 409)
 	resolve(0, true, 200)
 	resolve(0, false, 409)

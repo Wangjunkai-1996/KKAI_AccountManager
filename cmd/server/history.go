@@ -485,10 +485,17 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 	}
 	persistCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	batch := req.PlusBatch
+	if batch != nil && req.AutoDeliver && req.DeliveryOptions != nil {
+		// Keep the purchase attribution even when the first attempt fails.
+		copy := *batch
+		copy.Supplier = options.Merchant
+		batch = &copy
+	}
 	_, attempt, err := loginHistory.BeginAttempt(persistCtx, store.Credentials{
 		Email: req.Email, Password: req.Password, TOTPSecret: req.TotpSecret, Proxy: req.Proxy,
 		ExistingAccountID: accountID, ExpectedBinding: req.expectedBinding, SingleAttempt: login.IsSingleAttempt(ctx),
-		PlusBatch: req.PlusBatch,
+		PlusBatch: batch,
 	})
 	if err != nil {
 		return nil, err
