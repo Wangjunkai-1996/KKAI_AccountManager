@@ -8,10 +8,10 @@ import (
 )
 
 type CredentialPatch struct {
-	Password, TOTPSecret, Proxy *string
-	ContinuationTarget          string
-	ExpectedImageOperationID    string
-	ExpectedImageRevision       *int64
+	Password, TOTPSecret, Proxy, EmailCodeURL *string
+	ContinuationTarget                        string
+	ExpectedImageOperationID                  string
+	ExpectedImageRevision                     *int64
 }
 
 type CredentialRepair struct {
@@ -102,7 +102,7 @@ func scanCredentialRepair(row scanner) (CredentialRepair, error) {
 // PatchAccountCredentials commits encrypted edits and the durable continuation
 // together. It never changes identity or stored OAuth credentials.
 func (s *Store) PatchAccountCredentials(ctx context.Context, id int64, patch CredentialPatch, autoContinue bool) (CredentialRepair, error) {
-	if patch.Password == nil && patch.TOTPSecret == nil && patch.Proxy == nil || patch.Password != nil && *patch.Password == "" {
+	if patch.Password == nil && patch.TOTPSecret == nil && patch.Proxy == nil && patch.EmailCodeURL == nil || patch.Password != nil && *patch.Password == "" {
 		return CredentialRepair{}, errors.New("credential changes are required")
 	}
 	lease, err := s.AcquireAccountRecovery(ctx, id)
@@ -190,12 +190,12 @@ func (s *Store) PatchAccountCredentials(ctx context.Context, id int64, patch Cre
 	if active {
 		return CredentialRepair{}, ErrAccountBusy
 	}
-	var stored [3][]byte
-	if err := tx.QueryRowContext(ctx, `SELECT password_cipher,totp_cipher,proxy_cipher FROM accounts WHERE id=?`, id).Scan(&stored[0], &stored[1], &stored[2]); err != nil {
+	var stored [4][]byte
+	if err := tx.QueryRowContext(ctx, `SELECT password_cipher,totp_cipher,proxy_cipher,email_code_url_cipher FROM accounts WHERE id=?`, id).Scan(&stored[0], &stored[1], &stored[2], &stored[3]); err != nil {
 		return CredentialRepair{}, err
 	}
 	var changed bool
-	for i, raw := range []*string{patch.Password, patch.TOTPSecret, patch.Proxy} {
+	for i, raw := range []*string{patch.Password, patch.TOTPSecret, patch.Proxy, patch.EmailCodeURL} {
 		if raw == nil {
 			continue
 		}
@@ -214,7 +214,7 @@ func (s *Store) PatchAccountCredentials(ctx context.Context, id int64, patch Cre
 	}
 	now := time.Now()
 	if changed {
-		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET login_credentials_revision=login_credentials_revision+1,password_cipher=COALESCE(?,X''),totp_cipher=?,proxy_cipher=?,updated_at=? WHERE id=?`, stored[0], stored[1], stored[2], now.Unix(), id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET login_credentials_revision=login_credentials_revision+1,password_cipher=COALESCE(?,X''),totp_cipher=?,proxy_cipher=?,email_code_url_cipher=?,updated_at=? WHERE id=?`, stored[0], stored[1], stored[2], stored[3], now.Unix(), id); err != nil {
 			return CredentialRepair{}, err
 		}
 		if err := invalidateImageCredentialsTx(ctx, tx, id); err != nil {

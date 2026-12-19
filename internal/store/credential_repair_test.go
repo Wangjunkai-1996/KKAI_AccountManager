@@ -16,30 +16,32 @@ func TestCredentialRepairPersistsEditsAndContinuationAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	account, err := s.UpsertCredentials(ctx, Credentials{Email: "edit@example.test", Password: "old-password", TOTPSecret: "OLDCODE", Proxy: "http://old-proxy.test:80"})
+	const originalMailbox = "https://api.icmail.pro/api/free/v4/getcode?id=original@example.test"
+	account, err := s.UpsertCredentials(ctx, Credentials{Email: "edit@example.test", Password: "old-password", TOTPSecret: "OLDCODE", Proxy: "http://old-proxy.test:80", EmailCodeURL: originalMailbox})
 	if err != nil {
 		t.Fatal(err)
 	}
 	password, empty := "  new-password  ", ""
+	mailbox := "https://api.icmail.pro/api/free/v4/getcode?id=replacement@example.test"
 	if _, err := s.db.Exec(`CREATE TRIGGER reject_repair BEFORE INSERT ON account_credential_repairs BEGIN SELECT RAISE(ABORT,'repair failed'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.PatchAccountCredentials(ctx, account.ID, CredentialPatch{Password: &password}, true); err == nil {
+	if _, err := s.PatchAccountCredentials(ctx, account.ID, CredentialPatch{Password: &password, EmailCodeURL: &mailbox}, true); err == nil {
 		t.Fatal("missing repair was silently dropped")
 	}
 	credentials, _ := s.GetCredentialsByID(ctx, account.ID)
-	if credentials.Password != "old-password" {
+	if credentials.Password != "old-password" || credentials.EmailCodeURL != originalMailbox {
 		t.Fatal("credential changed without durable intent")
 	}
 	if _, err := s.db.Exec(`DROP TRIGGER reject_repair`); err != nil {
 		t.Fatal(err)
 	}
-	repair, err := s.PatchAccountCredentials(ctx, account.ID, CredentialPatch{Password: &password, TOTPSecret: &empty}, true)
+	repair, err := s.PatchAccountCredentials(ctx, account.ID, CredentialPatch{Password: &password, TOTPSecret: &empty, EmailCodeURL: &mailbox}, true)
 	if err != nil || repair.State != "queued" {
 		t.Fatalf("save: %+v, %v", repair, err)
 	}
 	credentials, _ = s.GetCredentialsByID(ctx, account.ID)
-	if credentials.Password != password || credentials.TOTPSecret != "" || credentials.Proxy != "http://old-proxy.test:80" {
+	if credentials.Password != password || credentials.TOTPSecret != "" || credentials.Proxy != "http://old-proxy.test:80" || credentials.EmailCodeURL != mailbox {
 		t.Fatal("patch changed an omitted field, trimmed password, or failed explicit clear")
 	}
 	claimed, err := s.ClaimCredentialRepair(ctx, time.Now())
@@ -76,6 +78,17 @@ func TestCredentialRepairPersistsEditsAndContinuationAtomically(t *testing.T) {
 	current, _ := s.GetCredentialRepair(ctx, account.ID)
 	if current.State != "canceled" || current.LastError != "" {
 		t.Fatal("old worker overwrote latest edit")
+	}
+	credentials, err = s.GetCredentialsByID(ctx, account.ID)
+	if err != nil || credentials.EmailCodeURL != mailbox {
+		t.Fatal("omitted mailbox was lost after restart and patch")
+	}
+	if _, err := s.PatchAccountCredentials(ctx, account.ID, CredentialPatch{EmailCodeURL: &empty}, false); err != nil {
+		t.Fatal(err)
+	}
+	credentials, err = s.GetCredentialsByID(ctx, account.ID)
+	if err != nil || credentials.EmailCodeURL != "" || credentials.Password != password {
+		t.Fatal("explicit mailbox clear changed other credentials")
 	}
 }
 
@@ -255,8 +268,8 @@ func TestImageDirectCredentialRepairTargetsAndLateReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	password := "corrected-password"
-	patch := CredentialPatch{Password: &password, ContinuationTarget: "image", ExpectedImageOperationID: receipt.OperationID, ExpectedImageRevision: &receipt.ControlRevision}
+	mailbox := "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test"
+	patch := CredentialPatch{EmailCodeURL: &mailbox, ContinuationTarget: "image", ExpectedImageOperationID: receipt.OperationID, ExpectedImageRevision: &receipt.ControlRevision}
 	repair, err := s.PatchAccountCredentials(ctx, receipt.AccountID, patch, false)
 	if err != nil || repair.State != "image_queued" || repair.ImageTaskID == 0 || repair.ContinuationTarget != "image" {
 		t.Fatalf("repair did not enqueue image task: %+v %v", repair, err)
@@ -270,6 +283,9 @@ func TestImageDirectCredentialRepairTargetsAndLateReceipt(t *testing.T) {
 	login, err := s.ClaimImageTask(ctx, "login")
 	if err != nil || login == nil || login.ID != repair.ImageTaskID || login.SourceVersion != 0 || login.InputCredentialRevision != 2 {
 		t.Fatalf("wrong image task: %+v %v", login, err)
+	}
+	if credentials, err := s.GetCredentialsByID(ctx, receipt.AccountID); err != nil || credentials.EmailCodeURL != mailbox || credentials.Password != request.Password {
+		t.Fatal("mailbox-only image repair lost the saved credentials")
 	}
 	if err = s.MarkImageLoginStarted(ctx, *login); err != nil {
 		t.Fatal(err)
@@ -300,6 +316,7 @@ func TestImageDirectCredentialRepairTargetsAndLateReceipt(t *testing.T) {
 	}
 	previous := imageSupplyBindingRow(t, s, ctx, receipt.AccountID).ImageSupply.Revision
 	newPassword := "second-corrected-password"
+	patch.EmailCodeURL = nil
 	patch.Password, patch.ExpectedImageOperationID, patch.ExpectedImageRevision = &newPassword, login.OperationID, &previous
 	repair, err = s.PatchAccountCredentials(ctx, receipt.AccountID, patch, false)
 	if err != nil || repair.ImageTaskID == login.ID {

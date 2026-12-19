@@ -42,8 +42,10 @@ func handleHistoryCredentials(w http.ResponseWriter, r *http.Request) {
 		Password                 *string         `json:"password"`
 		TOTPSecret               *string         `json:"totp_secret"`
 		Proxy                    *string         `json:"proxy"`
+		EmailCodeURL             *string         `json:"email_code_url"`
 		ClearTOTP                bool            `json:"clear_totp"`
 		ClearProxy               bool            `json:"clear_proxy"`
+		ClearEmailCodeURL        bool            `json:"clear_email_code_url"`
 		AutoContinue             *bool           `json:"auto_continue"`
 		ContinuationTarget       json.RawMessage `json:"continuation_target"`
 		ExpectedImageOperationID json.RawMessage `json:"expected_image_operation_id"`
@@ -52,7 +54,7 @@ func handleHistoryCredentials(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF || req.ClearTOTP && req.TOTPSecret != nil || req.ClearProxy && req.Proxy != nil {
+	if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF || req.ClearTOTP && req.TOTPSecret != nil || req.ClearProxy && req.Proxy != nil || req.ClearEmailCodeURL && req.EmailCodeURL != nil {
 		respondJSONStatus(w, 400, LoginResponse{Message: "资料格式无效，清除和设置同一字段不能同时提交"})
 		return
 	}
@@ -74,19 +76,29 @@ func handleHistoryCredentials(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	emptyTOTP, emptyProxy := "", ""
+	if req.EmailCodeURL != nil {
+		*req.EmailCodeURL, err = login.NormalizeEmailCodeURL(*req.EmailCodeURL)
+		if err != nil || *req.EmailCodeURL == "" {
+			respondJSONStatus(w, 400, LoginResponse{Message: "邮箱验证码接口格式无效；如需清除请勾选清除"})
+			return
+		}
+	}
+	emptyTOTP, emptyProxy, emptyEmailCodeURL := "", "", ""
 	if req.ClearTOTP {
 		req.TOTPSecret = &emptyTOTP
 	}
 	if req.ClearProxy {
 		req.Proxy = &emptyProxy
 	}
-	if req.Password == nil && req.TOTPSecret == nil && req.Proxy == nil {
+	if req.ClearEmailCodeURL {
+		req.EmailCodeURL = &emptyEmailCodeURL
+	}
+	if req.Password == nil && req.TOTPSecret == nil && req.Proxy == nil && req.EmailCodeURL == nil {
 		respondJSONStatus(w, 400, LoginResponse{Message: "请填写需要修改的资料"})
 		return
 	}
 	autoContinue := req.AutoContinue == nil || *req.AutoContinue
-	patch := store.CredentialPatch{Password: req.Password, TOTPSecret: req.TOTPSecret, Proxy: req.Proxy}
+	patch := store.CredentialPatch{Password: req.Password, TOTPSecret: req.TOTPSecret, Proxy: req.Proxy, EmailCodeURL: req.EmailCodeURL}
 	target := "none"
 	if autoContinue {
 		target = "sub2"

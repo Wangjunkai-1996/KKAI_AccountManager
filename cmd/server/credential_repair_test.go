@@ -116,29 +116,45 @@ func TestHistoryCredentialPatchValidationAndSecrets(t *testing.T) {
 	oldHistory, oldRecovery := loginHistory, accountRecoveryService
 	loginHistory, accountRecoveryService = f.store, f.service
 	t.Cleanup(func() { loginHistory, accountRecoveryService = oldHistory, oldRecovery })
-	for _, body := range []string{`{}`, `{"password":""}`, `{"email":"other@example.test","password":"valid-password"}`, `{"totp_secret":"","clear_totp":true}`, `{"proxy":"ftp://unsafe"}`} {
+	const mailbox = "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test"
+	patch := func(body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPatch, "/api/history/1/credentials", strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		handleHistoryDelete()(w, r)
+		if strings.Contains(w.Body.String(), mailbox) {
+			t.Fatal("response exposes mailbox credential")
+		}
+		return w
+	}
+	for _, body := range []string{`{}`, `{"password":""}`, `{"email":"other@example.test","password":"valid-password"}`, `{"totp_secret":"","clear_totp":true}`, `{"proxy":"ftp://unsafe"}`,
+		`{"email_code_url":""}`, `{"email_code_url":"https://untrusted.example.test/api/free/v4/getcode?id=fixture"}`,
+		`{"email_code_url":"https://api.icmail.pro/api/free/v4/getcode"}`, `{"email_code_url":"` + mailbox + `","clear_email_code_url":true}`} {
+		w := patch(body)
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("invalid edit accepted: %s => %d", body, w.Code)
 		}
 	}
-	r := httptest.NewRequest(http.MethodPatch, "/api/history/1/credentials", strings.NewReader(`{"password":" secret-password ","clear_totp":true,"proxy":"direct"}`))
-	r.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	handleHistoryDelete()(w, r)
+	if w := patch(`{"email_code_url":"  ` + mailbox + `  ","continuation_target":"none"}`); w.Code != http.StatusOK {
+		t.Fatalf("mailbox-only update failed: %d %s", w.Code, w.Body)
+	}
+	w := patch(`{"password":" secret-password ","clear_totp":true,"proxy":"direct"}`)
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "secret-password") || !strings.Contains(w.Body.String(), `"queued"`) {
 		t.Fatalf("safe patch response: %d %s", w.Code, w.Body.String())
 	}
 	credentials, _ := f.store.GetCredentialsByID(context.Background(), f.account.ID)
-	if credentials.Password != " secret-password " || credentials.TOTPSecret != "" || credentials.Proxy != "direct" {
+	if credentials.Password != " secret-password " || credentials.TOTPSecret != "" || credentials.Proxy != "direct" || credentials.EmailCodeURL != mailbox {
 		t.Fatal("patch changed password whitespace or failed explicit clear")
 	}
 	check, _ := f.store.ClaimCredentialRepair(context.Background(), time.Now())
 	if check == nil {
 		t.Fatal("request returned without durable continuation")
+	}
+	if w := patch(`{"clear_email_code_url":true,"continuation_target":"none"}`); w.Code != http.StatusOK {
+		t.Fatalf("mailbox-only clear failed: %d %s", w.Code, w.Body)
+	}
+	if credentials, err := f.store.GetCredentialsByID(context.Background(), f.account.ID); err != nil || credentials.EmailCodeURL != "" || credentials.Password != " secret-password " {
+		t.Fatal("mailbox clear changed other credentials")
 	}
 }
 
@@ -154,6 +170,7 @@ func TestImageDirectCredentialPatchUsesOnlySelectedService(t *testing.T) {
 	}
 	const originalPassword = "original-test-password"
 	const newPassword = "corrected-test-password"
+	const mailbox = "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test"
 	receipt, _, err := history.SubmitImageLoginRequest(ctx, store.ImageLoginRequest{RequestKey: "image-login-0f0b9862-e5d6-4eca-ae8c-af5f9d700ab5", Email: "repair@example.test", Password: originalPassword})
 	if err != nil {
 		t.Fatal(err)
@@ -170,13 +187,13 @@ func TestImageDirectCredentialPatchUsesOnlySelectedService(t *testing.T) {
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		handleHistoryDelete()(w, r)
-		if strings.Contains(w.Body.String(), newPassword) {
-			t.Fatal("response contains submitted password")
+		if strings.Contains(w.Body.String(), newPassword) || strings.Contains(w.Body.String(), mailbox) {
+			t.Fatal("response contains submitted credential")
 		}
 		return w
 	}
 	loginFields := `"expected_image_operation_id":"` + receipt.OperationID + `","expected_image_revision":` + strconv.FormatInt(receipt.ControlRevision, 10)
-	imagePatch := `{"password":"` + newPassword + `","continuation_target":"image",` + loginFields + `}`
+	imagePatch := `{"email_code_url":"` + mailbox + `","continuation_target":"image",` + loginFields + `}`
 	if w := patch(imagePatch); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing image service: %d %s", w.Code, w.Body)
 	}
@@ -193,6 +210,9 @@ func TestImageDirectCredentialPatchUsesOnlySelectedService(t *testing.T) {
 	}
 	if w := patch(imagePatch); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"image_queued"`) {
 		t.Fatalf("missing Sub2 blocked image repair: %d %s", w.Code, w.Body)
+	}
+	if credentials, err := history.GetCredentialsByID(ctx, receipt.AccountID); err != nil || credentials.EmailCodeURL != mailbox || credentials.Password != originalPassword {
+		t.Fatal("mailbox image repair did not preserve credentials")
 	}
 	if w := patch(imagePatch); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"version_changed"`) {
 		t.Fatalf("stale image repair was not fenced: %d %s", w.Code, w.Body)

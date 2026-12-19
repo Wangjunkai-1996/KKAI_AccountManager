@@ -957,6 +957,7 @@
         .account-form-dialog .form-status.error { color: var(--error); }
         .account-form-dialog input[type="password"], .account-form-dialog input[type="text"] { width: 100%; }
         .account-form-dialog .input-group > .history-setting-toggle { margin-top: .6rem; }
+        #credentialsDialog .hint, #credentialsDialog input::placeholder { color: var(--text-secondary); }
         .history-attention-actions { display: flex; gap: .5rem; flex-wrap: wrap; flex-shrink: 0; }
 
         .history-detail-header {
@@ -2921,9 +2922,10 @@
         <h3 id="credentialsTitle">更新登录资料</h3>
         <p class="hint" id="credentialsAccount"></p>
         <form id="credentialsForm" autocomplete="off">
-            <p class="hint">只填写需要更新的内容，留空保留原资料；已保存的密码和 TOTP 不会显示在这里。</p>
+            <p class="hint">只填写需要更新的内容，留空保留原资料；已保存的密码、TOTP 和邮箱链接不会显示在这里。</p>
             <div class="input-group"><label for="credentialsPassword">新密码</label><input id="credentialsPassword" type="password" autocomplete="new-password" placeholder="留空保留原密码"></div>
             <div class="input-group"><label for="credentialsTotp">TOTP 密钥</label><input id="credentialsTotp" type="password" autocomplete="new-password" placeholder="留空保留原密钥"><label class="history-setting-toggle"><input id="credentialsClearTotp" type="checkbox"><span>明确移除已保存的 TOTP</span></label></div>
+            <div class="input-group"><label for="credentialsEmailCodeURL">邮箱验证码链接</label><input id="credentialsEmailCodeURL" type="password" autocomplete="new-password" placeholder="留空保留原链接"><label class="history-setting-toggle"><input id="credentialsClearEmailCodeURL" type="checkbox"><span>明确移除已保存的邮箱链接</span></label></div>
             <p class="hint" id="credentialsContinuation"></p>
             <p class="form-status" id="credentialsStatus" role="status" aria-live="polite"></p>
             <div class="action-confirm-buttons"><button class="btn-secondary" id="credentialsCancel" type="button">取消</button><button class="btn-secondary" id="credentialsSave" type="submit">保存资料</button></div>

@@ -125,6 +125,8 @@ const credentialsForm = document.getElementById('credentialsForm');
 const credentialsPassword = document.getElementById('credentialsPassword');
 const credentialsTotp = document.getElementById('credentialsTotp');
 const credentialsClearTotp = document.getElementById('credentialsClearTotp');
+const credentialsEmailCodeURL = document.getElementById('credentialsEmailCodeURL');
+const credentialsClearEmailCodeURL = document.getElementById('credentialsClearEmailCodeURL');
 const credentialsStatus = document.getElementById('credentialsStatus');
 const credentialsSave = document.getElementById('credentialsSave');
 const exportBtn = document.getElementById('exportBtn');
@@ -354,6 +356,10 @@ accountsInput.addEventListener('input', () => {
     renderAccountPreflight();
 });
 
+function normalizeEmailCodeInput(raw) {
+    return raw.trim().replace(/^https\\:\/\//, 'https://');
+}
+
 function analyzeAccountInput(raw) {
     const report = { totalLines: 0, ignored: 0, errors: [], duplicates: [], accounts: [] };
     const seenEmails = new Set();
@@ -391,7 +397,7 @@ function analyzeAccountInput(raw) {
             email,
             password: parts[1].trim(),
             totp_secret: parts[2].trim(),
-            email_code_url: parts.length === 4 ? parts[3].trim().replace(/^https\\:\/\//, 'https://') : '',
+            email_code_url: parts.length === 4 ? normalizeEmailCodeInput(parts[3]) : '',
             lineNumber
         });
     });
@@ -873,7 +879,7 @@ async function loadHistorySnapshot() {
         const detailAccount = historyAccounts.find(account => account.id === historyDetailID);
         if (historyDetailID && (!detailAccount || terminalHistoryAccount(detailAccount) && historyDetailBody.querySelector('[data-history-credential-action]'))) closeHistoryDetails();
         if (credentialsAccountID && !credentialsContinuation && !canReloginHistory(historyAccounts.find(account => account.id === credentialsAccountID))) {
-            credentialsPassword.value = credentialsTotp.value = '';
+            credentialsPassword.value = credentialsTotp.value = credentialsEmailCodeURL.value = '';
             closeCredentialsEditor();
         }
         historyRecentCosts.forEach((_, id) => {
@@ -1439,9 +1445,11 @@ function openCredentialsEditor(id, trigger = document.activeElement, localAccoun
     document.getElementById('credentialsContinuation').textContent = {sub2: '保存后继续处理 Sub2', image: '保存后继续生图；后台会登记续跑任务', none: '仅保存资料，之后从原入口重新提交'}[target];
     credentialsSave.textContent = target === 'image' ? '保存并继续生图' : '保存资料';
     credentialsTrigger = trigger;
-    credentialsPassword.value = credentialsTotp.value = '';
+    credentialsPassword.value = credentialsTotp.value = credentialsEmailCodeURL.value = '';
     credentialsClearTotp.checked = false;
     credentialsTotp.disabled = false;
+    credentialsClearEmailCodeURL.checked = false;
+    credentialsEmailCodeURL.disabled = false;
     credentialsStatus.textContent = '';
     credentialsStatus.classList.remove('error');
     document.getElementById('credentialsAccount').textContent = account.email ? historyAccountName(account) : `账号 #${id}`;
@@ -1456,13 +1464,15 @@ function closeCredentialsEditor() {
     credentialsContinuation = null;
     document.getElementById('credentialsContinuation').textContent = '';
     credentialsSave.textContent = '保存资料';
-    credentialsPassword.value = credentialsTotp.value = '';
+    credentialsPassword.value = credentialsTotp.value = credentialsEmailCodeURL.value = '';
     if (credentialsDialog.open) credentialsDialog.close();
     if (credentialsTrigger?.isConnected !== false && !credentialsTrigger?.disabled && !credentialsTrigger?.closest?.('[hidden]')) credentialsTrigger?.focus({ preventScroll: true });
     credentialsTrigger = null;
 }
 
 credentialsClearTotp.addEventListener('change', () => { credentialsTotp.disabled = credentialsClearTotp.checked; });
+credentialsClearEmailCodeURL.addEventListener('change', () => { credentialsEmailCodeURL.disabled = credentialsClearEmailCodeURL.checked; });
+document.addEventListener('auth-admin-session-expired', () => { credentialsPassword.value = credentialsTotp.value = credentialsEmailCodeURL.value = ''; });
 document.getElementById('credentialsCancel').addEventListener('click', closeCredentialsEditor);
 credentialsDialog.addEventListener('cancel', event => { event.preventDefault(); closeCredentialsEditor(); });
 credentialsDialog.addEventListener('close', () => { if (!credentialsDialog.open) closeCredentialsEditor(); });
@@ -1479,6 +1489,8 @@ credentialsForm.addEventListener('submit', async event => {
     if (credentialsPassword.value) changes.password = credentialsPassword.value;
     if (credentialsClearTotp.checked) changes.clear_totp = true;
     else if (credentialsTotp.value.trim()) changes.totp_secret = credentialsTotp.value.trim();
+    if (credentialsClearEmailCodeURL.checked) changes.clear_email_code_url = true;
+    else if (credentialsEmailCodeURL.value.trim()) changes.email_code_url = normalizeEmailCodeInput(credentialsEmailCodeURL.value);
     if (!Object.keys(changes).length) {
         credentialsStatus.textContent = '请填写需要更新的资料，或明确选择要清除的项目。';
         credentialsStatus.classList.add('error');

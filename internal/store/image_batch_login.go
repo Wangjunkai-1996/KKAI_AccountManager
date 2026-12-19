@@ -634,11 +634,19 @@ func (s *Store) submitImageLoginRequest(ctx context.Context, req ImageLoginReque
 			if err != nil {
 				return out, false, false, err
 			}
-			if saved.Password != req.Password || req.TOTPSecret != "" && saved.TOTPSecret != req.TOTPSecret || req.EmailCodeURL != "" && saved.EmailCodeURL != req.EmailCodeURL {
+			mailboxConflict := req.EmailCodeURL != "" && saved.EmailCodeURL != "" && saved.EmailCodeURL != req.EmailCodeURL
+			if saved.Password != req.Password || req.TOTPSecret != "" && saved.TOTPSecret != req.TOTPSecret || mailboxConflict {
 				return out, false, false, ErrImageCredentialsReview
 			}
 			if a.Status == "running" {
 				return out, false, false, ErrAccountBusy
+			}
+			// A legacy account may have been saved before the mailbox field existed.
+			if saved.EmailCodeURL == "" && req.EmailCodeURL != "" {
+				saved.EmailCodeURL = req.EmailCodeURL
+				if err = s.saveLoginCredentialsTx(ctx, tx, saved.Credentials); err != nil {
+					return out, false, false, err
+				}
 			}
 		} else {
 			if err = s.saveLoginCredentialsTx(ctx, tx, Credentials{Email: req.Email, Password: req.Password, TOTPSecret: req.TOTPSecret, EmailCodeURL: req.EmailCodeURL}); err != nil {

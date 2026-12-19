@@ -612,6 +612,90 @@ func TestImageBatchLoginCredentialConflict(t *testing.T) {
 	}
 }
 
+func TestImageBatchLoginLegacyMailboxAdmission(t *testing.T) {
+	const mailbox = "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test"
+	const otherMailbox = "https://api.icmail.pro/api/free/v4/getcode?id=other@example.test"
+	for _, tc := range []struct {
+		name, saved, submitted, password, totp string
+		conflict                               bool
+		wantRevision                           int64
+	}{
+		{name: "fill missing", submitted: mailbox, wantRevision: 2},
+		{name: "matching", saved: mailbox, submitted: mailbox, wantRevision: 1},
+		{name: "omitted", saved: mailbox, wantRevision: 1},
+		{name: "different link", saved: mailbox, submitted: otherMailbox, conflict: true},
+		{name: "wrong password", submitted: mailbox, password: "wrong-password", conflict: true},
+		{name: "wrong totp", submitted: mailbox, totp: "KRSXG5DSNFXGOIDB", conflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx, _ := directImageStore(t)
+			req := directImageRequest(1)
+			original := Credentials{Email: req.Email, Password: req.Password, TOTPSecret: "JBSWY3DPEHPK3PXP", Proxy: "direct", EmailCodeURL: tc.saved}
+			a, err := s.UpsertCredentials(ctx, original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.EmailCodeURL, req.TOTPSecret = tc.submitted, tc.totp
+			if tc.password != "" {
+				req.Password = tc.password
+			}
+			r, _, err := s.SubmitImageLoginRequest(ctx, req)
+			wantMailbox := tc.saved
+			if tc.conflict {
+				if !errors.Is(err, ErrImageCredentialsReview) {
+					t.Fatalf("expected credential review, got %v", err)
+				}
+				if task, err := s.ClaimImageTask(ctx, "login"); err != nil || task != nil {
+					t.Fatal("rejected admission created login work")
+				}
+			} else {
+				if err != nil || r.Disposition != "accepted" || r.AccountID != a.ID {
+					t.Fatalf("admission: %+v %v", r, err)
+				}
+				if tc.submitted != "" {
+					wantMailbox = tc.submitted
+				}
+				if again, replayed, err := s.SubmitImageLoginRequest(ctx, req); err != nil || !replayed || again.OperationID != r.OperationID {
+					t.Fatalf("replay: %+v %v %v", again, replayed, err)
+				}
+				if task := directImageClaim(t, s, ctx, "login"); task.InputCredentialRevision != tc.wantRevision {
+					t.Fatalf("task input revision = %d, want %d", task.InputCredentialRevision, tc.wantRevision)
+				}
+			}
+			got, err := s.GetCredentialsByID(ctx, a.ID)
+			if err != nil || got.EmailCodeURL != wantMailbox || got.Password != original.Password || got.TOTPSecret != original.TOTPSecret || got.Proxy != original.Proxy {
+				t.Fatal("admission corrupted stored credentials")
+			}
+		})
+	}
+}
+
+func TestImageBatchLoginLegacyMailboxRollback(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	req := directImageRequest(1)
+	a, err := s.UpsertCredentials(ctx, Credentials{Email: req.Email, Password: req.Password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.EmailCodeURL = "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test"
+	if _, err := s.db.Exec(`CREATE TRIGGER reject_image_admission BEFORE INSERT ON image_tasks BEGIN SELECT RAISE(ABORT,'admission failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.SubmitImageLoginRequest(ctx, req); err == nil {
+		t.Fatal("admission unexpectedly succeeded")
+	}
+	if got, err := s.GetCredentialsByID(ctx, a.ID); err != nil || got.EmailCodeURL != "" {
+		t.Fatal("failed admission committed a mailbox")
+	}
+	if _, err := s.db.Exec(`DROP TRIGGER reject_image_admission`); err != nil {
+		t.Fatal(err)
+	}
+	admitDirectImage(t, s, ctx, req)
+	if task := directImageClaim(t, s, ctx, "login"); task.InputCredentialRevision != 2 {
+		t.Fatal("failed admission advanced the stored revision")
+	}
+}
+
 func TestImageDirectInputRevisionAndOrdinaryObservation(t *testing.T) {
 	s, ctx, _ := directImageStore(t)
 	req := directImageRequest(1)
