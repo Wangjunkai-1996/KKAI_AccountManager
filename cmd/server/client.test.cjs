@@ -159,7 +159,7 @@ const context = vm.createContext({ document, window, location, console, Event, C
             const payload = { type: 'result', success: succeeded, message: succeeded ? '登录成功' : 'temporary login failure', data: succeeded ? { Email: input.email, account_id: id, delivery: input.auto_deliver ? { id: deliveryID, account_id: id, state: 'queued' } : null } : null };
             return { ok: true, headers: new Map([['content-type', 'text/event-stream']]), body: new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`)); controller.close(); } }) };
         }
-        if (url === '/api/history') {
+        if (url === '/api/history' || url === '/api/history?view=local') {
             if (historyGate) { const gate = historyGate; historyGate = null; await gate.promise; }
             if (historyFailure) return response({ message: 'fixture refresh unavailable' }, 503);
             if (historyReply) return historyReply;
@@ -274,7 +274,18 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal(el('refreshHistoryBtn').disabled, false);
     assert.equal(historyEvents.includes('auth-history-changed'), false);
     historyFailure = false;
+    historyReply = { ok: true, json: async () => { throw Object.assign(new Error(), { name: 'TimeoutError' }); } };
     await click('refreshHistoryBtn');
+    assert.match(el('historyGrid').innerHTML, /读取账号超时/);
+    assert.doesNotMatch(el('historyGrid').innerHTML, /格式无效/);
+    historyReply = null;
+    const firstRetry = gate();
+    historyGate = firstRetry;
+    const retrying = click('refreshHistoryBtn');
+    assert.match(el('historyGrid').innerHTML, /history-skeleton/);
+    assert.doesNotMatch(el('historyGrid').innerHTML, /超时|格式无效|暂无账号/);
+    firstRetry.release();
+    await retrying;
     assert.equal(el('panel-login').hidden, false);
     assert.equal(el('panel-checks').hidden, true);
     assert.match(indexHTML, /id="tab-checks"[^>]*hidden/, 'account checks tab is hidden');
@@ -757,11 +768,11 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     let releasePoll;
     historyGate = { promise: new Promise(resolve => { releasePoll = resolve; }) };
     run('historyRefreshAt = 0');
-    const beforePoll = requests.filter(item => item.url === '/api/history').length;
+    const beforePoll = requests.filter(item => item.url === '/api/history?view=local').length;
     const firstPoll = run('pollHistory()');
     await flush();
     await run('pollHistory()');
-    assert.equal(requests.filter(item => item.url === '/api/history').length, beforePoll + 1, 'poll ticks never overlap');
+    assert.equal(requests.filter(item => item.url === '/api/history?view=local').length, beforePoll + 1, 'poll ticks never overlap');
     releasePoll(); await firstPoll;
     await click('tab-login');
     assert.equal(el('historyActionBar').hidden, true, 'history actions must not appear in login');
@@ -1267,6 +1278,18 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     manualStream.enqueue(new TextEncoder().encode('data: {"type":"result","success":true}\n\n'));
     manualStream.close();
     assert.equal((await awaitingCode).success, true, 'the existing request reaches its result');
+    const unfinishedCode = run('loginAccount(manualAccount, "", new AbortController().signal)');
+    const interruptedCode = assert.rejects(unfinishedCode, /实时进度连接意外中断/);
+    await flush();
+    run('updateStatusRow(manualAccount, statusState)');
+    assert.equal(emailForm.hidden, false, 'the second stream is waiting for a code');
+    codeInput.value = '654321';
+    manualStream.close();
+    await interruptedCode;
+    run('updateStatusRow(manualAccount, statusState)');
+    assert.equal(context.manualAccount.manualEmailChallenge, undefined, 'an interrupted stream clears its challenge');
+    assert.equal(emailForm.hidden, true, 'an interrupted stream hides the row input');
+    assert.equal(codeInput.value, '', 'an interrupted stream clears the unsent code');
     context.fetch = beforeManualFetch;
     const retryAt = new Date(Date.now() + 60000).toISOString();
     deliveries = { 9001: { id: 91, account_id: 9001, state: 'retry_wait', retry_action: 'resume', next_retry_at: retryAt, last_error: '网络超时' },
@@ -1299,7 +1322,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     let deliverySnapshotRequests = 0;
     context.fetch = async (url, options) => {
         const reply = await normalFetchBeforeDeliveryRace(url, options);
-        if (url === '/api/history') {
+        if (url === '/api/history?view=local') {
             deliverySnapshotRequests++;
             const snapshot = await reply.json();
             if (!heldDeliverySnapshot) {
@@ -2244,11 +2267,11 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
         if (url === '/api/sub2/import') { requests.push({ url, options }); throw run('new TypeError("synthetic lost response")'); }
         return successFetch(url, options);
     };
-    const historyReadsBeforeUnknown = requests.filter(item => item.url === '/api/history').length;
+    const historyReadsBeforeUnknown = requests.filter(item => item.url === '/api/history?view=local').length;
     await run("reimportRemoteMissingHistory('9201')");
     assert.equal(reimportPosts().length, 2, 'uncertain reimport sends one request without automatic replay');
     assert.match(el('historyBatchStatus').textContent, /提交结果暂未确认，请刷新核对/);
-    assert.ok(requests.filter(item => item.url === '/api/history').length > historyReadsBeforeUnknown, 'uncertain submission refreshes persisted state');
+    assert.ok(requests.filter(item => item.url === '/api/history?view=local').length > historyReadsBeforeUnknown, 'uncertain submission refreshes persisted state');
     assert.equal(run('processing || historyBatchRunning'), false);
     context.fetch = normalHistoryFetch;
     selectedGroups = [7]; acceptedImportIDs = savedAcceptedImports;
@@ -2535,12 +2558,52 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await click('exportBtn');
     assert.equal(JSON.parse(await exportedBlob.text()).accounts[0].extra.codex_fingerprint_mode, 'off', 'export retains each account mode after defaults change');
     const realFetch = context.fetch;
+    // Block the first page and replace its binding before the late result arrives.
+    await click('tab-history');
+    run("historyPage=1;historyPageSize=20;historyStatusFilter.value='common';historySearchInput.value='';historyPlanFilter.value='all';historySort.value='email_asc'");
+    const stageRows = Array.from({ length: 25 }, (_, i) => ({ id: 10101+i, email: 'stage'+(10101+i)+'@example.test', status:'active', credential_version:1 }));
+    const stageBindings = stageRows.map(row => ({ account_id:row.id, sub2_account_id:row.id, operation_id:'first', state:'imported' }));
+    const waitingPage = gate(), stageRequests = [];
+    context.fetch = async (url, options) => {
+        if (url === '/api/history?view=local') return response({ success:true, data:stageRows, imports:stageBindings, imports_available:true, sub2_configured:true, deferred_statuses:true });
+        if (!url.startsWith('/api/history/status?')) return realFetch(url, options);
+        const params = new URL(url, 'http://fixture.test').searchParams;
+        const ids = params.get('account_ids').split(',').map(Number);
+        const version = stageRows[0].credential_version;
+        const list = structuredClone(stageBindings.filter(b => ids.includes(b.account_id)));
+        stageRequests.push({ids, background:params.has('background')});
+        if (stageRequests.length === 1) await waitingPage.promise;
+        return response({success:true, versions:Object.fromEntries(ids.map(id=>[id, version])),
+            imports:list, sub2_statuses:Object.fromEntries(ids.map(id=>[id,{checked_at:new Date().toISOString(), status:'active', name:'snapshot-'+version, schedulable:true, sub2_account_id:id}]))});
+    };
+    await run('loadHistory({background:true})');
+    run('renderHistory()');
+    assert.equal(stageRequests.length, 1);
+    assert.equal(stageRequests[0].ids.length, 20);
+    assert.equal(stageRequests[0].background, false);
+    assert.match(el('historyGrid').innerHTML, /stage10101@example.test/);
+    assert.match(el('accountTableSummary').textContent, /待同步 25/);
+    assert.equal(el('historySearchInput').disabled, false);
+    assert.equal(el('historyNextPageBtn').disabled, false);
+    for (const row of stageRows) row.credential_version = 2;
+    for (const binding of stageBindings) binding.operation_id = 'second';
+    await run('loadHistory({background:true})'); await flush();
+    assert.deepEqual(stageRequests.map(r=>[r.background,r.ids.length]), [[false,20],[false,20],[true,5]]);
+    waitingPage.release(); await flush();
+    assert.match(el('accountTableSummary').textContent, /可调度 25/);
+    assert.match(el('historyGrid').innerHTML, /snapshot-2/);
+    assert.doesNotMatch(el('historyGrid').innerHTML, /snapshot-1/);
+    assert.equal(run("historyImports.get('10101').operation_id"), 'second');
+    await click('historyNextPageBtn');
+    assert.deepEqual(stageRequests.at(-1), {ids:[10121,10122,10123,10124,10125], background:false});
+    context.fetch = realFetch;
+    console.log('Progressive history passed: timeout, retry, bounded page, deduplication, stale reply and full-list summary.');
     let expiredCalls = 0;
     const historyBeforeExpiry = run('historyAccounts');
     const eventsBeforeExpiry = historyEvents.filter(name => name === 'auth-history-changed').length;
     const delayedHistoryExpiry = gate();
     context.fetch = async (url, options) => {
-        if (url === '/api/history') {
+        if (url === '/api/history?view=local') {
             await delayedHistoryExpiry.promise;
             return response({ success: true, data: [] });
         }

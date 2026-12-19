@@ -244,7 +244,7 @@ let loginBatchController = null;
 let startBatchInFlight = false;
 let historyLoading = false;
 let historyLoadPromise = null;
-let historyRefreshRequested = false;
+let historyRefreshRequested = null;
 let historyBusyID = '';
 let historyPage = 1;
 let historyPageSize = 20;
@@ -254,6 +254,10 @@ let historyBatchSummary = '';
 let batchImportProgress = null;
 let historyLoadError = '';
 let historyHasSnapshot = false;
+let historyDeferred = false;
+let historySyncedAt = 0;
+let historyBackgroundRefresh = false;
+let historyRowMarkup = new Map();
 let historySub2Configured = true;
 let historyImportsAvailable = true;
 let historyChecksAvailable = true;
@@ -430,7 +434,7 @@ function renderLoginConnectionSummary() {
         `${selectedRoute ? routeName : '服务器默认网络'} · ${modeSelect.value === 'sequential' ? '顺序模式' : '并发模式'}`;
 }
 
-refreshHistoryBtn.addEventListener('click', () => Promise.all([loadHistory(), loadRecoverySettings()]));
+refreshHistoryBtn.addEventListener('click', () => Promise.all([loadHistory({ background: true, force: true }), loadRecoverySettings()]));
 inspectionPanel?.addEventListener('toggle', () => {
     if (inspectionPanel.open) return loadInspectionRows(1);
 });
@@ -669,7 +673,7 @@ document.addEventListener('keydown', event => {
 
 renderAccountPreflight();
 function initializeAccountPage() {
-    loadHistory();
+    loadHistory({ background: true });
     loadServerCapabilities();
     loadDeliverySettings();
     loadRecoverySettings();
@@ -688,11 +692,19 @@ function changeAccountSubview() {
     } else if (!accountPageInitialized) {
         accountPageInitialized = true;
         initializeAccountPage();
+    } else if (historyDeferred && !document.getElementById('panel-history').hidden) {
+        renderHistory();
     }
 }
 window.addEventListener('hashchange', changeAccountSubview);
 window.addEventListener('popstate', changeAccountSubview);
 document.addEventListener('auth-tab-changed', changeAccountSubview);
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !viewingFreeAccounts() && historyDeferred) renderHistory();
+});
+document.getElementById('closePlusCosts')?.addEventListener('click', () => {
+    if (historyDeferred) queueMicrotask(renderHistory);
+});
 
 function imageLoginSelected() { return Boolean(document.getElementById('loginTargetImage')?.checked && window.ImageBatchLogin); }
 
@@ -787,21 +799,27 @@ function canRetryLogin(account) {
     return ['error', 'stopped'].includes(account.status) && !deterministicStopReason(account);
 }
 
-async function loadHistory() {
+async function loadHistory({ background = false, full = false, force = false } = {}) {
     if (adminSessionExpired || viewingFreeAccounts()) return;
     if (historyLoading) {
-        historyRefreshRequested = true;
+        if (background) return historyLoadPromise;
+        // A mutation needs one read started after it committed.
+        historyRefreshRequested = { full: full || historyRefreshRequested?.full === true };
         return historyLoadPromise;
     }
     historyLoading = true;
     historyLoadPromise = (async () => {
         try {
             do {
-                historyRefreshRequested = false;
-                await loadHistorySnapshot();
+                historyRefreshRequested = null;
+                historyBackgroundRefresh = background;
+                await loadHistorySnapshot(full, force);
+                full = historyRefreshRequested?.full;
+                background = force = false;
             } while (historyRefreshRequested && !adminSessionExpired && !viewingFreeAccounts());
         } finally {
             historyLoading = false;
+            historyBackgroundRefresh = false;
             historyLoadPromise = null;
             historySearchInput.disabled = processing || historyBatchRunning;
             refreshHistoryBtn.disabled = processing || historyBatchRunning;
@@ -812,13 +830,20 @@ async function loadHistory() {
     return historyLoadPromise;
 }
 
-async function loadHistorySnapshot() {
-    historySearchInput.disabled = true;
+async function loadHistorySnapshot(full, force) {
     refreshHistoryBtn.disabled = true;
-    renderHistory();
+    if (!historyHasSnapshot || !historyBackgroundRefresh) {
+        if (!historyHasSnapshot) historyLoadError = '';
+        renderHistory();
+    } else {
+        historyRefreshStatus.textContent = '正在刷新账号…';
+    }
     try {
-        const response = await adminFetch('/api/history', { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(15000) });
-        const payload = await response.json().catch(() => null);
+        const response = await adminFetch(full ? '/api/history' : '/api/history?view=local', { headers: { 'Accept': 'application/json' }, signal: AbortSignal.timeout(15000) });
+        const payload = await response.json().catch(error => {
+            if (error.name !== 'SyntaxError') throw error;
+            return null;
+        });
         if (adminSessionExpired || viewingFreeAccounts()) return;
         if (!response.ok) {
             const message = typeof payload?.message === 'string' ? payload.message : '';
@@ -847,6 +872,8 @@ async function loadHistorySnapshot() {
         const rechecks = new Map(Object.entries(payload.rechecks || {}));
         const repairs = new Map(Object.entries(payload.repairs || {}));
 
+        historyDeferred = payload.deferred_statuses === true && payload.sub2_configured === true && payload.imports_available === true;
+        if (historyDeferred) prepareHistorySync(rows, imports, force);
         historyAccounts = rows;
         historyImports = imports;
         historyChecks = checks;
@@ -860,6 +887,7 @@ async function loadHistorySnapshot() {
         historyChecksAvailable = payload.checks_available !== false;
         historyHasSnapshot = true;
         historyLoadError = '';
+        historySyncedAt = Date.now();
         if (typeof payload.sub2_configured === 'boolean') {
             autoDeliveryConfigured = payload.sub2_configured;
             renderAutoDeliverySetting();
@@ -885,14 +913,105 @@ async function loadHistorySnapshot() {
         historyRecentCosts.forEach((_, id) => {
             if (!availableIDs.has(id)) historyRecentCosts.delete(id);
         });
-        renderHistory();
+        if (accounts.some(account => account.autoDeliver && account.status === 'success')) renderHistory();
         await syncLoginDeliveries();
         if (!adminSessionExpired && !viewingFreeAccounts()) {
             document.dispatchEvent(new CustomEvent('auth-history-changed', { detail: { history: payload } }));
         }
     } catch (error) {
         if (adminSessionExpired || viewingFreeAccounts()) return;
-        historyLoadError = error.message || '历史加载失败';
+        historyLoadError = ['TimeoutError', 'AbortError'].includes(error.name) ? '读取账号超时，请重试'
+            : error.name === 'TypeError' ? '账号列表连接中断，请重试' : error.message || '历史加载失败';
+    }
+}
+
+// Only reuse an outstanding read while the row still represents the same
+// credentials and binding. A later snapshot wins over all other old replies.
+function prepareHistorySync(rows, imports, force) {
+    const previous = new Map(historyAccounts.map(row => [row.id, row]));
+    for (const row of rows) {
+        const old = previous.get(row.id);
+        const binding = imports.get(row.id);
+        const key = JSON.stringify([row.credentialVersion, row.sub2Policy, row.status,
+            binding?.operation_id, binding?.state, binding?.sub2_account_id]);
+        if (old?.sync?.pending && old.sync.key === key) {
+            row.sync = old.sync;
+            continue;
+        }
+        if (!binding && (row.sub2Policy === 'free_local' || discardedHistoryAccount(row) || row.sub2Policy === 'official_unavailable')) {
+            row.sync = { key, done: true, usage: true };
+            continue;
+        }
+        const state = row.sub2Status;
+        const recent = !force && state.present && !state.stale && Date.now() - historyTimeValue(state.checkedAt) < 60000;
+        row.sync = { key, done: recent, usage: recent && !state.usageStale && !state.usageUnknown && Boolean(state.quota) };
+    }
+}
+
+function historyTableVisible() {
+    return !adminSessionExpired && !viewingFreeAccounts() && !document.hidden &&
+        !document.getElementById('panel-history').hidden && !window.PlusCost?.isOpen();
+}
+
+function syncHistoryPage(page) {
+    if (!historyDeferred || historyLoading || historyLoadError || !historyTableVisible()) return;
+    // At most one off-screen batch. A page change takes priority over the next one.
+    const visible = page.filter(row => !row.sync.pending && !row.sync.usage);
+    if (visible.length) {
+        void readHistoryStatuses(visible, true);
+    } else if (!historyAccounts.some(row => row.sync.pending)) {
+        const next = historyAccounts.filter(row => !row.sync.done).slice(0, 100);
+        if (next.length) void readHistoryStatuses(next, false);
+    }
+}
+
+async function readHistoryStatuses(rows, visible) {
+    for (const row of rows) row.sync.pending = true;
+    const ids = rows.map(row => row.id).join(',');
+    let payload, imports;
+    try {
+        const response = await adminFetch('/api/history/status?account_ids=' + ids + (visible ? '' : '&background=1'), {
+            headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(12000)
+        });
+        const result = await response.json();
+        if (response.ok && result?.success === true && result.sub2_statuses && result.versions && Array.isArray(result.imports)) {
+            imports = new Map(result.imports.map(item => [String(item.account_id), item]));
+            payload = result;
+        }
+    } catch (_) { /* Preserve verified values below, with an explicit stale label. */ }
+    if (adminSessionExpired) return;
+    const current = new Map(historyAccounts.map(row => [row.id, row]));
+    let changed = false;
+    for (const requested of rows) {
+        const { id, sync } = requested;
+        const row = current.get(id);
+        if (row?.sync !== sync) continue;
+        changed = true;
+        sync.pending = false;
+        sync.done = true;
+        sync.usage = visible;
+        const status = payload?.sub2_statuses[id];
+        const binding = imports?.get(id);
+        const prior = historyImports.get(id);
+        if (!status || typeof status !== 'object' || !status.checked_at || payload.versions[id] !== row.credentialVersion ||
+            (prior && (prior.operation_id !== binding?.operation_id || prior.sub2_account_id !== binding?.sub2_account_id))) {
+            sync.failed = true;
+            row.sub2Status = { ...row.sub2Status, unknown: true, stale: true, usageStale: true };
+            continue;
+        }
+        if (binding) historyImports.set(id, binding);
+        row.sub2Status = normalizeSub2Status(status);
+        sync.failed = row.sub2Status.stale || (visible && row.sub2Status.usageUnknown);
+    }
+    if (changed) {
+        historySyncedAt = Date.now();
+        const detail = current.get(historyDetailID);
+        if (detail && !historyDetail.hidden && rows.some(row => row.id === detail.id)) {
+            const remote = historyDetailBody.querySelector('[data-history-detail-remote]');
+            if (remote) remote.innerHTML = historyRemoteDetail(detail);
+            historyDetailTitle.textContent = historyAccountName(detail);
+        }
+        if (historyTableVisible()) renderHistory();
     }
 }
 
@@ -922,8 +1041,7 @@ async function pollHistory() {
     if (viewingFreeAccounts() || document.hidden || historyLoading || historyRefreshPolling || (processing && !accounts.some(account => account.status === 'success' && account.autoDeliver)) || historyBatchRunning || Date.now() < historyRefreshAt) return;
     historyRefreshPolling = true;
     try {
-        await loadRecoverySettings();
-        await loadHistory();
+        await Promise.all([loadRecoverySettings(), loadHistory({ background: true })]);
     } finally {
         historyRefreshPolling = false;
     }
@@ -2008,7 +2126,9 @@ function formatDuration(seconds) {
 
 function renderQuotaSummary(account) {
     const quota = account.sub2Status?.quota;
-    if (account.sub2Status?.usageUnknown || account.sub2Status?.usageStale) {
+    if (!quota && account.sync && !account.sync.usage && !account.sync.failed) return '<span class="history-status">额度同步中</span>';
+    const outdated = account.sub2Status?.usageUnknown || account.sub2Status?.usageStale || (account.sync && account.sub2Status?.stale);
+    if (outdated && (!account.sync || !quota)) {
         const reason = account.sub2Status.usageError || 'Sub2 额度快照暂不可用';
         return `<span class="history-status sub2-unknown" title="${escapeHTML(reason)}">额度待核对</span>`;
     }
@@ -2030,7 +2150,7 @@ function renderQuotaSummary(account) {
     if (!parts.length) return '<span class="history-status sub2-unknown">额度未提供</span>';
     const title = [quotaWindowText(quota.fiveHour, '5 小时'), quotaWindowText(quota.sevenDay, '7 天'), quotaWindowText(quota.sevenDaySonnet, '7 天 Sonnet'), quotaWindowText(quota.sevenDayFable, '7 天 Fable'), quotaWindowText(quota.thirtyDay, '30 天'), quota.credits ? `Credits ${quota.credits.unlimited === true ? '无限' : quota.credits.balance || '未提供'}` : '', quota.updatedAt ? `同步 ${formatHistoryTime(quota.updatedAt)}` : '']
         .filter(Boolean).join(' · ');
-    return `<span class="history-quota-summary" title="${escapeHTML(title)}">${parts.map(part => `<span>${escapeHTML(part)}</span>`).join('')}</span>`;
+    return `<span class="history-quota-summary" title="${escapeHTML(title)}">${parts.map(part => `<span>${escapeHTML(part)}</span>`).join('')}${outdated ? '<span>上次数据</span>' : ''}</span>`;
 }
 
 function historyRecentCostKey(account) {
@@ -2160,6 +2280,7 @@ function renderAccountStatusSource(account) {
     if (block?.code === 'missing') labels.push('<span class="history-source sub2">Sub2 关联不存在</span>');
     if (labels.length) return labels.join('');
     if (block?.pendingDelivery) return '<span class="history-source neutral">本地交付记录</span>';
+    if (account.sync && !state.present && !account.sync.done) return '<span class="history-source">—</span>';
     if (state.stale || state.unknown || state.associationStatus === 'ambiguous' || state.associationStatus === 'conflict') return '<span class="history-source unknown">来源待核对</span>';
     if (state.associationStatus === 'unmatched' || (!state.imported && !state.sub2AccountID)) return '<span class="history-source neutral">未交付 Sub2</span>';
     return '<span class="history-source neutral">未发现删除</span>';
@@ -2171,6 +2292,10 @@ function renderSub2Status(account) {
     if (block?.pendingDelivery) return `<span class="history-status">${escapeHTML(block.label)}</span>`;
     if (block) return `<span class="history-status sub2-unknown">${escapeHTML(block.label)}</span>`;
     if (!historySub2Configured) return '<span class="history-status sub2-unknown">Sub2 未配置</span>';
+    if (account.sync && !state.present && !account.sync.done) return '<span class="history-status">同步中</span>';
+    if (account.sync && state.stale && state.exists && state.checkedAt) {
+        return `<span class="history-status sub2-unknown" title="上次同步 ${formatHistoryTime(state.checkedAt)}">上次${escapeHTML(sub2StatusName(state.status))} · 待核对</span>`;
+    }
     if (!state.present) return '<span class="history-status sub2-unknown">Sub2 状态待核对</span>';
     if (!state.configured) return '<span class="history-status sub2-unknown">Sub2 未配置</span>';
     const association = { unmatched: '未找到关联', ambiguous: '多条匹配待确认', conflict: '身份不一致' }[state.associationStatus];
@@ -2824,6 +2949,7 @@ function canReimportRemoteMissing(account) {
 }
 
 function canReloginAndDeliver(account) {
+    if (historyStatusUnverified(account)) return false;
     if (historyDeliveries.get(account.id)?.reconcile_only || ['sending', 'unknown', 'confirming'].includes(historyImportState(account))) return false;
     const delivery = historyAccountTasks(account).delivery;
     if (historyImportState(account) === 'imported') {
@@ -2863,7 +2989,12 @@ function historyImportState(account) {
     return item ? String(item.state || 'unknown').toLowerCase() : '';
 }
 
+function historyStatusUnverified(account) {
+    return account?.sync && (!account.sub2Status.present || account.sub2Status.stale);
+}
+
 function canImportToSub2(account) {
+    if (historyStatusUnverified(account)) return false;
     if (!historySub2Configured || !historyImportsAvailable || !account || account.status !== 'active') return false;
     if (account.sub2Policy === 'free_local' || terminalHistoryAccount(account)) return false;
     if (['missing', 'cleanup_quarantined'].includes(sub2AutomationBlock(account)?.code) || automationStopped(account)?.code === 'login') return false;
@@ -2877,7 +3008,7 @@ function canImportToSub2(account) {
 }
 
 function canRetryHistoryDelivery(account, delivery) {
-    if (!delivery || !account) return false;
+    if (!delivery || !account || historyStatusUnverified(account)) return false;
     const stopped = automationStopped(account);
     return historySub2Configured && historyImportsAvailable && account.status === 'active' && !terminalHistoryAccount(account) &&
         (!stopped || stopped.code === 'unmatched') && !delivery?.superseded_by && !delivery?.blocked_reason &&
@@ -2917,7 +3048,7 @@ function historyImportStateName(state) {
 }
 
 function historyActionsLocked({ allowStaleBinding = false } = {}) {
-    return adminSessionExpired || historyLoading || historyBatchRunning || processing || (!allowStaleBinding && Boolean(historyLoadError));
+    return adminSessionExpired || (historyLoading && !(historyBackgroundRefresh && historyHasSnapshot)) || historyBatchRunning || processing || (!allowStaleBinding && Boolean(historyLoadError));
 }
 
 function updateHistoryControls(visibleAccounts, pageAccounts) {
@@ -2955,16 +3086,17 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
         return stopped && !stopped.pendingDelivery && stopped.code !== 'unverified';
     }).length;
     historySelectionStatus.textContent = `已选 ${selected.length} 个${hiddenCount ? ` · ${hiddenCount} 个不在当前页` : ''}${blockedCount ? ` · ${blockedCount} 个已暂停自动处理，手动操作按账号状态判断` : ''}`;
-    historyPageInfo.textContent = visibleAccounts.length
+    historyPageInfo.textContent = !historyHasSnapshot ? '—' : visibleAccounts.length
         ? `第 ${historyPage} / ${pageCount} 页 · ${visibleAccounts.length} 个账号`
         : '暂无账号';
-    historyPrevPageBtn.disabled = locked || historyPage <= 1;
-    historyNextPageBtn.disabled = locked || historyPage >= pageCount;
-    historyPageSizeSelect.disabled = locked;
-    historySearchInput.disabled = historyLoading || historyBatchRunning || processing;
-    historyStatusFilter.disabled = locked;
-    historyPlanFilter.disabled = locked;
-    historySort.disabled = locked;
+    const navigationLocked = !historyHasSnapshot || adminSessionExpired || historyBatchRunning || processing;
+    historyPrevPageBtn.disabled = navigationLocked || historyPage <= 1;
+    historyNextPageBtn.disabled = navigationLocked || historyPage >= pageCount;
+    historyPageSizeSelect.disabled = navigationLocked;
+    historySearchInput.disabled = navigationLocked;
+    historyStatusFilter.disabled = navigationLocked;
+    historyPlanFilter.disabled = navigationLocked;
+    historySort.disabled = navigationLocked;
     refreshHistoryBtn.disabled = historyLoading || historyBatchRunning || processing;
     startBtn.disabled = processing || historyBatchRunning;
     retryFailedBtn.disabled = processing || historyBatchRunning || !accounts.some(canRetryLogin);
@@ -3010,18 +3142,30 @@ function renderHistory() {
     if (accountTableSummary) {
         const counts = { schedulable: 0, attention: 0, working: 0 };
         summaryAccounts.forEach(account => Object.keys(counts).forEach(state => { if (historyAccountMatches(account, state)) counts[state]++; }));
-        accountTableSummary.textContent = `${common ? '常用' : '全部'} ${summaryAccounts.length} · 可调度 ${counts.schedulable} · 需处理 ${historyLoadError ? '待确认' : counts.attention} · 处理中 ${counts.working}`;
+        const remaining = historyDeferred ? summaryAccounts.filter(row => !row.sync.done).length : 0;
+        const schedulable = remaining && !counts.schedulable ? '—' : counts.schedulable;
+        accountTableSummary.textContent = `${common ? '常用' : '全部'} ${summaryAccounts.length} · 可调度 ${schedulable} · 需处理 ${historyLoadError ? '待确认' : counts.attention} · 处理中 ${counts.working}`;
+        if (remaining) accountTableSummary.textContent += ` · 待同步 ${remaining}`;
         if (paused.length) accountTableSummary.textContent += '（含暂停）';
         accountTableSummary.title = '按各项条件独立统计；处理中或需处理的账号仍可能在 Sub2 可调度';
     }
     const pageAccounts = getHistoryPageAccounts(visibleAccounts);
     const query = historySearchInput.value.trim().toLowerCase();
     const filtered = query || historyStatusFilter.value !== 'all' || historyPlanFilter.value !== 'all';
-    historyRefreshStatus.textContent = historyLoading ? '正在加载…' : historyLoadError
+    syncHistoryPage(pageAccounts);
+    const pending = historyDeferred && historyAccounts.some(row => !row.sync.done || row.sync.pending);
+    const failed = historyDeferred ? historyAccounts.filter(row => row.sync.failed).length : 0;
+    historyRefreshStatus.textContent = historyLoading ? (historyHasSnapshot ? '正在刷新账号…' : '正在加载账号…') : historyLoadError
         ? (historyHasSnapshot ? `${historyLoadError}（上次记录，待刷新）` : historyLoadError)
-        : (filtered
+        : (filtered && visibleAccounts.length !== historyAccounts.length
             ? `匹配 ${visibleAccounts.length} / 共 ${historyAccounts.length} 个账号`
             : `共 ${historyAccounts.length} 个账号`);
+    if (!historyLoading && !historyLoadError && historyHasSnapshot) {
+        const updated = new Date(historySyncedAt).toLocaleTimeString('zh-CN', { hour12: false });
+        if (pending) historyRefreshStatus.textContent += ' · 后台同步中';
+        else if (failed) historyRefreshStatus.textContent += ` · ${failed} 个同步失败，请刷新`;
+        else if (historyImportsAvailable) historyRefreshStatus.textContent += ` · 更新于 ${updated}`;
+    }
     if (paused.length) {
         const queued = paused.filter(task => task.state === 'queued').length;
         const verifying = paused.filter(task => task.state === 'verifying').length;
@@ -3031,6 +3175,14 @@ function renderHistory() {
         historyRefreshStatus.textContent += ` · 到期交付最长等待 ${formatDuration(oldestDueDeliveryMS / 1000)}`;
     }
     updateHistoryControls(visibleAccounts, pageAccounts);
+    historyGrid.setAttribute('aria-busy', String(historyLoading && !historyHasSnapshot));
+    if (!historyHasSnapshot) {
+        if (accountTableSummary) accountTableSummary.textContent = '';
+        if (historyLoading) {
+            historyGrid.innerHTML = `<div class="history-account-card history-skeleton" aria-hidden="true">${'<span></span>'.repeat(9)}</div>`.repeat(5);
+            return;
+        }
+    }
     if (historyLoadError) closeHistoryRecoveryPopover();
     if (historyLoadError && !historyHasSnapshot) {
         historyGrid.innerHTML = `<div class="empty-state"><div class="empty-icon">⚠️</div><p>${escapeHTML(historyLoadError)}</p></div>`;
@@ -3043,10 +3195,12 @@ function renderHistory() {
     }
     if (!visibleAccounts.length) {
         closeHistoryRecoveryPopover();
-        historyGrid.innerHTML = '<div class="empty-state"><div class="empty-icon">🔎</div><p>没有匹配的账号，请修改或清空搜索条件</p></div>';
+        historyGrid.innerHTML = pending && (query || ['schedulable', 'attention', 'unknown'].includes(historyStatusFilter.value))
+            ? '<div class="empty-state"><p>正在同步账号状态，结果会自动更新。</p></div>'
+            : '<div class="empty-state"><p>没有匹配的账号，请修改或清空搜索条件</p></div>';
         return;
     }
-        historyGrid.innerHTML = pageAccounts.map(account => {
+    const markup = pageAccounts.map(account => {
         const deleted = account.status === 'deleted';
         const deactivated = ['deactivated', 'deleted_or_deactivated'].includes(account.status);
         const busy = historyBusyID === account.id;
@@ -3119,7 +3273,7 @@ function renderHistory() {
                     <span class="history-account-number">AUTH #${escapeHTML(account.id)}${account.sub2Status.sub2AccountID ? ` · Sub2 #${escapeHTML(account.sub2Status.sub2AccountID)}` : ''} · ${escapeHTML(historyPlanLabel(account.planType))}</span>
                 </div>
                 <div class="history-row-auth"><span class="history-row-label">AUTH 登录</span><span class="history-status ${statusClass}">${escapeHTML(historyStatusName(account.status))}</span>${expiryBadge}</div>
-                <div class="history-row-sub2"><span class="history-row-label">Sub2 调度</span>${renderSub2Status(account)}${pool.kind !== 'present' ? `<span class="history-account-number">${escapeHTML(pool.label)}</span>` : ''}</div>
+                <div class="history-row-sub2"><span class="history-row-label">Sub2 调度</span>${renderSub2Status(account)}${pool.kind !== 'present' && !(account.sync && pool.kind === 'unknown') ? `<span class="history-account-number">${escapeHTML(pool.label)}</span>` : ''}</div>
                 <div class="history-row-source"><span class="history-row-label">状态来源</span>${renderAccountStatusSource(account)}</div>
                 <div class="history-row-quota"><span class="history-row-label">使用额度</span>${renderQuotaSummary(account)}${renderHistoryCost(account)}</div>
                 <div class="history-row-workflow"><span class="history-row-label">交付 / 恢复</span><span class="history-workflow-state">${escapeHTML(workflow)}</span>
@@ -3149,17 +3303,30 @@ function renderHistory() {
                     </details>`}
                 </div>
             </article>`;
-    }).join('');
+    });
+    // Preserve unchanged rows, including native focus, open menus and selection.
+    const cards = historyGrid.querySelectorAll('[data-history-card]');
+    if (cards.length === pageAccounts.length && pageAccounts.every((row, i) => cards[i].dataset.historyCard === row.id)) {
+        pageAccounts.forEach((row, i) => {
+            if (historyRowMarkup.get(row.id) !== markup[i]) cards[i].outerHTML = markup[i].trim();
+        });
+    } else {
+        historyGrid.innerHTML = markup.join('');
+    }
+    historyRowMarkup = new Map(pageAccounts.map((row, i) => [row.id, markup[i]]));
     openDetails.forEach(key => {
         const details = historyGrid.querySelector(`[data-history-details="${CSS.escape(key)}"]`);
         if (details) details.open = true;
     });
     syncHistoryRecoveryPopover(pageAccounts);
-    if (focusID && focusAction && focusWasInGrid) {
+    if (focusID && focusWasInGrid && !focused.isConnected && focused.hasAttribute?.('data-history-select')) {
+        historyGrid.querySelector(`[data-history-select][data-history-id="${CSS.escape(focusID)}"]`)?.focus({ preventScroll: true });
+    }
+    if (focusID && focusAction && focusWasInGrid && document.activeElement !== focused) {
         const replacement = historyGrid.querySelector(`[data-history-action="${CSS.escape(focusAction)}"][data-history-id="${CSS.escape(focusID)}"]`);
         if (replacement && !replacement.disabled) replacement.focus({ preventScroll: true });
     }
-    if (!historyLoadError) void loadHistoryCosts(pageAccounts);
+    if (!historyLoadError && (!historyDeferred || historyTableVisible())) void loadHistoryCosts(pageAccounts);
 }
 
 async function checkHistoryNow() {
@@ -3413,11 +3580,9 @@ async function handleHistoryCredentialAction(field, action, button) {
     }
 }
 
-function renderHistoryDetail(account, attempts, recoveryFailures = [], recoveryFailuresAvailable = true, recoveryFailuresTruncated = false, lifecycleEvents = [], lifecycleEventsAvailable = true, credentialsMeta = null) {
-    const current = historyAccounts.find(item => item.id === String(account.id)) || normalizeHistoryAccount(account);
+function historyRemoteDetail(current) {
     const sub2 = current.sub2Status;
     const pool = historyPoolState(current);
-    const runtimePause = sub2RuntimePause(sub2);
     const quota = sub2.quota;
     const quotaFiveHour = quotaWindowText(quota?.fiveHour, '5 小时');
     const quotaSevenDay = quotaWindowText(quota?.sevenDay, '7 天');
@@ -3425,6 +3590,24 @@ function renderHistoryDetail(account, attempts, recoveryFailures = [], recoveryF
     const quotaSevenDayFable = quotaWindowText(quota?.sevenDayFable, '7 天 Fable');
     const quotaThirtyDay = quotaWindowText(quota?.thirtyDay, '30 天');
     const quotaCredits = quota?.credits ? `Credits ${quota.credits.unlimited === true ? '无限' : quota.credits.balance || '未提供'}` : 'Credits 未提供';
+    return `
+            <div class="history-detail-stat">状态来源<br><strong>${renderAccountStatusSource(current)}</strong></div>
+            <div class="history-detail-stat">Sub2 状态 / 调度<br><strong>${renderSub2Status(current)}</strong><br>${escapeHTML(pool.label)}</div>
+            <div class="history-detail-stat">Sub2 状态读取时间<br><strong>${formatHistoryTime(sub2.checkedAt)}</strong></div>
+            <div class="history-detail-stat">5 小时使用额度<br><strong>${escapeHTML(quotaFiveHour)}</strong></div>
+            <div class="history-detail-stat">7 天使用额度<br><strong>${escapeHTML(quotaSevenDay)}</strong></div>
+            <div class="history-detail-stat">7 天 Sonnet<br><strong>${escapeHTML(quotaSevenDaySonnet)}</strong></div>
+            <div class="history-detail-stat">7 天 Fable<br><strong>${escapeHTML(quotaSevenDayFable)}</strong></div>
+            <div class="history-detail-stat">30 天使用额度<br><strong>${escapeHTML(quotaThirtyDay)}</strong></div>
+            <div class="history-detail-stat">Credits<br><strong>${escapeHTML(quotaCredits)}</strong></div>
+            <div class="history-detail-stat">额度来源${sub2.stale || sub2.usageStale ? '（上次数据）' : ''}<br><strong>${escapeHTML(quota?.source || 'Sub2 未提供')}</strong>${quota?.updatedAt ? `<br>${escapeHTML(formatHistoryTime(quota.updatedAt))}` : ''}</div>`;
+}
+
+function renderHistoryDetail(account, attempts, recoveryFailures = [], recoveryFailuresAvailable = true, recoveryFailuresTruncated = false, lifecycleEvents = [], lifecycleEventsAvailable = true, credentialsMeta = null) {
+    const current = historyAccounts.find(item => item.id === String(account.id)) || normalizeHistoryAccount(account);
+    historyDetailTitle.textContent = historyAccountName(current);
+    const sub2 = current.sub2Status;
+    const runtimePause = sub2RuntimePause(sub2);
     const sub2Notes = [sub2.errorMessage, runtimePause?.reason, sub2.error].filter(Boolean);
     const recoverySummary = renderHistoryRecovery(current);
     const delivery = historyDeliveries.get(current.id);
@@ -3452,18 +3635,9 @@ function renderHistoryDetail(account, attempts, recoveryFailures = [], recoveryF
         ${discardedHistoryAccount(current) ? `<p class="hint">废弃原因：${escapeHTML(discardReason(current))}</p>` : ''}
         <div class="history-detail-summary">
             <div class="history-detail-stat">AUTH 最近登录<br><strong>${escapeHTML(historyStatusName(status))}</strong></div>
-            <div class="history-detail-stat">状态来源<br><strong>${renderAccountStatusSource(current)}</strong></div>
-            <div class="history-detail-stat">Sub2 状态 / 调度<br><strong>${renderSub2Status(current)}</strong><br>${escapeHTML(pool.label)}</div>
-            <div class="history-detail-stat">Sub2 状态读取时间<br><strong>${formatHistoryTime(sub2.checkedAt)}</strong></div>
+            <div data-history-detail-remote>${historyRemoteDetail(current)}</div>
             <div class="history-detail-stat" data-history-detail-cost>${renderHistoryCost(current, true)}</div>
             <div class="history-detail-stat" data-plus-detail hidden></div>
-            <div class="history-detail-stat">5 小时使用额度<br><strong>${escapeHTML(quotaFiveHour)}</strong></div>
-            <div class="history-detail-stat">7 天使用额度<br><strong>${escapeHTML(quotaSevenDay)}</strong></div>
-            <div class="history-detail-stat">7 天 Sonnet<br><strong>${escapeHTML(quotaSevenDaySonnet)}</strong></div>
-            <div class="history-detail-stat">7 天 Fable<br><strong>${escapeHTML(quotaSevenDayFable)}</strong></div>
-            <div class="history-detail-stat">30 天使用额度<br><strong>${escapeHTML(quotaThirtyDay)}</strong></div>
-            <div class="history-detail-stat">Credits<br><strong>${escapeHTML(quotaCredits)}</strong></div>
-            <div class="history-detail-stat">额度来源<br><strong>${escapeHTML(quota?.source || 'Sub2 未提供')}</strong>${quota?.updatedAt ? `<br>${escapeHTML(formatHistoryTime(quota.updatedAt))}` : ''}</div>
             <div class="history-detail-stat">方案<br><strong>${escapeHTML(String(plan))}</strong></div>
             <div class="history-detail-stat">访问令牌<br><strong>${escapeHTML(expiryText)}</strong></div>
             <div class="history-detail-stat">尝试次数<br><strong>${Number(account.attempt_count ?? account.attemptCount ?? 0)}</strong></div>
@@ -3605,7 +3779,7 @@ async function reimportRemoteMissingHistory(id) {
             historyBatchSummary = loginResult.error || '重新登录失败，未提交 Sub2 重建';
             return;
         }
-        await loadHistory();
+        await loadHistory({ full: true });
         const freshAccount = historyAccounts.find(item => item.id === key);
         const credentialVersion = Number(freshAccount?.credentialVersion || 0);
         if (historyLoadError || !freshAccount || freshAccount.status !== 'active' || !Number.isSafeInteger(initialCredentialVersion) || initialCredentialVersion < 0
@@ -3849,7 +4023,7 @@ async function importLoginResultsToSub2() {
     historyBatchSummary = '正在准备批量登录结果导入…';
     renderHistory();
     try {
-        await loadHistory();
+        await loadHistory({ full: true });
         if (historyLoadError) {
             const message = '账号历史读取失败，请刷新后重试';
             historyBatchSummary = message;
@@ -4197,6 +4371,10 @@ async function loginAccount(account, proxy, signal) {
             if (done) break;
         }
     } finally {
+        if (account.manualEmailChallenge) {
+            delete account.manualEmailChallenge;
+            renderStatus();
+        }
         await reader.cancel().catch(() => {});
         reader.releaseLock();
     }
@@ -4245,10 +4423,6 @@ async function consumeLoginStream(response, account) {
             if (done) break;
         }
     } finally {
-        if (account.manualEmailChallenge) {
-            delete account.manualEmailChallenge;
-            renderStatus();
-        }
         await reader.cancel().catch(() => {});
         reader.releaseLock();
     }

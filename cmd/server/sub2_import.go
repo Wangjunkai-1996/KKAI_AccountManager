@@ -45,12 +45,12 @@ type sub2ImportService struct {
 	wg             sync.WaitGroup
 	statusMu       sync.Mutex
 	statusCache    map[int64]sub2DetailCacheEntry
-
-	nameCache   map[string]sub2DisplayName
-	costMu      sync.Mutex
-	costCache   map[int64]sub2CostCacheEntry
-	costSlots   chan struct{}
-	plusEnabled atomic.Bool
+	historyCache   map[int64]historyStatusSnapshot
+	nameCache      map[string]sub2DisplayName
+	costMu         sync.Mutex
+	costCache      map[int64]sub2CostCacheEntry
+	costSlots      chan struct{}
+	plusEnabled    atomic.Bool
 }
 
 // The history page polls frequently. Cache successful read-only detail
@@ -653,13 +653,17 @@ var (
 // automatic checks and recovery. An association only reads Sub2; it never
 // creates an account or changes remote metadata.
 func (s *sub2ImportService) syncAccountStatuses(ctx context.Context) ([]store.Sub2Import, map[int64]sub2AccountStatus, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	accounts, err := s.store.ListAccounts(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	allImports, err := s.store.ListSub2ImportStatuses(ctx)
+	return s.syncHistoryAccounts(ctx, accounts, nil, true)
+}
+
+func (s *sub2ImportService) syncHistoryAccounts(ctx context.Context, accounts []store.Account, ids []int64, includeUsage bool) ([]store.Sub2Import, map[int64]sub2AccountStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	allImports, err := s.store.ListSub2ImportStatuses(ctx, ids...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -700,7 +704,7 @@ func (s *sub2ImportService) syncAccountStatuses(ctx context.Context) ([]store.Su
 				continue
 			}
 		}
-		needsDiscovery = needsDiscovery || !bound
+		needsDiscovery = needsDiscovery || (!bound && account.AllowsSub2() && store.IsSub2PaidPlan(account.PlanType))
 		statuses[account.ID] = sub2AccountStatus{Imported: task.State == "imported", Sub2AccountID: task.Sub2AccountID,
 			CheckedAt: checkedAt, Unknown: true, Stale: true, Error: "Sub2 状态查询未完成"}
 	}
@@ -802,7 +806,9 @@ send:
 	}
 	close(jobs)
 	wg.Wait()
-	s.attachSub2Usage(ctx, statuses)
+	if includeUsage {
+		s.attachSub2Usage(ctx, statuses)
+	}
 	imports := make([]store.Sub2Import, 0, len(bindings))
 	for _, account := range accounts {
 		if task, ok := bindings[account.ID]; ok {

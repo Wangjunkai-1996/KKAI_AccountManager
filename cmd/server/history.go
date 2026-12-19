@@ -56,6 +56,7 @@ type historyLoginRequest struct {
 
 type historyListResponse struct {
 	Success             bool                                   `json:"success"`
+	DeferredStatuses    bool                                   `json:"deferred_statuses,omitempty"`
 	Data                []store.Account                        `json:"data"`
 	LifecycleEvents     map[int64][]store.LifecycleEvent       `json:"lifecycle_events,omitempty"`
 	LifecycleAvailable  bool                                   `json:"lifecycle_events_available"`
@@ -111,12 +112,16 @@ func handleHistory() http.HandlerFunc {
 		var imports []store.Sub2Import
 		var importsErr error
 		var sub2Statuses map[int64]sub2AccountStatus
-		if sub2Importer != nil && sub2Importer.configured() {
+		configured := sub2Importer.configured()
+		local := r.URL.Query().Get("view") == "local"
+		if configured && local {
+			imports, sub2Statuses, importsErr = sub2Importer.localHistoryStatuses(r.Context(), accounts)
+		} else if configured {
 			imports, sub2Statuses, importsErr = sub2Importer.syncAccountStatuses(withSub2StatusCache(r.Context()))
 		}
 		var recoveries map[int64]store.AccountRecoveryTask
 		recoveryDestination := ""
-		if sub2Importer != nil && sub2Importer.configured() {
+		if configured {
 			recoveryDestination = sub2Importer.destinationKey
 		}
 		checks, checksErr := loginHistory.ListAccountCheckSummaries(r.Context(), recoveryDestination)
@@ -128,12 +133,7 @@ func handleHistory() http.HandlerFunc {
 				}
 			}
 		}
-		configured := sub2Importer != nil && sub2Importer.configured()
-		destination := ""
-		if configured {
-			destination = sub2Importer.destinationKey
-		}
-		deliveries, deliveryErr := listDeliveryStatuses(r.Context(), loginHistory, destination)
+		deliveries, deliveryErr := listDeliveryStatuses(r.Context(), loginHistory, recoveryDestination)
 		if deliveryErr != nil {
 			respondJSONStatus(w, http.StatusServiceUnavailable, LoginResponse{Message: "读取交付状态失败，请稍后刷新", Code: "delivery_read_failed"})
 			return
@@ -154,7 +154,8 @@ func handleHistory() http.HandlerFunc {
 			}
 		}
 		respondJSON(w, historyListResponse{Success: true, Data: accounts, Imports: imports, Sub2Statuses: sub2Statuses, Sub2Configured: configured,
-			LifecycleEvents: lifecycleByAccount, LifecycleAvailable: lifecycleErr == nil,
+			DeferredStatuses: local && configured && importsErr == nil,
+			LifecycleEvents:  lifecycleByAccount, LifecycleAvailable: lifecycleErr == nil,
 			ImportsAvailable: importsErr == nil, ChecksAvailable: checksErr == nil, Checks: checks, Recoveries: recoveries, Deliveries: deliveries, Rechecks: rechecks, Repairs: repairs,
 			OldestDueDeliveryMS: oldestDueDeliveryWait(deliveries, configured, time.Now()), DeliveryScheduler: sub2Importer.deliveryMetrics()})
 	}

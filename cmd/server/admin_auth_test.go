@@ -66,7 +66,7 @@ func TestAdminLoginAndSessionBoundary(t *testing.T) {
 	if !session.Secure || !session.HttpOnly || session.SameSite != http.SameSiteStrictMode || session.Path != "/" || session.MaxAge != 604800 || session.Domain != "" {
 		t.Fatalf("unsafe session properties: %+v", session)
 	}
-	for _, path := range []string{"/api/history", "/api/history/1/credentials/reveal", "/api/login", "/api/login/stream", "/api/login/email-code", "/api/sub2/import", "/api/account-checks", "/api/account-recovery", "/api/client.js", "/api/account-deliveries/1/retry"} {
+	for _, path := range []string{"/api/history", "/api/history/status?account_ids=1", "/api/history/1/credentials/reveal", "/api/login", "/api/login/stream", "/api/login/email-code", "/api/sub2/import", "/api/account-checks", "/api/account-recovery", "/api/client.js", "/api/account-deliveries/1/retry"} {
 		for _, method := range []string{"GET", "POST"} {
 			if w := request(method, path, ""); w.Code != 401 || !strings.Contains(w.Body.String(), "admin_auth_required") {
 				t.Fatalf("unprotected %s %s: %d", method, path, w.Code)

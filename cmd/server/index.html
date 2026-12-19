@@ -987,6 +987,8 @@
             margin-bottom: 1rem;
         }
 
+        [data-history-detail-remote] { display: contents; }
+
         .history-detail-stat {
             padding: 0.7rem;
             border: 1px solid var(--border);
@@ -1651,6 +1653,25 @@
         #panel-history .history-refresh-status {
             color: #b1babd;
             font-variant-numeric: tabular-nums;
+        }
+
+        #panel-history .history-skeleton {
+            display: grid;
+            align-items: center;
+            min-height: 74px;
+            pointer-events: none;
+        }
+        .history-skeleton span {
+            height: .75rem;
+            width: 72%;
+            border-radius: 3px;
+            background: #343b3e;
+        }
+        .history-skeleton span:first-child { width: 1rem; height: 1rem; }
+        .history-skeleton span:nth-child(2) { width: 90%; background: #414a4d; }
+        @media (max-width: 640px) {
+            #panel-history .history-skeleton span:first-child { grid-row: 1 / span 4; align-self: start; }
+            .history-skeleton span:nth-child(2), .history-skeleton span:last-child { grid-column: 2 / -1; }
         }
 
         #panel-history .history-setting-toggle {
@@ -2620,7 +2641,7 @@
             <p class="history-batch-status" id="historyBatchStatus" role="status" aria-live="polite" hidden></p>
             <div class="account-table-heading" aria-hidden="true"><span>选择</span><span>账号</span><span>AUTH</span><span>Sub2 调度</span><span>状态来源</span><span>使用额度</span><span>交付/恢复</span><span>最近成功</span><span>操作</span></div>
             <div class="history-grid" id="historyGrid">
-                <div class="empty-state"><div class="empty-icon">🗂️</div><p>正在加载账号…</p></div>
+                <div class="empty-state"><p>正在加载账号…</p></div>
             </div>
             <div class="history-pagination" aria-label="账号表分页">
                 <span id="historyPageInfo">暂无账号</span>

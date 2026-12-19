@@ -1041,8 +1041,22 @@ func (s *Store) ListSub2ImportsForRemoteID(ctx context.Context, destination stri
 	return bindings, rows.Err()
 }
 
-func (s *Store) ListSub2ImportStatuses(ctx context.Context) ([]Sub2Import, error) {
-	rows, err := s.db.QueryContext(ctx, sub2ImportSelect+` ORDER BY i.updated_at DESC,i.id DESC`)
+// The unfiltered list is used by the history snapshot and monitoring. Page
+// refreshes pass the local account IDs so SQLite only reads those rows.
+func accountIDFilter(column string, ids []int64) (string, []any) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return " WHERE " + column + " IN (?" + strings.Repeat(",?", len(ids)-1) + ")", args
+}
+
+func (s *Store) ListSub2ImportStatuses(ctx context.Context, ids ...int64) ([]Sub2Import, error) {
+	filter, args := accountIDFilter("i.account_id", ids)
+	rows, err := s.db.QueryContext(ctx, sub2ImportSelect+filter+` ORDER BY i.updated_at DESC,i.id DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1348,8 +1362,9 @@ func unixTime(value int64) time.Time {
 	return time.Unix(value, 0)
 }
 
-func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, accountSelect+` ORDER BY updated_at DESC, id DESC`)
+func (s *Store) ListAccounts(ctx context.Context, ids ...int64) ([]Account, error) {
+	filter, args := accountIDFilter("id", ids)
+	rows, err := s.db.QueryContext(ctx, accountSelect+filter+` ORDER BY updated_at DESC, id DESC`, args...)
 	if err != nil {
 		return nil, err
 	}

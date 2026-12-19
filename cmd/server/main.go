@@ -268,6 +268,7 @@ func runServer() error {
 	mux.HandleFunc("/api/proxy-check", corsMiddleware(handleProxyCheck(service)))
 	mux.HandleFunc("/api/history/login", corsMiddleware(handleHistoryLogin(service)))
 	mux.HandleFunc("/api/history/usage", corsMiddleware(sub2Importer.handleRecentAccountCosts))
+	mux.HandleFunc("/api/history/status", corsMiddleware(sub2Importer.handleHistoryStatuses))
 	mux.HandleFunc("/api/plus-costs", corsMiddleware(sub2Importer.handlePlusCosts))
 	mux.HandleFunc("/api/history/", corsMiddleware(handleHistoryDelete()))
 	mux.HandleFunc("/api/history", corsMiddleware(handleHistory()))

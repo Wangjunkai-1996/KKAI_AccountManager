@@ -620,12 +620,17 @@
         try { applyHistory(event.detail.history); render(!activeID); }
         catch (error) { available = false; notice(error.message); render(); }
     });
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshAll(); else schedulePoll(); });
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && !tabPanel?.hidden) void refreshAll();
+        else schedulePoll();
+    });
     document.addEventListener('auth-tab-changed', event => {
         if (event.detail.name === 'checks') void refreshAll();
         else if (ui.Details.open) ui.Details.close();
     });
     window.AccountChecks = { startSingle, startMany, recoverAccount: startRecovery };
     if (pendingRequest) notice('有一次提交结果未确认；重试提交会沿用原任务编号。');
-    void refreshAll();
+    // The hidden compatibility panel receives the main list's snapshot.
+    // Explicit checks still reload their state before submission.
+    if (!tabPanel?.hidden) void refreshAll();
 })();
