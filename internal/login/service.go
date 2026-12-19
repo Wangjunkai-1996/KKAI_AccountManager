@@ -736,6 +736,7 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 	}
 
 	pendingPassword := password
+	mailboxAfter := time.Now().Unix()
 	emailChallenge := false
 	if err := page.Click("button[type='submit'], button:has-text('Continue'), button:has-text('继续'), button:has-text('下一步')"); err != nil {
 		failure := authActionError(page, cloudflareChallengeCh, authStatusCh, fmt.Errorf("点击继续按钮失败: %w", err))
@@ -756,6 +757,7 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 				return nil, err
 			}
 		} else {
+			mailboxAfter = time.Now().Unix()
 			if err := submitAuthPassword(ctx, page, password, cloudflareChallengeCh, authStatusCh); err != nil && !canHandleMailboxChallenge(ctx, page, err) {
 				return nil, err
 			}
@@ -766,7 +768,7 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 	// Handle challenges and capture the OAuth callback.
 	emitProgress(ctx, "oauth", "正在等待登录确认")
 	log.Printf("   🎯 等待 OAuth 回调...")
-	callbackURL, err := waitOAuthCallbackWithPassword(ctx, page, callbackURLCh, cloudflareChallengeCh, s.config.Timeout, email, totpSecret, pendingPassword, authStatusCh)
+	callbackURL, err := waitOAuthCallbackWithPassword(ctx, page, callbackURLCh, cloudflareChallengeCh, s.config.Timeout, email, totpSecret, pendingPassword, mailboxAfter, authStatusCh)
 	if err != nil {
 		return nil, err
 	}
@@ -862,10 +864,10 @@ func submitAuthPassword(ctx context.Context, page playwright.Page, password stri
 }
 
 func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret string, authStatuses ...<-chan error) (string, error) {
-	return waitOAuthCallbackWithPassword(ctx, page, callbacks, challenges, timeout, email, totpSecret, "", authStatuses...)
+	return waitOAuthCallbackWithPassword(ctx, page, callbacks, challenges, timeout, email, totpSecret, "", time.Now().Unix(), authStatuses...)
 }
 
-func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret, pendingPassword string, authStatuses ...<-chan error) (string, error) {
+func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret, pendingPassword string, mailboxAfter int64, authStatuses ...<-chan error) (string, error) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	waitDeadline := time.Now().Add(timeout)
@@ -876,13 +878,17 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 		authStatusCh = authStatuses[0]
 	}
 	mfaSubmitted := false
-	emailSubmitted := false
+	mailbox := mailboxChallenge{endpoint: emailCodeURLFromContext(ctx), firstReceivedAt: mailboxAfter}
 	consentSubmitted := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", authPageWaitFailure(page, err)
 		}
-		if err := takeAuthFailure(nil, authStatusCh); err != nil && !canHandleMailboxChallenge(ctx, page, err) {
+		authFailure := takeAuthFailure(nil, authStatusCh)
+		if rejection := mailbox.submissionRejection(authFailure); rejection != nil {
+			return "", rejection
+		}
+		if err := authFailure; err != nil && !canHandleMailboxChallenge(ctx, page, err) {
 			if !errors.Is(err, ErrCloudflareChallenge) {
 				return "", authFailureWithPage(page, err)
 			}
@@ -895,7 +901,7 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 				return "", recoveryErr
 			}
 		}
-		emailHandled, err := handleEmailVerification(ctx, page, emailCodeURLFromContext(ctx), &emailSubmitted, waitDeadline)
+		emailHandled, err := mailbox.handle(ctx, page, waitDeadline)
 		if err != nil {
 			return "", err
 		}
@@ -914,6 +920,9 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 				return "", err
 			}
 		case err := <-authStatusCh:
+			if rejection := mailbox.submissionRejection(err); rejection != nil {
+				return "", rejection
+			}
 			if err != nil && !canHandleMailboxChallenge(ctx, page, err) {
 				if errors.Is(err, ErrCloudflareChallenge) {
 					if recoveryErr := waitChallengeRecovery(ctx, page, challenges, authStatusCh, err); recoveryErr != nil {
@@ -930,7 +939,7 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 			if err != nil || u.Scheme != "https" || u.Host != "auth.openai.com" {
 				continue
 			}
-			emailHandled, err := handleEmailVerification(ctx, page, emailCodeURLFromContext(ctx), &emailSubmitted, waitDeadline)
+			emailHandled, err := mailbox.handle(ctx, page, waitDeadline)
 			if err != nil {
 				return "", err
 			}
@@ -941,11 +950,12 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 				return "", rejection
 			}
 			if pendingPassword != "" && visibleAuthControl(page, authPasswordSelector) {
+				mailbox.firstReceivedAt = max(mailbox.firstReceivedAt, time.Now().Unix())
 				if err := submitAuthPassword(ctx, page, pendingPassword, challenges, authStatusCh); err != nil && !canHandleMailboxChallenge(ctx, page, err) {
 					return "", err
 				}
 				pendingPassword = ""
-				emailSubmitted = false
+				mailbox.submitted = false
 				continue
 			}
 			if strings.HasPrefix(u.Path, "/mfa-challenge/") && !mfaSubmitted && isTOTPChallenge(page) {

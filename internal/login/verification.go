@@ -34,6 +34,9 @@ func NormalizeErrorInfo(info LoginErrorInfo) LoginErrorInfo {
 		code, stage, message = LoginErrorTOTPRejected, LoginStageMFA, "TOTP 验证码被拒绝，已停止自动重试"
 	case LoginErrorVerificationCodeRejected, "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
 		code, message = LoginErrorVerificationCodeRejected, "验证码错误，验证类型待确认，已停止自动重试"
+		if stage == LoginStageEmail {
+			message = "邮箱验证码被拒绝，已停止自动重试"
+		}
 	case LoginErrorCredentialsRejected, "invalid_credentials", "incorrect_credentials":
 		code, message = LoginErrorCredentialsRejected, "登录凭据被拒绝，已停止自动重试"
 	}

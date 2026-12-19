@@ -3,9 +3,12 @@ package login
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,6 +180,44 @@ func TestVerificationWaitStopsBeforeTimeoutOrTOTP(t *testing.T) {
 	_, err := waitOAuthCallbackContext(context.Background(), page, nil, nil, 300*time.Millisecond, "", "unused")
 	if !errors.Is(err, ErrAuthPageTimeout) {
 		t.Fatalf("unknown code control was treated as TOTP: %v", err)
+	}
+}
+
+func TestMailboxChallengeWaitsForCurrentMessage(t *testing.T) {
+	const firstReceivedAt = 1797672990
+	var requests atomic.Int32
+	mailbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cache-Control") != "no-cache" {
+			t.Error("poll did not request a current response")
+		}
+		if requests.Add(1) == 1 {
+			fmt.Fprintf(w, `{"code":"111111","received_at":%d}`, firstReceivedAt-1)
+			return
+		}
+		fmt.Fprintf(w, `{"code":"022222","received_at":%d}`, firstReceivedAt)
+	}))
+	defer mailbox.Close()
+	page := verificationFixturePage{address: "https://auth.openai.com/email-verification", code: true}
+	code, receivedAt, err := waitEmailVerificationCode(context.Background(), page, mailbox.URL, firstReceivedAt, time.Now().Add(5*time.Second))
+	if err != nil || code != "022222" || receivedAt != firstReceivedAt || requests.Load() != 2 {
+		t.Fatalf("mailbox poll did not wait for the current message: at=%d requests=%d err=%v", receivedAt, requests.Load(), err)
+	}
+	info := DescribeError(mailboxWaitError(context.DeadlineExceeded))
+	if info.Code != "email_code_wait_timeout" || info.Retryable {
+		t.Fatalf("mailbox timeout classified as %+v", info)
+	}
+}
+
+func TestMailboxChallengeReportsRejectedSubmission(t *testing.T) {
+	mailbox := mailboxChallenge{submitted: true}
+	failure := &authHTTPStatusError{Status: http.StatusUnauthorized, Path: "auth.openai.com/api/accounts/email-otp/validate"}
+	info := DescribeError(mailbox.submissionRejection(failure))
+	if info.Code != LoginErrorVerificationCodeRejected || info.Stage != LoginStageEmail || info.HTTPStatus != 401 {
+		t.Fatalf("mailbox rejection lost its origin: %+v", info)
+	}
+	failure.Status = http.StatusTooManyRequests
+	if mailbox.submissionRejection(failure) != nil {
+		t.Fatal("mailbox rate limit treated as a rejected code")
 	}
 }
 
