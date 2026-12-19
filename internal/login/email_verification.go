@@ -16,10 +16,89 @@ import (
 
 type emailCodeURLContextKey struct{}
 
+const mailboxValidationURL = "https://auth.openai.com/api/accounts/email-otp/validate"
+
+const codexConsentPath = "/sign-in-with-chatgpt/codex/consent"
+
 type mailboxChallenge struct {
 	endpoint        string
 	firstReceivedAt int64
 	submitted       bool
+	submittedFrom   string
+	accepted        bool
+	continueAfter   time.Time
+	continuation    string
+}
+
+// The browser already submitted a fresh code. This observes only the issuer's
+// response to that form submission, without replaying the validation request.
+func observeMailboxValidation(page playwright.Page, profile oauthProfile, state string) <-chan string {
+	result := make(chan string, 1)
+	page.OnResponse(func(response playwright.Response) {
+		if response.URL() != mailboxValidationURL || response.Status() != http.StatusOK {
+			return
+		}
+		request := response.Request()
+		if request.Method() != http.MethodPost || request.Frame() != page.MainFrame() {
+			return
+		}
+		contentType, _ := response.HeaderValue("content-type")
+		if !strings.Contains(strings.ToLower(contentType), "application/json") {
+			return
+		}
+		go func() {
+			body, err := response.Body()
+			if err != nil {
+				return
+			}
+			continuation, accepted := mailboxContinuation(body, profile, state)
+			if !accepted {
+				return
+			}
+			select {
+			case result <- continuation:
+			default:
+			}
+		}()
+	})
+	return result
+}
+
+func mailboxContinuation(body []byte, profile oauthProfile, state string) (string, bool) {
+	var response *struct {
+		ContinueURL string          `json:"continue_url"`
+		Success     *bool           `json:"success"`
+		Error       json.RawMessage `json:"error"`
+	}
+	if len(body) > 32<<10 || json.Unmarshal(body, &response) != nil || response == nil ||
+		response.Success != nil && !*response.Success || len(response.Error) != 0 && string(response.Error) != "null" {
+		return "", false
+	}
+	if response.ContinueURL == "" {
+		return "", true
+	}
+	if _, err := profile.callbackCode(response.ContinueURL, state); err == nil {
+		return response.ContinueURL, true
+	}
+	base := &url.URL{Scheme: "https", Host: "auth.openai.com"}
+	target, err := base.Parse(response.ContinueURL)
+	if err != nil || target.Scheme != base.Scheme || target.Host != base.Host || target.User != nil || target.Fragment != "" {
+		return "", true
+	}
+	// Only known browser screens are eligible. In particular, never navigate
+	// to an unrelated origin, an API path, or an unvalidated local callback.
+	if target.Path == "/log-in/password" || strings.HasPrefix(target.Path, "/mfa-challenge/") ||
+		profile == codexOAuth && target.Path == codexConsentPath {
+		return target.String(), true
+	}
+	return "", true
+}
+
+func (m *mailboxChallenge) waitFailure(page playwright.Page, failure error) error {
+	if !m.accepted || errors.Is(failure, context.Canceled) {
+		return authPageWaitFailure(page, failure)
+	}
+	return &authRejectionError{Code: "email_oauth_continuation_timeout", Stage: "oauth", Message: "邮箱验证码已提交并获确认，但 OAuth 授权流程未完成"}
 }
 
 // NormalizeEmailCodeURL accepts the mailbox API format used by the login
@@ -110,6 +189,7 @@ func (m *mailboxChallenge) handle(ctx context.Context, page playwright.Page, dea
 	if count == 0 {
 		return true, errors.New("提交邮箱验证码失败：未找到验证按钮")
 	}
+	m.submittedFrom = page.URL()
 	if err := button.Click(playwright.LocatorClickOptions{Timeout: playwright.Float(10000)}); err != nil {
 		return true, fmt.Errorf("提交邮箱验证码失败: %w", err)
 	}
@@ -123,7 +203,7 @@ func (m *mailboxChallenge) submissionRejection(failure error) error {
 		return nil
 	}
 	var status *authHTTPStatusError
-	if !errors.As(failure, &status) || status.Path != "auth.openai.com/api/accounts/email-otp/validate" ||
+	if !errors.As(failure, &status) || status.Path != strings.TrimPrefix(mailboxValidationURL, "https://") ||
 		(status.Status != http.StatusUnauthorized && status.Status != http.StatusBadRequest) ||
 		accountStatusForAuthError(status.UpstreamCode, status.Message) != "" {
 		return nil

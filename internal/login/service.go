@@ -660,6 +660,10 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 		return nil, fmt.Errorf("生成 PKCE verifier 失败: %w", err)
 	}
 	profile := oauthProfileFor(ctx)
+	var mailboxValidation <-chan string
+	if emailCodeURLFromContext(ctx) != "" {
+		mailboxValidation = observeMailboxValidation(page, profile, state)
+	}
 	authorizeURL, err := profile.authorizeURL(state, codeVerifier)
 	if err != nil {
 		return nil, err
@@ -768,7 +772,7 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 	// Handle challenges and capture the OAuth callback.
 	emitProgress(ctx, "oauth", "正在等待登录确认")
 	log.Printf("   🎯 等待 OAuth 回调...")
-	callbackURL, err := waitOAuthCallbackWithPassword(ctx, page, callbackURLCh, cloudflareChallengeCh, s.config.Timeout, email, totpSecret, pendingPassword, mailboxAfter, authStatusCh)
+	callbackURL, err := waitOAuthCallbackWithPassword(ctx, page, callbackURLCh, cloudflareChallengeCh, s.config.Timeout, email, totpSecret, pendingPassword, mailboxAfter, mailboxValidation, authStatusCh)
 	if err != nil {
 		return nil, err
 	}
@@ -864,10 +868,10 @@ func submitAuthPassword(ctx context.Context, page playwright.Page, password stri
 }
 
 func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret string, authStatuses ...<-chan error) (string, error) {
-	return waitOAuthCallbackWithPassword(ctx, page, callbacks, challenges, timeout, email, totpSecret, "", time.Now().Unix(), authStatuses...)
+	return waitOAuthCallbackWithPassword(ctx, page, callbacks, challenges, timeout, email, totpSecret, "", time.Now().Unix(), nil, authStatuses...)
 }
 
-func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret, pendingPassword string, mailboxAfter int64, authStatuses ...<-chan error) (string, error) {
+func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret, pendingPassword string, mailboxAfter int64, mailboxValidation <-chan string, authStatuses ...<-chan error) (string, error) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	waitDeadline := time.Now().Add(timeout)
@@ -882,7 +886,7 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 	consentSubmitted := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", authPageWaitFailure(page, err)
+			return "", mailbox.waitFailure(page, err)
 		}
 		authFailure := takeAuthFailure(nil, authStatusCh)
 		if rejection := mailbox.submissionRejection(authFailure); rejection != nil {
@@ -912,9 +916,17 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 		}
 		select {
 		case <-ctx.Done():
-			return "", authPageWaitFailure(page, ctx.Err())
+			return "", mailbox.waitFailure(page, ctx.Err())
 		case callback := <-callbacks:
 			return callback, nil
+		case continuation := <-mailboxValidation:
+			if mailbox.submitted {
+				mailbox.accepted = true
+				mailbox.continuation = continuation
+				mailbox.continueAfter = time.Now().Add(1500 * time.Millisecond)
+				emitProgress(ctx, "oauth", "邮箱验证码已确认，正在继续授权")
+				log.Printf("   邮箱验证码已确认: oauth_continuation=%t", continuation != "")
+			}
 		case <-challenges:
 			if err := waitChallengeRecovery(ctx, page, challenges, authStatusCh, cloudflareError()); err != nil {
 				return "", err
@@ -933,8 +945,23 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 				return "", authFailureWithPage(page, err)
 			}
 		case <-deadline.C:
-			return "", authPageWaitFailure(page, fmt.Errorf("%w: %w：未收到 OAuth 回调（%s）", ErrUnexpectedAuthPage, ErrAuthPageTimeout, authPageSummary(page, email)))
+			return "", mailbox.waitFailure(page, fmt.Errorf("%w: %w：未收到 OAuth 回调（%s）", ErrUnexpectedAuthPage, ErrAuthPageTimeout, authPageSummary(page, email)))
 		case <-tick.C:
+			if mailbox.continuation != "" && !time.Now().Before(mailbox.continueAfter) {
+				target := mailbox.continuation
+				mailbox.continuation = ""
+				if oauthProfileFor(ctx).matchesCallback(target) {
+					return target, nil
+				}
+				// Give the site's own client transition the first chance. Use the
+				// issuer's allowlisted next page only if the form stayed put.
+				if current := page.URL(); current == mailbox.submittedFrom && current != target {
+					if err := navigateAuthorize(ctx, page, target, challenges, authStatusCh); err != nil {
+						return "", err
+					}
+					continue
+				}
+			}
 			u, err := url.Parse(page.URL())
 			if err != nil || u.Scheme != "https" || u.Host != "auth.openai.com" {
 				continue
@@ -955,7 +982,8 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 					return "", err
 				}
 				pendingPassword = ""
-				mailbox.submitted = false
+				mailbox.submitted, mailbox.accepted = false, false
+				mailbox.continuation = ""
 				continue
 			}
 			if strings.HasPrefix(u.Path, "/mfa-challenge/") && !mfaSubmitted && isTOTPChallenge(page) {
@@ -987,7 +1015,7 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 				mfaSubmitted = true
 				continue
 			}
-			if oauthProfileFor(ctx) != codexOAuth || u.Path != "/sign-in-with-chatgpt/codex/consent" || consentSubmitted {
+			if oauthProfileFor(ctx) != codexOAuth || u.Path != codexConsentPath || consentSubmitted {
 				continue
 			}
 			emitProgress(ctx, "consent", "正在确认授权")

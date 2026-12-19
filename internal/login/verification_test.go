@@ -208,6 +208,32 @@ func TestMailboxChallengeWaitsForCurrentMessage(t *testing.T) {
 	}
 }
 
+func TestMailboxContinuationValidatesDestination(t *testing.T) {
+	const state = "fixture-state"
+	for _, tc := range []struct{ target, want string }{
+		{codexConsentPath, "https://auth.openai.com" + codexConsentPath},
+		{"https://auth.openai.com/log-in/password", "https://auth.openai.com/log-in/password"},
+		{oauthRedirectURI + "?code=fixture&state=" + state, oauthRedirectURI + "?code=fixture&state=" + state},
+		{oauthRedirectURI + "?code=fixture&state=wrong", ""},
+		{"http://localhost:1234/auth/callback?code=fixture&state=" + state, ""},
+		{"https://auth.openai.com.evil.test" + codexConsentPath, ""},
+		{"https://auth.openai.com/api/accounts/email-otp/validate", ""},
+	} {
+		body := fmt.Appendf(nil, `{"continue_url":%q}`, tc.target)
+		if got, accepted := mailboxContinuation(body, codexOAuth, state); !accepted || got != tc.want {
+			t.Errorf("continuation decision for fixture %q: got %q, accepted %t", tc.target, got, accepted)
+		}
+	}
+	if _, accepted := mailboxContinuation([]byte(`{"success":false}`), codexOAuth, state); accepted {
+		t.Fatal("error response treated as verified")
+	}
+	mailbox := mailboxChallenge{accepted: true}
+	err := mailbox.waitFailure(nil, ErrAuthPageTimeout)
+	if info := DescribeError(err); info.Code != "email_oauth_continuation_timeout" || retryableLoginError(err) {
+		t.Fatalf("accepted mailbox challenge was classified for a fresh login: %+v", info)
+	}
+}
+
 func TestMailboxChallengeReportsRejectedSubmission(t *testing.T) {
 	mailbox := mailboxChallenge{submitted: true}
 	failure := &authHTTPStatusError{Status: http.StatusUnauthorized, Path: "auth.openai.com/api/accounts/email-otp/validate"}

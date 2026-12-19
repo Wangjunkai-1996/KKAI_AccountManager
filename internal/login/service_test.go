@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strconv"
@@ -486,6 +488,7 @@ func TestWaitOAuthCallbackBrowser(t *testing.T) {
 
 	const (
 		consentURL  = "https://auth.openai.com/sign-in-with-chatgpt/codex/consent"
+		mailPageURL = "https://auth.openai.com/email-verification"
 		callbackURL = "http://localhost:1455/auth/callback?code=fixture&state=fixture"
 	)
 
@@ -502,20 +505,34 @@ func TestWaitOAuthCallbackBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer browser.Close()
-	context, err := browser.NewContext()
+	browserContext, err := browser.NewContext()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer context.Close()
-	if err := context.Route("**/*", func(route playwright.Route) {
+	defer browserContext.Close()
+	var mailboxSubmissions atomic.Int32
+	if err := browserContext.Route("**/*", func(route playwright.Route) {
 		requestURL := route.Request().URL()
 		body := `<button type="button">Continue somewhere else</button><button type="button" onclick="document.body.dataset.consentClicked='true';location.href='` + callbackURL + `'"><span>Continue</span></button>`
-		if strings.HasPrefix(requestURL, "http://localhost:1455/auth/callback") {
+		contentType := "text/html"
+		switch requestURL {
+		case callbackURL:
 			body = "callback"
+		case mailPageURL:
+			// The successful request leaves the current form visible, as a
+			// client can do when it fails to follow its returned continuation.
+			body = `<input name="code"><button onclick="fetch('/api/accounts/email-otp/validate',{method:'POST',body:document.querySelector('input').value})">Verify</button>`
+		case mailboxValidationURL:
+			mailboxSubmissions.Add(1)
+			value, _ := route.Request().PostData()
+			if value != "012345" {
+				t.Error("the browser submitted the wrong fixture code")
+			}
+			body, contentType = `{"continue_url":"`+consentURL+`"}`, "application/json"
 		}
 		if err := route.Fulfill(playwright.RouteFulfillOptions{
 			Body:        body,
-			ContentType: playwright.String("text/html"),
+			ContentType: playwright.String(contentType),
 		}); err != nil {
 			t.Errorf("fulfill %s: %v", requestURL, err)
 		}
@@ -524,7 +541,7 @@ func TestWaitOAuthCallbackBrowser(t *testing.T) {
 	}
 
 	t.Run("consent click reaches callback", func(t *testing.T) {
-		page, err := context.NewPage()
+		page, err := browserContext.NewPage()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -552,8 +569,36 @@ func TestWaitOAuthCallbackBrowser(t *testing.T) {
 		}
 	})
 
+	t.Run("verified mailbox continues when the form stays visible", func(t *testing.T) {
+		firstReceivedAt := time.Now().Unix()
+		fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"code":"012345","received_at":%d}`, firstReceivedAt)
+		}))
+		defer fixture.Close()
+		ctx := context.WithValue(context.Background(), emailCodeURLContextKey{}, fixture.URL)
+		page, err := browserContext.NewPage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer page.Close()
+		callbacks := make(chan string, 1)
+		page.OnRequest(func(request playwright.Request) {
+			if codexOAuth.matchesCallback(request.URL()) {
+				callbacks <- request.URL()
+			}
+		})
+		validation := observeMailboxValidation(page, codexOAuth, "fixture")
+		if _, err := page.Goto(mailPageURL); err != nil {
+			t.Fatal(err)
+		}
+		got, err := waitOAuthCallbackWithPassword(ctx, page, callbacks, nil, 8*time.Second, "fixture@example.test", "", "", firstReceivedAt, validation)
+		if err != nil || got != callbackURL || mailboxSubmissions.Load() != 1 {
+			t.Fatalf("verified mailbox did not reach the callback once: submissions=%d error=%v", mailboxSubmissions.Load(), err)
+		}
+	})
+
 	t.Run("buffered callback skips consent", func(t *testing.T) {
-		page, err := context.NewPage()
+		page, err := browserContext.NewPage()
 		if err != nil {
 			t.Fatal(err)
 		}
