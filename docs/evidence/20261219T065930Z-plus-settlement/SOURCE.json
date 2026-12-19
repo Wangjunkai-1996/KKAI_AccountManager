@@ -1,0 +1,30 @@
+{
+  "baseline_tree": "92bef74bc627be1098babd1ad9cc582da60981a4",
+  "commit": "b758bf6250fb6a07baa1d4923bc79d9947e1c7e3",
+  "file_sha256": {
+    "auth-deploy-release.py": "4bc1bed4ae18bea1d77c6e1b0a2a7c93c2887db7e7b1b267189ea8192b87b46d",
+    "auth-reclassify-workspace-events.py": "357091c073300d57c12725acf9f0bd78863bfd3a9318c72996a502370cef27ac",
+    "auth-stage-release.py": "7d73a92f23fa0af144b30f27f03ef16bf5fc565b3e6ddd92666d2d99b28c3cb4",
+    "auth_image_rollback.py": "c090e899543ad800bc9174cddc19effcfe1db64c514ad3f551bc9a4aef9e6579",
+    "auth_inspection_gate.py": "707d8397c60288c62b59b5a06d0f38f9a48af9d02a732fee9516d487658e754a",
+    "auth_ops.py": "87087b0811dfe20761aa96c30b9dc435bec61f2d7fd670d034074a48085f9038",
+    "kkai-auth-login-smoke": "4204deb1ccb72ac786a44e8275c44968e7c13d9fccdf7a4b8016e47970a06575",
+    "openai-login-web": "3f7947af5b2b18cd29d412e39412b7d9b5b2d438ac845b69edbfd8f7590b0652",
+    "run-release.py": "c950471be60795f66d35d3d0c227ae7e443e474866f8c5614b2ea5e243382360",
+    "verify-runtime.sh": "fcf8d0538766e8bb929519fe342050f39ffa098bf74b43973736bd2b55a5fee1"
+  },
+  "overlay_sha256": {
+    "README.md": "92607c93c9e9fa6177db29171ade0e9b8eb22ba9efd97e3eb751c15afd6fee1b",
+    "cmd/server/plus_cost.go": "1ab4ba3e98f558897691df60918aae33d2a9754aee044fe955feafaab5cfedf8",
+    "cmd/server/plus_settlement.go": "e423efb2e8301db866a3402ca9c987882fb7a39aecea14ba0a9845a153c8acc7",
+    "cmd/server/plus_settlement_test.go": "942ebf04ef11175df94cec2adfe561196a7a5fd501513bcc494385cc45565078",
+    "cmd/server/plus_sync.go": "894685c7d5dad42f42bdb3aace8575e334e45e0c7464ab0ac62a079bfc4b7b5f",
+    "cmd/server/plus_sync_test.go": "81b0465231c5d48ac1878cc9aae7f0f1d853d5716a38d04be2caa8f02043b715",
+    "cmd/server/sub2_cost.go": "60d2dd84f58ef4be3d02689a92231d40783b053873d5c147fee144744bab38dd",
+    "cmd/server/sub2_import.go": "20c049864c6f8e01165ecb3ac980400c8890c941546d2fe1da085f1e1e8bae7f",
+    "internal/store/plus_cost.go": "0b9efaf3fea5ab390bc22dbdcc8873f2867a12bf710bc3daf0786915187bb27a"
+  },
+  "previous_release": "20261219T061732Z-image-plan-retry",
+  "release_id": "20261219T065930Z-plus-settlement",
+  "tree": "a10b8f0b2ada8ea95039de5d0a39995224410be6"
+}

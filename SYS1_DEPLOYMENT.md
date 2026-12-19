@@ -1,5 +1,13 @@
 # sys1 线上部署说明
 
+## 最近一次验收通过的发布（2026-12-20，北京时间）
+
+AUTH 发布 `20261219T175412Z-history-paging`（`5b53e3b`）已通过候选、即时与延迟验收。账号表先加载本地记录，再按页读取 Sub2 状态与额度。批量登录连接结束时会清除手填验证码提示及未提交输入。生产读回 2,714 条本地账号，独立巡检核对 615 个账号，发布窗口错误与服务重启均为 0。回退版本为 `20261219T160831Z-legacy-mailbox`，一致性备份为 `accounts-before-20261219T175412Z-history-paging.db`。
+
+## 历史发布：Plus 退役自动结算（2026-12-19）
+
+sys1 AUTH 已发布 `20261219T065930Z-plus-settlement`。Plus 结束后按原 Sub2 账号和固定截止时间独立结算，清退后仍可自动读历史。AUTH #4000 已结清为 $21.28321210，全部批次「仅已结束」最终倍率 0.1024。候选、即时和续做的延迟验收、独立盘点和旧版回退均通过。未改 Sub2、数据库结构或账本历史的其他字段。[发布与验收记录](docs/evidence/20261219T065930Z-plus-settlement/release-result.md)。
+
 ## 当前线上临时不可调度自动清理（2026-12-05）
 
 sys1 AUTH 已发布 `20261205T105227Z-temp-unschedulable`，应用提交 `e9f2d27` 已推送 `origin/main`。复活收尾、延迟复检与常规巡检在探测成功后清除临时不可调度并新鲜读回，允许连带清除模型级限流。仅修改 AUTH，无新迁移或依赖。
@@ -704,6 +712,19 @@ ssh sys1 'curl -fsS http://127.0.0.1:18082/health'
 6. 切换后以新服务实际环境运行浏览器 smoke，并在至少一轮巡检后延迟复核。真实账号 OAuth 仅在用户明确要求时执行；不因跳过 OAuth 而跳过服务健康、认证边界、有效路由、巡检进度、数据库完整性、回滚准备或错误日志检查。`browser_runtime_permission`、panic、数据库与存储错误必须进入日志聚合；仅统计 OAuth HTTP 401/403/5xx 会漏掉浏览器初始化故障。
 7. 用户已要求禁止自动回滚。验收失败时保留新版本和证据，诊断并修复；只有获得用户明确回滚指示后才原子切回已验证的 release。切回前重新确认无在途单次任务，回滚只切版本，不覆盖业务数据库；单一运行环境权限错误可保留证据后原地修复并完成相同验收。
 8. 不把账号凭据、代理密码、token 或浏览器任意错误正文写入发布记录。只保留固定错误分类与脱敏指标。
+9. sys1 的 `openai-login-release-prune.timer` 每小时检查发布目录。当前版通过延迟验收且实际在运行时，保留当前版、其回滚版、最近 3 份其他版本，以及被进程引用、最近 1 小时有变动或最近 48 小时有候选目录更新的版本。旧候选超过保护期后需重新暂存。清理时先将旧版本的验收记录、源码快照等非运行文件归档到仅 root 可访问的 `/opt/openai-login/release-history`。随后可清除已归档版本闲置 48 小时以上且无进程引用的隔离候选副本。对 `/tmp` 和 `/var/tmp` 中已验收的 AUTH 上传目录，只清理闲置超过 24 小时且与验收记录或正式产物 SHA-256 匹配的指定文件。正式数据库、密钥和备份保持原样。
+
+清理服务使用 `scripts/auth-prune-releases.py`、`scripts/auth_ops.py` 和 `scripts/temporary_artifacts.py`，安装在 `/usr/local/libexec/openai-login/`。对应 unit 位于 `scripts/systemd/`。不带 `--apply` 时仅输出计划。标准暂存和发布脚本会自动获取 `/opt/openai-login/.release-operation.lock`。绕过标准脚本的生产切换、回滚或延迟验收也须持有同一把独占锁，覆盖完整操作。不要删除锁文件。
+
+图服临时上传包由同目录的 `prune-image-uploads.py` 和独立的 `kkai-image-upload-prune.timer` 每天 UTC 05:45 检查。只删除超过 7 天、符合目录命名约定、无进程引用、清单与文件哈希一致且同一镜像仍在 Docker 中并无容器引用的 `image.tar.gz`。保留清单和脚本。发布锁忙时跳过。此任务不会删除 Docker 镜像、容器或数据卷。
+
+图服镜像另由 `kkai-image-tag-prune.timer` 每天 UTC 06:00 运行 `prune-image-tags.py --apply`。只处理 `kkai/chatgpt-web-image` 的日期标签，保留最近五版、七天内的版本、所有容器引用、Compose 和发布记录保护的镜像。当前服务不健康、回滚身份不匹配或无法获取发布锁时停止清理。只按标签删除，不强制删除，不清理父镜像或数据卷。旧版本的历史记录保留，超出窗口的镜像需要重新准备才可使用。
+
+```bash
+ssh sys1 'sudo -n python3 -B /usr/local/libexec/openai-login/auth-prune-releases.py'
+ssh sys1 'sudo -n python3 -B /usr/local/libexec/openai-login/prune-image-uploads.py'
+ssh sys1 'sudo -n journalctl -u openai-login-release-prune.service -n 20 --no-pager'
+```
 
 本地构建 smoke（只编译，不启动浏览器）：
 

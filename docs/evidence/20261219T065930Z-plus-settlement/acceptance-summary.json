@@ -1,0 +1,48 @@
+{
+    "backup": "accounts-before-20261219T065930Z-plus-settlement.db",
+    "batch": {
+        "active": 46,
+        "count": 50,
+        "net_fen": 27450,
+        "pending": 0,
+        "ratio": "0.0624",
+        "recorded_usd": 4399.44106096,
+        "review": 0,
+        "unpriced": 0
+    },
+    "ended": {
+        "active": 0,
+        "count": 22,
+        "net_fen": 9446,
+        "pending": 0,
+        "ratio": "0.1024",
+        "recorded_usd": 922.3246832,
+        "review": 0,
+        "unpriced": 0
+    },
+    "inspection_generation": 26788,
+    "journal_errors": {
+        "browser_runtime_permission": 0,
+        "database_locked": 0,
+        "fatal": 0,
+        "listen_failure": 0,
+        "login_failed": 0,
+        "oauth_401": 0,
+        "oauth_403": 0,
+        "oauth_5xx": 0,
+        "panic": 0,
+        "storage_failure": 0
+    },
+    "release": "20261219T065930Z-plus-settlement",
+    "restart_count": "0",
+    "rollback": "20261219T061732Z-image-plan-retry",
+    "target": {
+        "account_id": 4000,
+        "checked_at": 1797663779,
+        "price_fen": 549,
+        "refund_fen": 0,
+        "review": false,
+        "settled": true,
+        "usd": 21.283212100000004
+    }
+}
