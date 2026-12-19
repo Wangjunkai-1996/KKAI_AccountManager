@@ -129,6 +129,7 @@ type LoginRequest struct {
 	Password        string                 `json:"password"`
 	TotpSecret      string                 `json:"totp_secret"`
 	EmailCodeURL    string                 `json:"email_code_url"`
+	ManualEmailCode bool                   `json:"manual_email_code,omitempty"`
 	Proxy           string                 `json:"proxy"`
 	UpstreamProxy   string                 `json:"upstream_proxy"`
 }
@@ -263,6 +264,7 @@ func runServer() error {
 	mux.HandleFunc("/api/account-checks/", corsMiddleware(accountChecker.handleAction))
 	mux.HandleFunc("/api/login", corsMiddleware(handleLogin(service)))
 	mux.HandleFunc("/api/login/stream", corsMiddleware(handleLoginStream(service)))
+	mux.HandleFunc("/api/login/email-code", handleManualEmailCode)
 	mux.HandleFunc("/api/proxy-check", corsMiddleware(handleProxyCheck(service)))
 	mux.HandleFunc("/api/history/login", corsMiddleware(handleHistoryLogin(service)))
 	mux.HandleFunc("/api/history/usage", corsMiddleware(sub2Importer.handleRecentAccountCosts))
@@ -426,6 +428,9 @@ func handleLoginRequest(service *login.Service, stream bool) http.HandlerFunc {
 
 			if stream {
 				log.Printf("📧 收到登录请求: %s", maskEmail(req.Email))
+				if req.ManualEmailCode && req.EmailCodeURL != "" {
+					r = r.WithContext(context.WithValue(r.Context(), manualEmailStreamKey{}, true))
+				}
 				serveLoginStream(w, r, func(ctx context.Context) (*login.LoginResult, error) {
 					return runWithHistory(ctx, req, func(ctx context.Context) (*login.LoginResult, error) {
 						ctx = login.WithEmailCodeURL(ctx, req.EmailCodeURL)
@@ -560,6 +565,13 @@ func serveLoginStream(w http.ResponseWriter, r *http.Request, run func(context.C
 		default:
 		}
 	})
+	var manualRequests chan manualEmailCodeEvent
+	if enabled, _ := ctx.Value(manualEmailStreamKey{}).(bool); enabled {
+		if session, ok := ctx.Value(adminSessionKey{}).(adminSessionProof); ok {
+			manualRequests = make(chan manualEmailCodeEvent)
+			progressCtx = login.WithManualEmailCode(progressCtx, waitForManualEmailCode(session, manualRequests))
+		}
+	}
 	type loginOutcome struct {
 		result *login.LoginResult
 		err    error
@@ -595,6 +607,10 @@ func serveLoginStream(w http.ResponseWriter, r *http.Request, run func(context.C
 		select {
 		case progress := <-progressCh:
 			if !sendProgress(progress) {
+				return
+			}
+		case event := <-manualRequests:
+			if !writeEvent(event) {
 				return
 			}
 		case outcome := <-outcomeCh:

@@ -313,7 +313,9 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	}
 	proxy, err := savedLoginProxy(ctx, task.AccountID, credentials.Proxy, s.checkProxy, true)
 	if err != nil {
-		s.loginFailure(task, err, classifyRecoveryLoginError(err).Code, "")
+		info := login.DescribeError(err)
+		info.Code = classifyRecoveryLoginError(err).Code
+		s.loginFailure(task, err, info, "")
 		return
 	}
 	if err = s.store.BeginImageLoginBrowserAttempt(ctx, task); err != nil {
@@ -335,7 +337,7 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 		return
 	}
 	if loginErr != nil {
-		s.loginFailure(task, loginErr, login.DescribeError(loginErr).Code, credentials.Email, browser.snapshot())
+		s.loginFailure(task, loginErr, login.DescribeError(loginErr), credentials.Email, browser.snapshot())
 		return
 	}
 	if result == nil || result.AccessToken == "" || result.RefreshToken == "" {
@@ -355,12 +357,24 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	}
 }
 
-func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, code, submittedEmail string, evidence ...store.ImageLoginBrowserObservation) {
+func (s *imageSupplyService) loginFailure(task store.ImageTask, failure error, info login.LoginErrorInfo, submittedEmail string, evidence ...store.ImageLoginBrowserObservation) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	info := login.DescribeError(failure)
-	detail := store.Failure{Stage: info.Stage, Code: code, HTTPStatus: info.HTTPStatus, Retryable: info.Retryable}
+	detail := store.Failure{Stage: info.Stage, Code: info.Code, HTTPStatus: info.HTTPStatus, Retryable: info.Retryable}
 	terminal, httpStatus, official := login.WebImageTerminal(failure, submittedEmail)
 	state, reason, next := confirmationFailure(failure, task.Attempts)
+	if !official && submittedEmail != "" && info.AccountStatus == "" && info.Code == "username_already_exists" &&
+		(info.HTTPStatus == http.StatusBadRequest || info.HTTPStatus == 0 && info.Stage == "oauth") {
+		// The upstream signup collision can also surface on a login. Retry once
+		// on the same binding and preserve the actual code if it fails again.
+		state, reason = store.PlanRetryWait, info.Code
+		delay := time.Minute
+		var upstream interface{ RetryAfterDuration() time.Duration }
+		if errors.As(failure, &upstream) {
+			delay = max(delay, upstream.RetryAfterDuration())
+		}
+		at := time.Now().UTC().Add(delay)
+		next = &at
+	}
 	stopReason := ""
 	if !official && (state == store.PlanRequiresAction || task.Attempts >= 2) {
 		stopReason = reason

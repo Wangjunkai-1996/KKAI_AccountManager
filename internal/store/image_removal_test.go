@@ -41,7 +41,7 @@ func TestImageRemovalAtomicAndReplay(t *testing.T) {
  BEGIN SELECT RAISE(ABORT,'fixture link failed'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.StopImageLoginFailure(ctx, task, failure, failure.Code); err == nil {
+	if _, err := s.SettleImageLoginFailure(ctx, task, failure, ""); err == nil {
 		t.Fatal("injected link error unexpectedly committed")
 	}
 	checkCounts(0)
@@ -51,8 +51,8 @@ func TestImageRemovalAtomicAndReplay(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, "DROP TRIGGER reject_pool_link"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.StopImageLoginFailure(ctx, task, failure, failure.Code); err != nil {
-		t.Fatal(err)
+	if settled, err := s.SettleImageLoginFailure(ctx, task, failure, ""); !settled || err != nil {
+		t.Fatalf("confirmed email verification did not end login and request removal: %v, %v", settled, err)
 	}
 	if err := s.StopImageLoginFailure(ctx, task, failure, failure.Code); !errors.Is(err, ErrImageStale) {
 		t.Fatalf("duplicate settlement %v", err)

@@ -29,6 +29,7 @@ import (
 const recoveryClientID = sub2OAuthClientID
 
 const recoveryAuthPageTimeoutMaxFailures = 3
+const recoveryWorkerCount = 2
 
 var (
 	errRecoveryNotCandidate = errors.New("当前账号没有可继续的恢复任务")
@@ -47,6 +48,8 @@ type sub2RecoveryService struct {
 	cancel                  context.CancelFunc
 	wg                      sync.WaitGroup
 	wake                    chan struct{}
+	recoveryWake            chan struct{}
+	activeRecoveryTargets   sync.Map
 	paused                  atomic.Bool
 	autoRecovery            atomic.Bool
 	checker                 *accountCheckService
@@ -105,7 +108,8 @@ func (e *sub2APIError) Error() string {
 
 func newSub2RecoveryService(history *store.Store, loginService *login.Service, importer *sub2ImportService) *sub2RecoveryService {
 	ctx, cancel := context.WithCancel(context.Background())
-	service := &sub2RecoveryService{store: history, sub2: importer, timeout: 6 * time.Minute, ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), monitorWake: make(chan struct{}, 1)}
+	service := &sub2RecoveryService{store: history, sub2: importer, timeout: 6 * time.Minute, ctx: ctx, cancel: cancel,
+		wake: make(chan struct{}, 1), recoveryWake: make(chan struct{}, 1), monitorWake: make(chan struct{}, 1)}
 	service.monitorState.MonitorInstance = rand.Text()
 	service.autoRecovery.Store(envBool("AUTH_AUTO_RECOVERY"))
 	if history != nil {
@@ -143,9 +147,12 @@ func (s *sub2RecoveryService) Start() {
 	if s == nil || s.store == nil || (!s.configured() && s.loginWithProxies == nil) {
 		return
 	}
-	s.wg.Add(2)
+	s.wg.Add(2 + recoveryWorkerCount)
 	go s.worker()
 	go s.monitor()
+	for range recoveryWorkerCount {
+		go s.runWorker(s.recoveryWake, s.processNextRecovery)
+	}
 	s.notify()
 }
 
@@ -162,49 +169,55 @@ func (s *sub2RecoveryService) notify() {
 	case s.wake <- struct{}{}:
 	default:
 	}
+	select {
+	case s.recoveryWake <- struct{}{}:
+	default:
+	}
 }
 
 func (s *sub2RecoveryService) worker() {
+	next := 0
+	s.runWorker(s.wake, func() bool { return s.processNextWork(&next) })
+}
+
+func (s *sub2RecoveryService) runWorker(wake <-chan struct{}, work func() bool) {
 	defer s.wg.Done()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	next := 0
 	for s.ctx.Err() == nil && !s.paused.Load() {
-		if s.processNextWork(&next) {
+		if work() {
 			continue
 		}
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-s.wake:
+		case <-wake:
 		case <-ticker.C:
 		}
 	}
 }
 
-// A successful turn yields to the next class. Empty or deferred queues do not
-// monopolize the worker; a storage pause stops every subsequent claim.
+// Maintenance rotates serially without blocking the recovery and delivery
+// verification workers. A storage pause stops subsequent claims in both.
 func (s *sub2RecoveryService) processNextWork(next *int) bool {
-	for n := 0; n < 5; n++ {
+	for n := 0; n < 4; n++ {
 		if s.ctx.Err() != nil || s.paused.Load() {
 			return false
 		}
-		queue := (*next + n) % 5
+		queue := (*next + n) % 4
 		var worked bool
 		switch queue {
 		case 0:
-			worked = s.processNextRecovery()
-		case 1:
 			worked = s.processNextCredentialRepair()
-		case 2:
+		case 1:
 			worked = s.configured() && s.processNextRecheck()
-		case 3:
+		case 2:
 			worked = s.processNextInspection()
-		case 4:
+		case 3:
 			worked = s.processNextTempCleanup()
 		}
 		if worked {
-			*next = (queue + 1) % 5
+			*next = (queue + 1) % 4
 			return true
 		}
 	}
@@ -216,7 +229,7 @@ func (s *sub2RecoveryService) processNextRecovery() bool {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-	tasks, err := s.store.ListAccountRecoveryTasksForDestination(ctx, store.RecoveryQueued, 1, s.sub2.destinationKey)
+	tasks, err := s.store.ListAccountRecoveryTasksForDestination(ctx, store.RecoveryQueued, 32, s.sub2.destinationKey)
 	cancel()
 	if err != nil {
 		if !retryStorageRead(s.ctx, err) && s.ctx.Err() == nil {
@@ -224,18 +237,13 @@ func (s *sub2RecoveryService) processNextRecovery() bool {
 		}
 		return false
 	}
-	if len(tasks) == 0 {
-		return false
-	}
-	claimCtx, claimCancel := context.WithTimeout(s.ctx, 5*time.Second)
-	task, err := s.store.ClaimAccountRecoveryTask(claimCtx, tasks[0].ID)
-	claimCancel()
-	if err == nil {
-		s.process(task)
-		return true
-	}
-	if !errors.Is(err, store.ErrAccountRecoveryNotQueued) && !(errors.Is(err, store.ErrQueueDeferred) && retryStorageRead(s.ctx, err)) {
-		s.pauseRecovery(tasks[0].ID, err)
+	for _, task := range tasks {
+		if s.ctx.Err() != nil || s.paused.Load() {
+			return false
+		}
+		if s.process(task) {
+			return true
+		}
 	}
 	return false
 }
@@ -557,27 +565,66 @@ func (s *sub2RecoveryService) validateCandidate(ctx context.Context, accountID i
 	return check.ID, nil
 }
 
-func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
+func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) bool {
+	// Older bindings can point at the same Sub2 ID. The account lease alone
+	// would not serialize those tasks if their local account IDs differ.
+	if _, busy := s.activeRecoveryTargets.LoadOrStore(task.Sub2AccountID, struct{}{}); busy {
+		return false
+	}
+	defer s.activeRecoveryTargets.Delete(task.Sub2AccountID)
+
 	ctx, cancel := context.WithTimeout(s.ctx, s.timeout)
 	defer cancel()
+	claimCtx, cancelClaim := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelClaim()
+	lease, err := s.store.AcquireAccountRecovery(claimCtx, task.AccountID)
+	if err != nil {
+		switch {
+		case task.State == store.RecoveryQueued:
+			// Another owner may still be committing the delivery handoff.
+			// Leave its task queued without counting a retry.
+			if !errors.Is(err, store.ErrAccountBusy) && !recoveryTaskGone(err) && s.ctx.Err() == nil {
+				s.stopRecoveryRead(task.ID, err)
+			}
+		case errors.Is(err, store.ErrAccountNotFound):
+			s.recordRecoveryFailure(task, store.RecoveryValidating, &recoveryOperationError{Code: "account_missing", RequiresAction: true})
+		case errors.Is(err, store.ErrAccountBusy):
+			s.recordRecoveryFailure(task, store.RecoveryValidating, &recoveryOperationError{Code: "account_busy"})
+		default:
+			s.recordRecoveryFailure(task, store.RecoveryValidating, &recoveryStorageReadError{err})
+		}
+		return false
+	}
+	defer lease.Release()
+	if task.State == store.RecoveryQueued {
+		if s.paused.Load() || claimCtx.Err() != nil {
+			return false
+		}
+		claimed, err := s.store.ClaimAccountRecoveryTask(claimCtx, task.ID)
+		if err != nil {
+			if !recoveryTaskGone(err) && !errors.Is(err, store.ErrAccountRecoveryNotQueued) &&
+				!(errors.Is(err, store.ErrQueueDeferred) && retryStorageRead(s.ctx, err)) {
+				s.pauseRecovery(task.ID, err)
+			}
+			return false
+		}
+		task = claimed
+	}
+	cancelClaim()
+	if s.paused.Load() || s.ctx.Err() != nil {
+		return false
+	}
+	s.processClaimed(ctx, task, lease)
+	return true
+}
+
+func (s *sub2RecoveryService) processClaimed(ctx context.Context, task store.AccountRecoveryTask, lease *store.AccountRecoveryLease) {
 	if task.ManualAttempt() {
 		ctx = login.WithSingleAttempt(ctx)
 		task.RetryAction = task.ExecutionRetryAction()
 	}
 	fail := func(stage string, err error) { s.recordRecoveryFailure(task, stage, err) }
 	require := func(stage, code string) { fail(stage, &recoveryOperationError{Code: code, RequiresAction: true}) }
-	lease, err := s.store.AcquireAccountRecovery(ctx, task.AccountID)
-	if err != nil {
-		if errors.Is(err, store.ErrAccountNotFound) {
-			require(store.RecoveryValidating, "account_missing")
-		} else if errors.Is(err, store.ErrAccountBusy) {
-			fail(store.RecoveryValidating, &recoveryOperationError{Code: "account_busy"})
-		} else {
-			fail(store.RecoveryValidating, &recoveryStorageReadError{err})
-		}
-		return
-	}
-	defer lease.Release()
 	currentTask, err := s.store.GetAccountRecoveryTaskByID(ctx, task.ID)
 	if err != nil {
 		if !recoveryTaskGone(err) {
@@ -589,6 +636,9 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		return
 	}
 	workspacePaused := func() bool {
+		if s.paused.Load() || s.ctx.Err() != nil {
+			return true
+		}
 		paused, err := s.store.PauseWorkspaceRecoveryIfDisabled(ctx, task.ID)
 		if err != nil {
 			s.pauseRecovery(task.ID, err)
@@ -752,6 +802,9 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 			return
 		}
 		var pause map[string]any
+		if s.paused.Load() {
+			return
+		}
 		if err := s.setSchedulableReceipt(ctx, task.Sub2AccountID, false, &pause); err != nil {
 			fail(store.RecoveryDisablingSchedule, err)
 			return
@@ -1095,6 +1148,9 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) {
 		require(store.RecoveryEnablingSchedule, "initial_groups_unconfirmed")
 		return
 	}
+	if s.paused.Load() {
+		return
+	}
 	if err := s.setSchedulable(ctx, task.Sub2AccountID, true); err != nil {
 		s.pauseRecoverySchedule(task, account, binding)
 		fail(store.RecoveryEnablingSchedule, err)
@@ -1220,6 +1276,9 @@ func (s *sub2RecoveryService) loginAgain(ctx context.Context, task store.Account
 	}
 	if value, known := boolField(loginDetail, "schedulable"); !known || value || recoveryAccountDisabled(loginDetail) {
 		return out, &recoveryOperationError{Code: "manual_pause", RequiresAction: true}
+	}
+	if s.paused.Load() {
+		return out, &recoveryOperationError{Code: "interrupted"}
 	}
 	persistCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	_, attempt, err := lease.BeginAttempt(persistCtx, store.Credentials{Email: credentials.Email, Password: credentials.Password, TOTPSecret: credentials.TOTPSecret, EmailCodeURL: credentials.EmailCodeURL, Proxy: credentials.Proxy, ExistingAccountID: account.ID, SingleAttempt: login.IsSingleAttempt(ctx)})
@@ -1393,6 +1452,9 @@ func (s *sub2RecoveryService) setSchedulableReceipt(ctx context.Context, id int6
 type recoveryApplyCheckpointError struct{ error }
 
 func (s *sub2RecoveryService) applyCredentials(ctx context.Context, task store.AccountRecoveryTask, binding store.Sub2Import, credentials recoveryOAuthCredentials) error {
+	if s.paused.Load() {
+		return &recoveryOperationError{Code: "interrupted"}
+	}
 	if failure, err := s.automationFailure(ctx, task.AccountID); err != nil {
 		return err
 	} else if failure != nil {

@@ -221,6 +221,53 @@ func (s *Store) GetPlusCost(ctx context.Context, destination string, accountID i
 	return scanPlusCost(s.db.QueryRowContext(ctx, plusCostSelect+` AND c.account_id=? ORDER BY c.id DESC LIMIT 1`, destination, accountID), destination)
 }
 
+// An ended, unsettled row is durable work. Its pinned binding identifies past
+// usage even when the live import is gone or that AUTH account is imported again.
+type PlusSettlement struct {
+	ID, RemoteID, StartedAt, EndedAt int64
+	Destination, Operation           string
+	USD                              *float64
+	CheckedAt                        int64
+}
+
+const plusCanSettle = `c.pending=0 AND c.excluded=0 AND c.settled=0
+	AND c.ended_at>=c.started_at AND c.started_at>0 AND c.remote_id>0 AND c.operation<>''
+	AND NOT EXISTS(SELECT 1 FROM sub2_imports i WHERE i.destination_key=c.destination
+	 AND i.sub2_account_id=c.remote_id AND i.account_id<>c.account_id)
+	AND NOT EXISTS(SELECT 1 FROM plus_costs other WHERE other.destination=c.destination AND other.remote_id=c.remote_id
+	 AND other.id<>c.id AND other.excluded=0 AND (other.account_id<>c.account_id OR
+	 (other.started_at<c.ended_at AND (other.ended_at=0 OR other.ended_at>c.started_at))))`
+
+func (s *Store) ListPlusSettlements(ctx context.Context, destination string, oldestEnd, newestEnd int64) ([]PlusSettlement, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT c.id,c.remote_id,c.started_at,c.ended_at,c.destination,c.operation,c.usd,c.checked_at
+	FROM plus_costs c WHERE c.destination=? AND c.ended_at BETWEEN ? AND ? AND `+plusCanSettle+` ORDER BY c.ended_at,c.id`,
+		destination, oldestEnd, newestEnd)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PlusSettlement
+	for rows.Next() {
+		var row PlusSettlement
+		if err := rows.Scan(&row.ID, &row.RemoteID, &row.StartedAt, &row.EndedAt, &row.Destination, &row.Operation, &row.USD, &row.CheckedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SettlePlusUsage(ctx context.Context, row PlusSettlement, usd float64, checkedAt int64) error {
+	if math.IsNaN(usd) || math.IsInf(usd, 0) || usd < 0 || checkedAt < max(row.EndedAt, row.CheckedAt) {
+		return ErrInvalidPlusCost
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE plus_costs AS c SET usd=?,checked_at=?,settled=1
+	WHERE c.id=? AND c.destination=? AND c.remote_id=? AND c.operation=? AND c.started_at=? AND c.ended_at=?
+	AND c.checked_at=? AND `+plusCanSettle, usd, checkedAt, row.ID, row.Destination, row.RemoteID, row.Operation,
+		row.StartedAt, row.EndedAt, row.CheckedAt)
+	return err
+}
+
 // A request begun before a cutoff or another successful read cannot overwrite
 // the newer snapshot. No network call occurs inside a store transaction.
 func (s *Store) SavePlusUsage(ctx context.Context, row PlusCost, usd float64, checkedAt int64) error {

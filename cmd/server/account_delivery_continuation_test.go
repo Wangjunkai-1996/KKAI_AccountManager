@@ -21,6 +21,7 @@ type firstDeliveryFixture struct {
 	mu                                          sync.Mutex
 	posts                                       int
 	exists, visible, loseReply, incompleteReply bool
+	createReplyStatus                           int
 	payload                                     sub2DataImportRequest
 	groups                                      []int64
 	loginGroups, groupsDuringValidation         []int64
@@ -53,6 +54,10 @@ func newFirstDeliveryFixture(t *testing.T) *firstDeliveryFixture {
 			f.detailWorkspace = x.payload.Data.Accounts[0].Credentials["chatgpt_account_id"].(string)
 			if x.loseReply {
 				w.WriteHeader(503)
+				return
+			}
+			if x.createReplyStatus != 0 {
+				w.WriteHeader(x.createReplyStatus)
 				return
 			}
 			if x.incompleteReply {
@@ -219,12 +224,18 @@ func TestAccountDeliveryManualRepairCreatesOnce(t *testing.T) {
 }
 
 func TestAccountDeliveryLostCreateReloginRestartReconciles(t *testing.T) {
-	for _, reply := range []string{"lost", "incomplete"} {
+	for _, reply := range []string{"lost", "incomplete", "timeout", "conflict"} {
 		t.Run(reply, func(t *testing.T) {
 			x := newFirstDeliveryFixture(t)
 			x.visible = false
 			x.loseReply = reply == "lost"
 			x.incompleteReply = reply == "incomplete"
+			switch reply {
+			case "timeout":
+				x.createReplyStatus = http.StatusRequestTimeout
+			case "conflict":
+				x.createReplyStatus = http.StatusConflict
+			}
 			first := x.login(t, "old", false)
 			x.delivery.process(context.Background(), first)
 			binding, err := x.f.store.GetSub2Import(context.Background(), "fixture", first.AccountID)

@@ -54,12 +54,17 @@
         return minutes + ' 分钟';
     }
 
-    function estimatedReset(supply, now = Date.now()) {
+    function currentReset(supply, now) {
         const reset = milliseconds(supply.quota_reset_at);
-        if (supply.quota_remaining !== 0 || Object.hasOwn(supply, 'quota_mode') || supply.stale ||
-            Object.hasOwn(supply, 'dispatch_block_reason') && supply.dispatch_block_reason !== 'quota_zero' ||
+        if (Object.hasOwn(supply, 'quota_mode') || supply.stale ||
             !(reset > now) || supply.quota_checked_at != null && !(reset > milliseconds(supply.quota_checked_at))) return null;
         return supply.quota_reset_at;
+    }
+
+    function estimatedReset(supply, now = Date.now()) {
+        if (supply.quota_remaining !== 0 ||
+            Object.hasOwn(supply, 'dispatch_block_reason') && supply.dispatch_block_reason !== 'quota_zero') return null;
+        return currentReset(supply, now);
     }
 
     function updateCountdowns(root) {
@@ -249,7 +254,11 @@
             stamp.dataset.resetAt = String(resetAt);
             reset.append(stamp);
             inspectable(reset, 'reset-' + cycleKey, '预计重置', '北京时间 ' + fullDate.format(resetAt));
-        } else reset.append(el('span', '', '时间未知'));
+        } else {
+            const availableWithReset = canDispatch && remaining > 0 && !Object.hasOwn(supply, 'dispatch_block_reason') &&
+                currentReset(supply, readAt);
+            reset.append(el('span', '', availableWithReset ? '额度未用完' : '时间未知'));
+        }
         grid.append(account, generated, meter, reset, when);
         section.append(grid, detail, accountDetail);
         section.addEventListener('pointerleave', () => {

@@ -1223,12 +1223,51 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal(run('accounts[0].status'), 'success');
     assert.equal(run('accounts[0].historyID'), '9001', 'the persisted account ID is read from SSE result.data');
     assert.match(run('deliveryStatusText(accounts[0].delivery)'), /交付状态暂未确认/, 'a missing task cannot become endless loading or a false completion');
-    const statusState = Object.fromEntries(['icon', 'email', 'message', 'delivery', 'stage', 'progressContainer', 'progressBar', 'progressLabel', 'timings', 'time', 'actions'].map(key => [key, new Element()]));
+    const statusState = Object.fromEntries(['icon', 'email', 'message', 'delivery', 'emailCode', 'stage', 'progressContainer', 'progressBar', 'progressLabel', 'timings', 'time', 'actions'].map(key => [key, new Element()]));
     statusState.progressBar.style = {};
+    statusState.emailCode.hidden = true;
     context.statusState = statusState;
     run('updateStatusRow(accounts[0], statusState)');
     assert.match(statusState.message.textContent, /登录成功/);
     assert.match(statusState.delivery.textContent, /交付状态暂未确认/);
+    assert.equal(statusState.emailCode.hidden, true, 'finished rows do not accept email codes');
+    const emailForm = statusState.emailCode;
+    const codeInput = new Element(), codeButton = new Element(), codeFeedback = new Element();
+    emailForm.elements = { namedItem: () => codeInput };
+    emailForm.querySelector = selector => selector === 'button' ? codeButton : codeFeedback;
+    emailForm.reset = () => { codeInput.value = ''; };
+    context.manualAccount = { id: 90, status: 'processing', email: 'manual@example.test', email_code_url: 'https://api.icmail.pro/api/free/v4/getcode?id=fixture' };
+    const beforeManualFetch = context.fetch;
+    let manualStream;
+    context.fetch = async (url, options) => {
+        if (url === '/api/login/stream') {
+            assert.equal(JSON.parse(options.body).manual_email_code, true);
+            return { ok: true, headers: new Map([['content-type', 'text/event-stream']]), body: new ReadableStream({
+                start(controller) {
+                    manualStream = controller;
+                    controller.enqueue(new TextEncoder().encode('data: {"type":"manual_email_code","challenge_id":"fixture-id"}\n\n'));
+                }
+            }) };
+        }
+        if (url === '/api/login/email-code') {
+            assert.deepEqual(JSON.parse(options.body), { challenge_id: 'fixture-id', code: '012345' });
+            return { ok: true, status: 204 };
+        }
+        return beforeManualFetch(url, options);
+    };
+    const awaitingCode = run('loginAccount(manualAccount, "", new AbortController().signal)');
+    await flush();
+    run('updateStatusRow(manualAccount, statusState)');
+    assert.equal(emailForm.hidden, false, 'the live challenge reveals the row input');
+    codeInput.value = '012345';
+    await run('submitManualEmailCode(manualAccount, statusState.emailCode)');
+    run('updateStatusRow(manualAccount, statusState)');
+    assert.equal(emailForm.hidden, true);
+    assert.equal(codeInput.value, '', 'submitted code is cleared');
+    manualStream.enqueue(new TextEncoder().encode('data: {"type":"result","success":true}\n\n'));
+    manualStream.close();
+    assert.equal((await awaitingCode).success, true, 'the existing request reaches its result');
+    context.fetch = beforeManualFetch;
     const retryAt = new Date(Date.now() + 60000).toISOString();
     deliveries = { 9001: { id: 91, account_id: 9001, state: 'retry_wait', retry_action: 'resume', next_retry_at: retryAt, last_error: '网络超时' },
         9002: { id: 92, account_id: 9002, state: 'completed' } };

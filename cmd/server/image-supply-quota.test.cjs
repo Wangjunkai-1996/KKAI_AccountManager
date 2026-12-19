@@ -199,6 +199,14 @@ test('only an exhausted balance with a future reset has a countdown, without los
     const countdown = render(exhausted).byClass('qs-countdown')[0];
     assert.equal(countdown.tagName, 'button');
     assert.match(countdown.text, /14 小时/);
+    const available = {quota_remaining: 3, quota_reset_at: reset};
+    const recorded = render(available).byClass('qs-countdown')[0];
+    assert.equal(recorded.tagName, 'span');
+    assert.match(recorded.text, /额度未用完/);
+    for (const fields of [{stale: true}, {quota_reset_at: null}, {quota_reset_at: previousReset},
+        {quota_checked_at: reset}, {dispatch_block_reason: 'generation_lease'}]) {
+        assert.match(render({...available, ...fields}).byClass('qs-countdown')[0].text, /时间未知/);
+    }
     for (const fields of [{quota_remaining: 1}, {quota_remaining: null, quota_mode: 'unreported'},
         {stale: true}, {quota_reset_at: previousReset}, {quota_checked_at: reset}, {dispatch_block_reason: 'generation_lease'}]) {
         const hidden = render({...exhausted, ...fields}).byClass('qs-countdown')[0];

@@ -119,7 +119,7 @@ func (s *sub2ImportService) handleRecentAccountCosts(w http.ResponseWriter, r *h
 					stats = s.recentAccountCost(ctx, remoteID)
 					if s.plusEnabled.Load() && !stats.readAt.IsZero() && !stats.Stale {
 						if row, err := s.store.GetPlusCost(ctx, s.destinationKey, id); err == nil && row.EndedAt == 0 && row.RemoteID == remoteID {
-							s.savePlusCost(ctx, row, stats, false)
+							s.savePlusCost(ctx, row, stats)
 						}
 					}
 				}

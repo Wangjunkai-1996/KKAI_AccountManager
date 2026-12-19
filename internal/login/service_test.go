@@ -602,6 +602,44 @@ func TestWaitOAuthCallbackBrowser(t *testing.T) {
 		}
 	})
 
+	t.Run("manual email input stays on the original challenge", func(t *testing.T) {
+		page, err := browserContext.NewPage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer page.Close()
+		if _, err := page.Goto(mailPageURL); err != nil {
+			t.Fatal(err)
+		}
+		validation := observeMailboxValidation(page, codexOAuth, "fixture")
+		before := mailboxSubmissions.Load()
+		mailbox := mailboxChallenge{endpoint: "http://unused.invalid", waitUntil: time.Now().Add(-time.Second)}
+		ctx := WithManualEmailCode(context.Background(), func(context.Context) (string, error) {
+			return "012345", nil
+		})
+		if handled, err := mailbox.checkPage(ctx, page); !handled || err != nil || !mailbox.submitted {
+			t.Fatalf("manual email input failed: handled=%t error=%v", handled, err)
+		}
+		select {
+		case continuation := <-validation:
+			if continuation != consentURL || mailboxSubmissions.Load() != before+1 {
+				t.Fatal("the code was not accepted by the original verification form")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("verification response missing")
+		}
+
+		mailbox = mailboxChallenge{endpoint: "http://unused.invalid", waitUntil: time.Now().Add(-time.Second)}
+		ctx = WithManualEmailCode(context.Background(), func(context.Context) (string, error) {
+			_, err := page.Goto(consentURL)
+			return "012345", err
+		})
+		if _, err := mailbox.checkPage(ctx, page); DescribeError(err).Code != "email_challenge_expired" ||
+			mailboxSubmissions.Load() != before+1 {
+			t.Fatalf("submission survived the original challenge: %v", err)
+		}
+	})
+
 	t.Run("buffered callback skips consent", func(t *testing.T) {
 		page, err := browserContext.NewPage()
 		if err != nil {

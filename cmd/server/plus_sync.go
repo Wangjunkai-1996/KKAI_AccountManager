@@ -21,31 +21,15 @@ type plusUsageDay struct {
 	Cost *float64 `json:"cost"` // Standard USD, not the account-adjusted actual_cost.
 }
 
-// The account API supplies whole calendar days. Never charge an ambiguous
-// first day to a reused ID, or silently slide an ended account's window.
-func plusStandardUsage(row store.PlusCost, stats recentAccountCost, closing bool) (float64, bool) {
-	if stats.Unknown || stats.Stale || stats.TotalStandardCost == nil || stats.readAt.IsZero() ||
-		row.StartedAt <= 0 || stats.readAt.Unix() < max(row.StartedAt, row.EndedAt) {
+// The account API supplies whole calendar days for the live snapshot only.
+func plusStandardUsage(row store.PlusCost, stats recentAccountCost) (float64, bool) {
+	if row.EndedAt != 0 || stats.Unknown || stats.Stale || stats.TotalStandardCost == nil || stats.readAt.IsZero() ||
+		row.StartedAt <= 0 || stats.readAt.Unix() < row.StartedAt {
 		return 0, false
 	}
 	start := time.Unix(row.StartedAt, 0)
-	end := stats.readAt
-	if row.EndedAt > 0 {
-		end = time.Unix(row.EndedAt, 0)
-	}
 	today := plusDay(stats.readAt)
 	first := today.AddDate(0, 0, 1-recentAccountCostDays)
-	last := plusDay(end)
-	sameDay := last.Equal(today)
-	if end.Before(start) || !sameDay && start.Before(first) {
-		return 0, false // The oldest required day has already rolled out.
-	}
-	// After an immediate close, a later read cannot distinguish charges made
-	// after cutoff. An unchanged reading from that same day is still usable.
-	immediate := row.EndedAt == 0 || closing && sameDay && stats.readAt.Unix()-end.Unix() <= 30
-	matchesEarlier := func(amount float64) bool {
-		return row.USD != nil && row.CheckedAt >= last.Unix() && row.CheckedAt <= end.Unix() && *row.USD == amount
-	}
 	// Only the rolling window can legitimately lose previously recorded usage.
 	credible := func(amount float64) (float64, bool) {
 		if row.USD != nil && amount < *row.USD && (row.CheckedAt >= today.Unix() || !start.Before(first)) {
@@ -54,12 +38,11 @@ func plusStandardUsage(row store.PlusCost, stats recentAccountCost, closing bool
 		return amount, true
 	}
 	total := *stats.TotalStandardCost
-	if total == 0 || sameDay && (row.Exclusive || !start.After(first)) && (immediate || matchesEarlier(total)) {
+	if total == 0 || row.Exclusive || !start.After(first) {
 		return credible(total)
 	}
 
 	var sum, owned float64
-	var ambiguousEnd bool
 	seen := make(map[string]bool)
 	for _, item := range stats.history {
 		day, err := time.ParseInLocation(time.DateOnly, item.Date, plusZone)
@@ -68,58 +51,38 @@ func plusStandardUsage(row store.PlusCost, stats recentAccountCost, closing bool
 		}
 		seen[item.Date] = true
 		sum += *item.Cost
-		if day.Before(plusDay(start)) || day.After(last) || *item.Cost == 0 {
+		if day.Before(plusDay(start)) || *item.Cost == 0 {
 			continue
 		}
-		if day.Before(start) && !row.Exclusive {
+		if day.Before(start) {
 			return 0, false
-		}
-		if !immediate && day.Equal(last) {
-			ambiguousEnd = true
 		}
 		owned += *item.Cost
 	}
-	if math.Abs(sum-total) > total*1e-12 || ambiguousEnd && !matchesEarlier(owned) {
+	if math.Abs(sum-total) > total*1e-12 {
 		return 0, false
 	}
 	return credible(owned)
 }
 
-func (s *sub2ImportService) savePlusCost(ctx context.Context, row store.PlusCost, stats recentAccountCost, closing bool) {
-	if row.Pending || row.Settled || row.RemoteID <= 0 || row.Destination != s.destinationKey || row.CheckedAt >= stats.readAt.Unix() && row.EndedAt == 0 {
+func (s *sub2ImportService) savePlusCost(ctx context.Context, row store.PlusCost, stats recentAccountCost) {
+	if row.EndedAt != 0 || row.Pending || row.Settled || row.RemoteID <= 0 || row.Destination != s.destinationKey || row.CheckedAt >= stats.readAt.Unix() {
 		return
 	}
-	if amount, ok := plusStandardUsage(row, stats, closing); ok {
+	if amount, ok := plusStandardUsage(row, stats); ok {
 		if err := s.store.SavePlusUsage(ctx, row, amount, stats.readAt.Unix()); err != nil && ctx.Err() == nil {
 			log.Printf("plus costs: storage_write=%s", storageErrorCode(err))
 		}
 	}
 }
 
-func (s *sub2ImportService) syncPlusCost(ctx context.Context, row store.PlusCost, closing bool) {
-	if !s.configured() || ctx.Err() != nil || row.Pending || row.Settled || row.RemoteID <= 0 || row.Destination != s.destinationKey {
+func (s *sub2ImportService) syncPlusCost(ctx context.Context, row store.PlusCost) {
+	if !s.configured() || ctx.Err() != nil || row.EndedAt != 0 || row.Pending || row.Settled || row.RemoteID <= 0 || row.Destination != s.destinationKey {
 		return
 	}
-	timeout := 6 * time.Second
-	if row.EndedAt > 0 {
-		timeout = 1500 * time.Millisecond
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	stats := s.readAccountCost(ctx, row.RemoteID, row.EndedAt > 0)
-	s.savePlusCost(ctx, row, stats, closing)
-}
-
-func (s *sub2ImportService) checkPlusCostBeforeCleanup(ctx context.Context, task store.Sub2Import) {
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 3*time.Second {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	row, err := s.store.GetPlusCost(ctx, task.DestinationKey, task.AccountID)
-	if err == nil && row.EndedAt > 0 && row.RemoteID == task.Sub2AccountID {
-		s.syncPlusCost(ctx, row, true)
-	}
+	s.savePlusCost(ctx, row, s.readAccountCost(ctx, row.RemoteID, false))
 }
 
 // One low-rate reader shares the history cache and importer shutdown.
@@ -128,7 +91,8 @@ func (s *sub2ImportService) startPlusSync() {
 		return
 	}
 	s.initLifecycle()
-	s.wg.Add(1)
+	s.wg.Add(2)
+	go s.runPlusSettlement()
 	go func() {
 		defer s.wg.Done()
 		for s.ctx.Err() == nil {
@@ -136,10 +100,8 @@ func (s *sub2ImportService) startPlusSync() {
 			if err != nil && s.ctx.Err() == nil {
 				log.Printf("plus costs: storage_read=%s", storageErrorCode(err))
 			}
-			today := plusDay(time.Now())
-			first := today.AddDate(0, 0, 1-recentAccountCostDays)
 			for _, row := range rows {
-				if row.Pending || row.Settled || row.RemoteID <= 0 || row.EndedAt > 0 && row.EndedAt < today.Unix() && row.StartedAt < first.Unix() {
+				if row.EndedAt != 0 || row.Pending || row.Settled || row.RemoteID <= 0 {
 					continue
 				}
 				// Earlier work may have outlived this binding or a manual close.
@@ -147,7 +109,7 @@ func (s *sub2ImportService) startPlusSync() {
 				if err != nil || current.ID != row.ID || current.RemoteID != row.RemoteID {
 					continue
 				}
-				s.syncPlusCost(s.ctx, current, false)
+				s.syncPlusCost(s.ctx, current)
 				select {
 				case <-s.ctx.Done():
 					return

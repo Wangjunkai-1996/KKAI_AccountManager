@@ -661,10 +661,16 @@ func (s *Store) UpdateAccountRecoveryTask(ctx context.Context, id int64, state, 
 			return AccountRecoveryTask{}, err
 		}
 	}
+	// Use the same connection for the result so contention after a successful
+	// commit cannot make the worker treat this checkpoint as a failed write.
+	updated, err := scanAccountRecoveryTask(tx.QueryRowContext(ctx, accountRecoverySelect+` WHERE t.id=?`, id))
+	if err != nil {
+		return AccountRecoveryTask{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return AccountRecoveryTask{}, err
 	}
-	return s.GetAccountRecoveryTaskByID(ctx, id)
+	return updated, nil
 }
 
 // RecordAccountRecoveryFailure persists the decision and its retry deadline in
@@ -742,10 +748,14 @@ func (s *Store) RecordAccountRecoveryFailure(ctx context.Context, id int64, fail
 			return AccountRecoveryTask{}, err
 		}
 	}
+	updated, err := scanAccountRecoveryTask(tx.QueryRowContext(ctx, accountRecoverySelect+` WHERE t.id=?`, id))
+	if err != nil {
+		return AccountRecoveryTask{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return AccountRecoveryTask{}, err
 	}
-	return s.GetAccountRecoveryTaskByID(ctx, id)
+	return updated, nil
 }
 
 func recoveryDiagnosticJSON(diagnostic *RecoveryDiagnostic) string {

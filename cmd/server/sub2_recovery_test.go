@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -173,14 +174,19 @@ func newRecoveryFixture(t *testing.T, schedulable bool, accessTokens ...string) 
 }
 
 func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
+	f.handleRemote(w, r, 901)
+}
+
+func (f *recoveryFixture) handleRemote(w http.ResponseWriter, r *http.Request, id int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.methods = append(f.methods, r.Method+" "+r.URL.Path)
 	w.Header().Set("Content-Type", "application/json")
+	accountPath := "/admin/accounts/" + strconv.FormatInt(id, 10)
 	switch r.URL.Path {
-	case "/admin/accounts/901", "/admin/accounts":
+	case accountPath, "/admin/accounts":
 		detail := map[string]any{
-			"id": 901, "platform": "openai", "type": "oauth", "schedulable": f.schedule,
+			"id": id, "platform": "openai", "type": "oauth", "schedulable": f.schedule,
 			"status": f.detailStatus, "error_message": f.detailError,
 			"temp_unschedulable_until": f.tempUntil, "temp_unschedulable_reason": f.tempReason,
 			"rate_limit_reset_at": f.rateLimitResetAt, "overload_until": f.overloadUntil,
@@ -228,7 +234,7 @@ func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
 			}
 			writeRecoveryEnvelope(w, map[string]any{"access_token": "new-at", "refresh_token": "new-rt", "email": email, "chatgpt_account_id": "workspace", "organization_id": "org", "plan_type": "plus", "expires_at": 123})
 		}
-	case "/admin/accounts/901/schedulable":
+	case accountPath + "/schedulable":
 		var body struct {
 			Schedulable bool `json:"schedulable"`
 		}
@@ -246,7 +252,7 @@ func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
 			f.events = append(f.events, "disable")
 		}
 		writeRecoveryEnvelope(w, map[string]any{})
-	case "/admin/accounts/901/apply-oauth-credentials":
+	case accountPath + "/apply-oauth-credentials":
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.applyCalls++
@@ -279,7 +285,7 @@ func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeRecoveryEnvelope(w, map[string]any{})
-	case "/admin/accounts/901/temp-unschedulable":
+	case accountPath + "/temp-unschedulable":
 		if r.Method != http.MethodDelete {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -303,7 +309,7 @@ func (f *recoveryFixture) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeRecoveryEnvelope(w, map[string]any{})
-	case "/admin/accounts/901/probe":
+	case accountPath + "/probe":
 		f.testCalls++
 		f.events = append(f.events, "test")
 		if f.probePausesAccount {

@@ -1319,7 +1319,9 @@ func (s *Store) GetAccountByID(ctx context.Context, id int64) (Account, error) {
 	return scanAccount(row)
 }
 
-const accountSelect = `SELECT id,email,status,COALESCE(sub2_policy,'unknown'),COALESCE(chatgpt_account_id,''),COALESCE(organization_id,''),COALESCE(plan_type,''),expires_at,COALESCE(last_error_code,''),COALESCE(last_error,''),last_http_status,attempt_count,(SELECT COALESCE(MAX(started_at),0) FROM login_attempts la WHERE la.account_id=accounts.id),last_success_at,created_at,updated_at,COALESCE((SELECT COUNT(*) FROM account_recovery_tasks rt WHERE rt.account_id=accounts.id AND rt.purpose='recovery'),0),COALESCE((SELECT COUNT(*) FROM account_recovery_tasks rt WHERE rt.account_id=accounts.id AND rt.purpose='recovery' AND rt.state='completed'),0),(SELECT COALESCE(MAX(la.id),0) FROM login_attempts la WHERE la.account_id=accounts.id AND la.status='success') FROM accounts`
+// Filter the completed count inside the aggregate so SQLite looks up recovery
+// tasks by account instead of scanning all completed tasks for every account.
+const accountSelect = `SELECT id,email,status,COALESCE(sub2_policy,'unknown'),COALESCE(chatgpt_account_id,''),COALESCE(organization_id,''),COALESCE(plan_type,''),expires_at,COALESCE(last_error_code,''),COALESCE(last_error,''),last_http_status,attempt_count,(SELECT COALESCE(MAX(started_at),0) FROM login_attempts la WHERE la.account_id=accounts.id),last_success_at,created_at,updated_at,COALESCE((SELECT COUNT(*) FROM account_recovery_tasks rt WHERE rt.account_id=accounts.id AND rt.purpose='recovery'),0),COALESCE((SELECT COUNT(*) FILTER (WHERE rt.state='completed') FROM account_recovery_tasks rt WHERE rt.account_id=accounts.id AND rt.purpose='recovery'),0),(SELECT COALESCE(MAX(la.id),0) FROM login_attempts la WHERE la.account_id=accounts.id AND la.status='success') FROM accounts`
 
 type scanner interface{ Scan(...interface{}) error }
 

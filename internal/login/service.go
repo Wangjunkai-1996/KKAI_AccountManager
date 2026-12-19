@@ -1212,7 +1212,7 @@ func (s *Service) loginForProfile(ctx context.Context, profile oauthProfile, ema
 		return nil, err
 	}
 	service := NewService(config)
-	ctx, cancel := context.WithTimeout(ctx, service.config.TotalTimeout)
+	ctx, cancel := context.WithTimeout(ctx, service.config.TotalTimeout+ManualEmailCodeBudget(ctx))
 	defer cancel()
 	attemptBudget := service.config.RetryCount
 	if attemptBudget < int(^uint(0)>>1) {

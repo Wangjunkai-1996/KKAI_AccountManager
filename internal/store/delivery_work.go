@@ -11,10 +11,15 @@ func (s *Store) ListDueAccountDeliveriesAfter(ctx context.Context, now time.Time
 	if limit < 1 || limit > 100 {
 		limit = 32
 	}
-	return s.listAccountDeliveries(ctx, accountDeliverySelect+` WHERE destination_key=?1 AND id>?2 AND id<=?5
- AND id IN (SELECT MAX(id) FROM account_deliveries WHERE destination_key=?1 GROUP BY account_id)
- AND recovery_task_id=0 AND state IN ('queued','checking','importing','retry_wait') AND manual_action=''
- AND (next_retry_at IS NULL OR next_retry_at<=?3) ORDER BY id LIMIT ?4`, destination, after, now.UnixMilli(), limit, ceiling)
+	// Check the latest intent through the account history index for each
+	// candidate instead of rebuilding a destination-wide group on every turn.
+	// Even a newer receipt beyond the cursor ceiling supersedes an older one.
+	return s.listAccountDeliveries(ctx, accountDeliverySelect+` AS d WHERE d.destination_key=?1 AND d.id>?2 AND d.id<=?5
+ AND d.recovery_task_id=0 AND d.state IN ('queued','checking','importing','retry_wait') AND d.manual_action=''
+ AND (d.next_retry_at IS NULL OR d.next_retry_at<=?3)
+ AND NOT EXISTS (SELECT 1 FROM account_deliveries newer
+   WHERE newer.account_id=d.account_id AND newer.id>d.id AND newer.destination_key=d.destination_key)
+ ORDER BY d.id LIMIT ?4`, destination, after, now.UnixMilli(), limit, ceiling)
 }
 
 func (s *Store) ListLegacyDeliveryWork(ctx context.Context, destination string, cleanup bool, after, ceiling int64, limit int) ([]Sub2Import, error) {

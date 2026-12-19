@@ -208,7 +208,7 @@ func imageTaskReason(reason string) *string {
 		"quota_exhausted", "quota_unknown", "quota_unreported", "reconcile_conflict", "region", "region_blocked", "region_unsupported",
 		"source_changed", "stale_revision", "subscription_expired", "supply_paused", "target_instance_mismatch",
 		"target_state_regressed", "target_unavailable", "terminal_binding", "timeout", "token_revoked", "unsupported_region",
-		"totp_rejected", "verification_code_rejected", "upstream_401", "upstream_403", "upstream_429", "upstream_5xx", "upstream_timeout", "workspace_issue", "deactivated_workspace":
+		"totp_rejected", "verification_code_rejected", "upstream_401", "upstream_403", "upstream_429", "upstream_5xx", "upstream_timeout", "username_already_exists", "workspace_issue", "deactivated_workspace":
 		return &reason
 	default:
 		safeReason := "unknown_error"

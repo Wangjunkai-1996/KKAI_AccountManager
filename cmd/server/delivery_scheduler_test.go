@@ -104,7 +104,26 @@ func TestDeliverySchedulerStartupWakeAndFallback(t *testing.T) {
 	setDue(wake.ID, 1)
 	importer.notifyDelivery()
 	waitForBusy("notified", wake.ID, beforeTick)
-	setDue(fallback.ID, 1) // Intentionally omit notifyDelivery.
+	// Wait until the notified drain has released its reservations and scanned
+	// to the end. Otherwise it can legitimately find the next row even if
+	// that row was made due without a notification.
+	waitingForTick := false
+	for time.Now().Before(beforeTick) {
+		if importer.workerMu.TryLock() {
+			waitingForTick = len(importer.deliverySlots) == 0 && len(importer.deliveryWake) == 0 && importer.scheduler.ceiling[0] == 0
+			if waitingForTick {
+				setDue(fallback.ID, 1)
+			}
+			importer.workerMu.Unlock()
+			if waitingForTick {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !waitingForTick {
+		t.Fatal("the notified drain did not finish before the fallback tick")
+	}
 	claimed := waitForBusy("fallback", fallback.ID, started.Add(3800*time.Millisecond))
 	if claimed.Sub(started) < 1800*time.Millisecond {
 		t.Fatalf("unnotified work ran before the fallback tick: %v", claimed.Sub(started))
@@ -121,7 +140,7 @@ func TestDeliverySchedulerClaimFailureStopsPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if x.delivery.importer.nextDeliveryWork(context.Background()) || !f.service.paused.Load() {
+	if x.delivery.importer.nextDeliveryWork(context.Background(), x.delivery.process) || !f.service.paused.Load() {
 		t.Fatal("a failed claim must pause dispatch without reporting progress")
 	}
 	current, err := f.store.GetAccountDelivery(context.Background(), second.ID)
@@ -142,7 +161,7 @@ func TestDeliverySchedulerBusyAccountGetsAnotherTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	progress := x.delivery.importer.nextDeliveryWork(ctx)
+	progress := x.delivery.importer.nextDeliveryWork(ctx, x.delivery.process)
 	lease.Release()
 	current, err := f.store.GetAccountDelivery(ctx, old.ID)
 	if err != nil || !progress || current.State != "queued" || current.AccountBusyCount != 1 {
@@ -156,7 +175,7 @@ func TestDeliverySchedulerBusyAccountGetsAnotherTurn(t *testing.T) {
 	}
 	for turn := 1; turn <= 3; turn++ {
 		schedulerTask(t, f, fmt.Sprintf("arriving-%d", turn))
-		if !x.delivery.importer.nextDeliveryWork(ctx) {
+		if !x.delivery.importer.nextDeliveryWork(ctx, x.delivery.process) {
 			t.Fatalf("no progress on turn %d", turn)
 		}
 	}
@@ -207,7 +226,7 @@ func TestDeliverySchedulerRotatesThreeBacklogs(t *testing.T) {
 			// A class that returned a local error waits for one fallback tick.
 			time.Sleep(2 * time.Second)
 		}
-		if !importer.nextDeliveryWork(context.Background()) {
+		if !importer.nextDeliveryWork(context.Background(), x.delivery.process) {
 			t.Fatalf("turn %d did not dispatch any work", turn+1)
 		}
 		if !importer.workerMu.TryLock() {
@@ -240,10 +259,10 @@ func TestDeliverySchedulerSkipsFullBusyPage(t *testing.T) {
 		t.Cleanup(lease.Release)
 	}
 	last := schedulerTask(t, f, "page-two-ready")
-	if importer.nextDeliveryWork(ctx) {
+	if importer.nextDeliveryWork(ctx, x.delivery.process) {
 		t.Fatal("a full page of busy rows was reported as a completed turn")
 	}
-	if !importer.nextDeliveryWork(ctx) {
+	if !importer.nextDeliveryWork(ctx, x.delivery.process) {
 		t.Fatal("the second scan did not reach the ready row on the next page")
 	}
 	var busy int
@@ -266,7 +285,7 @@ func TestDeliverySchedulerPauseAndLegacyExclusion(t *testing.T) {
 	schedulerLegacyRow(t, f, standalone, "queued")
 	f.service.paused.Store(true)
 	importer.scheduler.next = 1
-	if importer.nextDeliveryWork(ctx) {
+	if importer.nextDeliveryWork(ctx, x.delivery.process) {
 		t.Fatal("a paused scheduler dispatched a delivery or legacy import")
 	}
 	current, err := f.store.GetAccountDelivery(ctx, modern.ID)
@@ -274,7 +293,7 @@ func TestDeliverySchedulerPauseAndLegacyExclusion(t *testing.T) {
 		t.Fatalf("paused delivery claimed: %+v %v", current, err)
 	}
 	f.service.paused.Store(false)
-	if !importer.nextDeliveryWork(ctx) {
+	if !importer.nextDeliveryWork(ctx, x.delivery.process) {
 		t.Fatal("standalone legacy work did not resume")
 	}
 	for id, want := range map[int64]string{modern.AccountID: "queued", standalone: "failed"} {

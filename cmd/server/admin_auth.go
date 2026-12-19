@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/rand"
@@ -23,6 +24,8 @@ import (
 )
 
 const adminSessionTTL = 7 * 24 * time.Hour
+
+type adminSessionKey struct{}
 
 //go:embed admin_login.html
 var adminLoginHTML string
@@ -170,7 +173,8 @@ func (a *adminAuth) wrap(next http.Handler) http.Handler {
 			}
 			return
 		}
-		next.ServeHTTP(w, r)
+		session := sha256.Sum256([]byte(cookie.Value))
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), adminSessionKey{}, session)))
 	})
 }
 

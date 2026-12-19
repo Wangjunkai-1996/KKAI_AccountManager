@@ -4125,6 +4125,7 @@ async function loginAccount(account, proxy, signal) {
                     password: account.password,
                     totp_secret: account.totp_secret,
                     email_code_url: account.email_code_url,
+                    ...(account.email_code_url ? { manual_email_code: true } : {}),
                     proxy,
                     auto_deliver: account.autoDeliver === true,
                     ...(account.plusBatch ? { plus_batch: account.plusBatch } : {}),
@@ -4177,6 +4178,10 @@ async function loginAccount(account, proxy, signal) {
             account.message = event.message || '正在处理...';
             renderStatus();
             updateStats();
+        } else if (event.type === 'manual_email_code') {
+            account.manualEmailChallenge = event.challenge_id;
+            account.message = '自动取码超时，请填入本次登录收到的验证码';
+            renderStatus();
         } else if (event.type === 'result') {
             finalData = event;
         }
@@ -4240,6 +4245,10 @@ async function consumeLoginStream(response, account) {
             if (done) break;
         }
     } finally {
+        if (account.manualEmailChallenge) {
+            delete account.manualEmailChallenge;
+            renderStatus();
+        }
         await reader.cancel().catch(() => {});
         reader.releaseLock();
     }
@@ -4294,6 +4303,12 @@ function renderStatus() {
                         <div class="status-progress-label" data-status-role="progress-label"></div>
                     </div>
                     <div class="status-message" data-status-role="timings" hidden></div>
+                    <form class="status-email-code" data-status-role="email-code" hidden>
+                        <input name="code" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" maxlength="6"
+                            required pattern="[0-9]{6}" aria-label="本次登录的邮箱验证码" placeholder="邮箱验证码">
+                        <button class="btn-secondary" type="submit">确认</button>
+                        <span class="status-message" role="status"></span>
+                    </form>
                 </div>
                 <div class="status-time" data-status-role="time"></div>
                 <div class="status-actions" data-status-role="actions"></div>
@@ -4301,12 +4316,19 @@ function renderStatus() {
         `).join('');
         statusRows.clear();
         statusGrid.querySelectorAll('.status-item').forEach(row => {
+            const emailCode = row.querySelector('[data-status-role="email-code"]');
+            emailCode.addEventListener('submit', event => {
+                event.preventDefault();
+                const account = accounts.find(item => String(item.id) === row.dataset.accountId);
+                if (account?.manualEmailChallenge) void submitManualEmailCode(account, emailCode);
+            });
             statusRows.set(row.dataset.accountId, {
                 row,
                 icon: row.querySelector('[data-status-role="icon"]'),
                 email: row.querySelector('[data-status-role="email"]'),
                 message: row.querySelector('[data-status-role="message"]'),
                 delivery: row.querySelector('[data-status-role="delivery"]'),
+                emailCode,
                 stage: row.querySelector('[data-status-role="stage"]'),
                 progressContainer: row.querySelector('[data-status-role="progress-container"]'),
                 progressBar: row.querySelector('[data-status-role="progress-bar"]'),
@@ -4321,6 +4343,44 @@ function renderStatus() {
     }
 
     accounts.forEach(account => updateStatusRow(account, statusRows.get(String(account.id))));
+}
+
+async function submitManualEmailCode(account, form) {
+    const challengeID = account.manualEmailChallenge;
+    const input = form.elements.namedItem('code');
+    const button = form.querySelector('button');
+    const feedback = form.querySelector('[role="status"]');
+    const code = input.value.trim();
+    if (!challengeID || button.disabled || !/^[0-9]{6}$/.test(code)) return;
+    button.disabled = true;
+    input.value = '';
+    feedback.textContent = '';
+    try {
+        const response = await adminFetch('/api/login/email-code', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ challenge_id: challengeID, code })
+        });
+        if (account.manualEmailChallenge !== challengeID) return;
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            if (account.manualEmailChallenge !== challengeID) return;
+            if (response.status === 410) {
+                delete account.manualEmailChallenge;
+                account.message = data.message || '本次验证码提交已结束';
+                renderStatus();
+                return;
+            }
+            throw new Error(data.message || '验证码提交失败');
+        }
+        delete account.manualEmailChallenge;
+        account.message = '验证码已提交，正在验证';
+        renderStatus();
+    } catch (error) {
+        if (account.manualEmailChallenge !== challengeID) return;
+        feedback.textContent = error.message;
+        button.disabled = false;
+    }
 }
 
 function renderBatchImportStatus() {
@@ -4400,6 +4460,16 @@ function updateStatusRow(account, state) {
     }
 
     const isProcessing = account.status === 'processing';
+    if (!isProcessing || !account.manualEmailChallenge) {
+        if (!state.emailCode.hidden) {
+            state.emailCode.reset();
+            state.emailCode.querySelector('button').disabled = false;
+            state.emailCode.querySelector('[role="status"]').textContent = '';
+            state.emailCode.hidden = true;
+        }
+    } else {
+        state.emailCode.hidden = false;
+    }
     state.stage.hidden = !isProcessing;
     state.progressContainer.hidden = !isProcessing;
     if (isProcessing) {

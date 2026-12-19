@@ -513,7 +513,7 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 	// New-account qualification is owned by this request, not by a historical
 	// status flag. Each OAuth invocation gets one browser attempt and shares
 	// the same deadline, so nested transport retries cannot multiply the cap.
-	ctx, cancelLogin := context.WithTimeout(ctx, *loginTimeout)
+	ctx, cancelLogin := context.WithTimeout(ctx, *loginTimeout+login.ManualEmailCodeBudget(ctx))
 	defer cancelLogin()
 	ctx = login.WithSingleAttempt(ctx)
 	continuation := attempt.ContinueFirstLogin

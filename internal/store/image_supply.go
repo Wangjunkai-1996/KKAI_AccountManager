@@ -274,7 +274,8 @@ func (s *Store) StopImageLoginFailure(ctx context.Context, task ImageTask, failu
 }
 
 // SettleImageLoginFailure returns whether this failure ended the task. An empty
-// stopReason still requires the transaction to enforce the repeated challenge limit.
+// stopReason still allows a proven email verification failure to remove the
+// binding and the repeated challenge limit to stop the login.
 func (s *Store) SettleImageLoginFailure(ctx context.Context, task ImageTask, failure Failure, stopReason string, observations ...ImageLoginBrowserObservation) (bool, error) {
 	if task.Phase != "login" || task.Sent || task.DesiredState != "active" {
 		return false, ErrImageInvalid
@@ -300,9 +301,10 @@ func (s *Store) SettleImageLoginFailure(ctx context.Context, task ImageTask, fai
 	if len(stage) > 64 || !imageRequestKey.MatchString(stage) {
 		stage = "unknown"
 	}
+	attemptKey := fmt.Sprintf("image-login-failure:%s:%d", task.OperationID, attempts)
 	if err = recordLifecycleEventTx(ctx, tx, LifecycleEvent{AccountID: task.AccountID, Email: email,
 		Source: "image_login_failure", Status: stage, Code: code, HTTPStatus: failure.HTTPStatus,
-		Reason: "个人生图网页登录失败", DedupeKey: fmt.Sprintf("image-login-failure:%s:%d", task.OperationID, attempts)}); err != nil {
+		Reason: "个人生图网页登录失败", DedupeKey: attemptKey}); err != nil {
 		return false, err
 	}
 	request := "image-login:" + task.OperationID
@@ -318,6 +320,17 @@ func (s *Store) SettleImageLoginFailure(ctx context.Context, task ImageTask, fai
 	if thisAttempt {
 		evidence.FailureAt = &failedAt
 		attachBrowserEvidence(evidence, task, observations, "failed")
+	}
+	if thisAttempt && attempts > 1 && stopReason == "" && code == "username_already_exists" {
+		var repeated bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_lifecycle_events
+ WHERE account_id=? AND source='image_login_failure' AND code=? AND dedupe_key GLOB ? AND dedupe_key<>?)`,
+			task.AccountID, code, "image-login-failure:"+task.OperationID+":*", attemptKey).Scan(&repeated); err != nil {
+			return false, err
+		}
+		if repeated {
+			stopReason = code
+		}
 	}
 	if loginAttempt && stage == "challenge" && code == "cloudflare_challenge" {
 		var count int
@@ -335,7 +348,7 @@ func (s *Store) SettleImageLoginFailure(ctx context.Context, task ImageTask, fai
 	removal := false
 	if loginAttempt && !(hasMailbox && mailboxVerificationFailure(code, stage)) && (task.EnrollmentSource == ImageSourceDirect || task.Reason == "reauthorize") &&
 		imagePoolRemovalFailure(task.EnrollmentSource, task.Reason, code, stage, failure.HTTPStatus) &&
-		stopReason != "" && (code != "email_verification_required" || stopReason == code) && !failure.Retryable &&
+		(stopReason != "" || code == "email_verification_required") && !failure.Retryable &&
 		thisAttempt &&
 		evidence.AcceptedAt == nil && evidence.Removal == nil && evidence.PoolRemoval == nil && !evidence.Stopped {
 		removal, err = requestImageRemovalTx(ctx, tx, task, evidence, code, failedAt)
@@ -357,7 +370,7 @@ func (s *Store) SettleImageLoginFailure(ctx context.Context, task ImageTask, fai
 			return false, err
 		}
 	}
-	return stopReason != "", tx.Commit()
+	return stopReason != "" || removal, tx.Commit()
 }
 
 func (s *Store) recordImageBreakerTx(ctx context.Context, tx *sql.Tx, task ImageTask, reason string) error {
@@ -2205,12 +2218,12 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 	}
 	installed := !row.TerminalBlocked && row.DesiredState == "active" && row.ActiveRevision == row.AcceptedRevision &&
 		(row.State == "ready" || row.State == "quota_wait" || row.State == "reauth_required")
-	// The existing reauthorization may install against an unchanged binding even
-	// when a fresh quota observation has no numeric balance.
-	reauthorizedUnreported := installed && row.State == "ready" && row.QuotaMode == "unreported" &&
+	// Resume and reauthorization both validate fresh credentials for the existing
+	// identity. A missing numeric quota does not invalidate that installed binding.
+	recoveredUnreported := installed && row.State == "ready" && row.QuotaMode == "unreported" &&
 		row.QuotaRemaining == nil && !row.QuotaUncertain && row.QuotaCheckedAt != nil && row.CheckedAt != nil &&
 		row.QuotaCheckedAt.Equal(*row.CheckedAt) && !row.quotaExpired(time.Now().UTC()) &&
-		b.DesiredState == "active" && b.IntentReason == "reauthorize" && receiptReason == "reauthorize" &&
+		b.DesiredState == "active" && (b.IntentReason == "reauthorize" || b.IntentReason == "resume") && receiptReason == b.IntentReason &&
 		b.ManagedRevision == row.ActiveRevision && b.WebUserID != "" && b.Remote.WorkspaceID != nil &&
 		imageInstalledProfile(b, row) && sameImageIdentity(b.Remote.WorkspaceID, row.WorkspaceID)
 	ob := row.Observation
@@ -2228,7 +2241,7 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 		ob.SourceEndpoint != nil && *ob.SourceEndpoint == "web_me" &&
 		ob.HTTPStatus != nil && *ob.HTTPStatus == 401 && ob.ObservedWebUserID == nil
 	if installed {
-		if !imageInstalledIdentity(b, row) && !reauthorizedUnreported {
+		if !imageInstalledIdentity(b, row) && !recoveredUnreported {
 			quotaWait := row.State == "quota_wait"
 			authInvalid := row.State == "reauth_required" && row.WebUserID != nil && activeObservation && imageAuthInvalid(ob, *row.WebUserID)
 			storedReady := receiptState == "done" && row.State == "ready" && row.QuotaRemaining == nil
@@ -2352,7 +2365,7 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 		return err
 	}
 	operationResult := imageReceiptResult(b, row, receiptCreated, time.Now().UTC())
-	if reauthorizedUnreported {
+	if recoveredUnreported {
 		operationResult = imageResult(row, "installed", nil, imageObservationTime(*row.CheckedAt, receiptCreated, time.Now().UTC()))
 	}
 	if row.AcceptedRevision < b.ManagedRevision && operationResult.Outcome != "" {
@@ -2487,6 +2500,28 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 					return err
 				}
 			}
+		}
+	}
+	// A plan conflict on an installed personal binding gets one fresh login.
+	// The new management revision prevents the same receipt from queuing again.
+	if cfg.Enabled && !cfg.InventoryEpochPending && imagePausedReason(*cfg) == "" &&
+		b.EnrollmentSource == ImageSourceDirect && b.currentActiveRemote(cfg.Source, row.AccountID) &&
+		receiptState == "done" && row.DesiredState == "active" && row.State == "review_required" &&
+		!row.TerminalBlocked && !row.Permanent && !row.ProjectionStale && row.OperationID == b.Remote.OperationID &&
+		row.ActiveRevision == b.ManagedRevision && row.AcceptedRevision == row.ActiveRevision &&
+		row.CredentialRevision == b.CredentialRevision && b.WebUserID != "" && b.Remote.WorkspaceID != nil &&
+		imageInstalledProfile(b, row) && activeObservation && !ob.CheckedAt.IsZero() &&
+		ob.Kind == "plan_unconfirmed" && ob.Stage == "plan" && ob.Code == "plan_conflict" &&
+		ob.SourceEndpoint != nil && *ob.SourceEndpoint == "web_accounts" &&
+		(ob.ObservedWebUserID == nil || sameImageIdentity(ob.ObservedWebUserID, row.WebUserID)) {
+		a, err := imageSourceFor(ctx, tx, row.AccountID)
+		if err != nil {
+			return err
+		}
+		if a.Version == b.SourceVersion && a.imageEligible(b) {
+			_, _, err = enqueueImageTaskTx(ctx, tx, b, imageIntent{Desired: "active", Reason: "reauthorize", Version: a.Version,
+				Automatic: true, ObservationID: ob.ID})
+			return err
 		}
 	}
 	if !row.TerminalBlocked && !b.Permanent && b.DesiredState == "active" && ob != nil && ob.ID != "" && ob.ID != b.ObservationID &&

@@ -55,7 +55,7 @@ func (s *accountDeliveryService) runOnce() {
 		return
 	}
 	defer s.importer.workerMu.Unlock()
-	_, err := s.importer.deliveryTurn(s.ctx, 0)
+	_, err := s.importer.deliveryTurn(s.ctx, 0, s.process)
 	if err != nil {
 		s.recovery.stopRecoveryRead(0, err)
 	}
@@ -123,6 +123,8 @@ func (s *accountDeliveryService) failed(task store.AccountDelivery, err error) {
 	}
 }
 func (s *accountDeliveryService) process(ctx context.Context, task store.AccountDelivery) bool {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	if err := s.store.ClaimAccountDelivery(ctx, task); err != nil {
 		if !errors.Is(err, store.ErrAccountDeliverySettled) {
 			s.failed(task, &recoveryStorageReadError{err})

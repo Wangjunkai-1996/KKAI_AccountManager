@@ -35,8 +35,8 @@ func TestSub2SchedulerRotatesAndStopsOnStorageFailure(t *testing.T) {
 		return execID(`INSERT INTO account_recovery_tasks(account_id,sub2_account_id,destination_key,state,created_at,updated_at)
 			VALUES(?,?,'fixture',?,1,1)`, accountID, accountID, state)
 	}
-	// Every claim terminates locally. Three recoveries leave a backlog across
-	// two complete turns of each of the other two classes.
+	// The maintenance worker should keep rotating without consuming the
+	// recovery backlog owned by the other workers.
 	for i := 0; i < 3; i++ {
 		recoveryTask(account(fmt.Sprintf("scheduler-recovery-%d", i)), "queued")
 	}
@@ -58,19 +58,18 @@ func TestSub2SchedulerRotatesAndStopsOnStorageFailure(t *testing.T) {
 		return n
 	}
 	next := 0
-	for turn, want := range [][3]int{{2, 2, 2}, {2, 1, 2}, {2, 1, 1}, {1, 1, 1}, {1, 0, 1}, {1, 0, 0}} {
+	for turn, want := range [][3]int{{3, 1, 2}, {3, 1, 1}, {3, 0, 1}, {3, 0, 0}} {
 		if !f.service.processNextWork(&next) || remaining() != want {
 			t.Fatalf("turn %d: remaining %v, want %v", turn+1, remaining(), want)
 		}
 	}
-	// Failing the repair claim is a storage pause. The ready recovery must
-	// remain queued even though it is reachable later in this same turn.
+	// A failed repair claim also fences the dedicated recovery workers.
 	id := account("scheduler-failed-claim")
 	execID(`INSERT INTO account_credential_repairs(account_id,state,next_retry_at,updated_at) VALUES(?,'queued',1,1)`, id)
 	execID(`CREATE TRIGGER scheduler_claim_failure BEFORE UPDATE ON account_credential_repairs
 		WHEN NEW.state='checking' BEGIN SELECT RAISE(ABORT,'fixture claim failed'); END`)
-	next = 1
-	if f.service.processNextWork(&next) || !f.service.paused.Load() || remaining() != [3]int{1, 1, 0} {
+	next = 0
+	if f.service.processNextWork(&next) || !f.service.paused.Load() || f.service.processNextRecovery() || remaining() != [3]int{3, 1, 0} {
 		t.Fatalf("hard error lost its pause: paused=%v remaining=%v", f.service.paused.Load(), remaining())
 	}
 	if f.loginCalls != 0 || f.testCalls != 0 {

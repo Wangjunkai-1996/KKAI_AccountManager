@@ -444,8 +444,12 @@ func (s *Store) updateAccountDelivery(ctx context.Context, id int64, expected *A
  account_busy_count=account_busy_count+CASE WHEN ?1='queued' AND ?8='account_busy' THEN 1 ELSE 0 END WHERE id=?9`, state, strings.TrimSpace(message), manualAction, next, recoveryTaskID, boolInt(state == "retry_wait"), time.Now().UnixMilli(), code, id); err != nil {
 		return delivery, err
 	}
+	updated, err := scanAccountDelivery(tx.QueryRowContext(ctx, accountDeliverySelect+` WHERE id=?`, id))
+	if err != nil {
+		return delivery, err
+	}
 	if err := tx.Commit(); err != nil {
 		return delivery, err
 	}
-	return s.GetAccountDelivery(ctx, id)
+	return updated, nil
 }

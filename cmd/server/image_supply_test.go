@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -88,6 +89,7 @@ func TestDirectImageLoginFailureAutomaticallyLeavesPool(t *testing.T) {
 		remove      bool
 	}{
 		{"confirmed", login.LoginStageEmail, http.StatusBadRequest, true},
+		{"target_receipt", login.LoginStageEmail, 0, true},
 		{"ordinary_404", login.LoginStageEmail, 0, true},
 		{"wrong_stage", login.LoginStagePassword, http.StatusBadRequest, false},
 		{"rate_limit", login.LoginStageEmail, http.StatusTooManyRequests, false},
@@ -96,6 +98,28 @@ func TestDirectImageLoginFailureAutomaticallyLeavesPool(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var reads atomic.Int32
 			s, h, logins := newBatchLoginFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.name == "target_receipt" {
+					if r.Method == http.MethodGet {
+						_, _ = w.Write([]byte(`{"target_instance":"image-test","row":null}`))
+						return
+					}
+					var command struct {
+						Desired   string `json:"desired_state"`
+						Operation string `json:"operation_id"`
+						Revision  int64  `json:"managed_revision"`
+					}
+					id, err := strconv.ParseInt(filepath.Base(r.URL.Path), 10, 64)
+					if err != nil || r.Method != http.MethodPut || json.NewDecoder(r.Body).Decode(&command) != nil || command.Desired != "removed" {
+						t.Error("unexpected automatic removal request")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					row := store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: id,
+						OperationID: command.Operation, AcceptedRevision: command.Revision,
+						ActiveRevision: command.Revision, DesiredState: "removed", State: "removed"}
+					_ = json.NewEncoder(w).Encode(map[string]any{"target_instance": "image-test", "row": row})
+					return
+				}
 				if tc.name != "ordinary_404" || r.Method != http.MethodGet {
 					t.Error("unexpected request to the simulated target")
 				}
@@ -112,11 +136,12 @@ func TestDirectImageLoginFailureAutomaticallyLeavesPool(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// Start at the local persistence boundary. No browser or login provider runs.
-			failure := store.Failure{Code: login.LoginErrorEmailVerificationRequired, Stage: tc.stage, HTTPStatus: tc.status}
-			settled, err := s.store.SettleImageLoginFailure(s.ctx, task, failure, failure.Code)
-			if err != nil || !settled || logins.Load() != 0 {
-				t.Fatalf("local failure settlement %v, %v", settled, err)
+			// Replay the structured browser failure through the normal worker.
+			info := login.LoginErrorInfo{Code: login.LoginErrorEmailVerificationRequired, Stage: tc.stage, HTTPStatus: tc.status}
+			failure := &recoveryOperationError{Code: info.Code, HTTPStatus: info.HTTPStatus, RequiresAction: true}
+			s.loginFailure(task, failure, info, *original.Email)
+			if s.storageFailed.Load() || logins.Load() != 0 {
+				t.Fatal("local failure settlement failed or tried to log in again")
 			}
 			account, err := s.store.GetAccountByID(s.ctx, original.AccountID)
 			if err != nil || account.IsTerminalUnavailable() {
@@ -152,6 +177,14 @@ func TestDirectImageLoginFailureAutomaticallyLeavesPool(t *testing.T) {
 			if removal.BindingID != task.BindingID || removal.DesiredState != "removed" || removal.Permanent ||
 				!removal.Automatic || removal.Sent || removal.ManagedRevision <= task.ManagedRevision {
 				t.Fatalf("unexpected removal task %+v", removal)
+			}
+			if tc.name == "target_receipt" {
+				s.executeControl(removal)
+				check("confirmed")
+				if s.storageFailed.Load() {
+					t.Fatal("automatic removal failed")
+				}
+				return
 			}
 			if tc.name == "ordinary_404" {
 				s.executeControl(removal)
@@ -201,6 +234,96 @@ func TestDirectImageLoginFailureAutomaticallyLeavesPool(t *testing.T) {
 				p.ReasonCode == nil || *p.ReasonCode != failure.Code || p.Retirement != nil || p.Removal == nil ||
 				p.Removal.State != "confirmed" || p.Removal.RemovedAt == nil || !p.Removal.RemovedAt.Equal(*first.RemovedAt) {
 				t.Fatalf("replay lost the original failure or first confirmation %+v", p)
+			}
+		})
+	}
+}
+
+func TestImageUsernameAlreadyExistsRetriesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, stage string
+		status            int
+		retry             bool
+		verifyOnRetry     bool
+	}{
+		{"http_collision", "username_already_exists", "password", http.StatusBadRequest, true, false},
+		{"callback_collision", "username_already_exists", "oauth", 0, true, false},
+		{"collision_then_email_verification", "username_already_exists", "oauth", http.StatusBadRequest, true, true},
+		{"other_bad_request", "invalid_request", "password", http.StatusBadRequest, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, h, _ := newBatchLoginFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Error("failed login must not access the image target")
+				http.NotFound(w, r)
+			}))
+			original := batchAdmit(t, h)
+			info := login.LoginErrorInfo{Code: tc.code, Stage: tc.stage, HTTPStatus: tc.status}
+			failure := imageChallengeWithRetryAfter{
+				error: &recoveryOperationError{Code: "login_required", HTTPStatus: tc.status, RequiresAction: true},
+				delay: 90 * time.Second,
+			}
+			attempt := func(task store.ImageTask) {
+				t.Helper()
+				if err := s.store.MarkImageLoginStarted(s.ctx, task); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.store.BeginImageLoginBrowserAttempt(s.ctx, task); err != nil {
+					t.Fatal(err)
+				}
+				s.loginFailure(task, failure, info, *original.Email)
+			}
+			task := claimBatchWork(t, s, "login")
+			start := time.Now().Truncate(time.Millisecond)
+			attempt(task)
+			got := batchQueryReceipt(t, h, imageTestKey)
+			if tc.retry {
+				if got.TaskState != "retry_wait" || got.TaskReason == nil || *got.TaskReason != tc.code ||
+					got.NextRetryAt == nil || got.NextRetryAt.Before(start.Add(failure.delay)) || got.Stopped() {
+					t.Fatalf("expected a delayed retry with the original code: %+v", got)
+				}
+				if early, err := s.store.ClaimImageTask(s.ctx, "login"); early != nil || err != nil {
+					t.Fatalf("retry ran before its deadline: %+v %v", early, err)
+				}
+				_, _, err := s.store.ApplyImageSupplyAction(s.ctx, store.ImageSupplyAction{
+					Action: "retry", RequestKey: "retry-collision", AccountID: original.AccountID, ExpectedRevision: got.ControlRevision,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				retry := claimBatchWork(t, s, "login")
+				if retry.OperationID != task.OperationID || retry.Attempts != 1 {
+					t.Fatalf("retried a different operation: %+v", retry)
+				}
+				if tc.verifyOnRetry {
+					info = login.LoginErrorInfo{Stage: login.LoginStageEmail, Code: login.LoginErrorEmailVerificationRequired}
+					failure.error = &recoveryOperationError{Code: info.Code, RequiresAction: true}
+				}
+				attempt(retry)
+				got = batchQueryReceipt(t, h, imageTestKey)
+				if tc.verifyOnRetry {
+					p := got.LoginProgress
+					if got.NextRetryAt != nil || p == nil || p.ReasonCode == nil || *p.ReasonCode != info.Code ||
+						p.Removal == nil || p.Removal.State != "pending" || p.Retirement != nil {
+						t.Fatalf("retry did not transition into removal: %+v", got)
+					}
+					remove := claimBatchWork(t, s, "control")
+					if !remove.Automatic || remove.Permanent || remove.DesiredState != "removed" ||
+						remove.BindingID != task.BindingID {
+						t.Fatalf("unexpected removal after email verification: %+v", remove)
+					}
+					return
+				}
+			}
+			if got.TaskState != "review_required" || !got.Stopped() || got.NextRetryAt != nil ||
+				got.LoginProgress == nil || got.LoginProgress.Removal != nil || got.LoginProgress.Retirement != nil {
+				t.Fatalf("unexpected stopped result: %+v", got)
+			}
+			if tc.retry && (got.TaskReason == nil || *got.TaskReason != tc.code ||
+				got.LoginProgress.ReasonCode == nil || *got.LoginProgress.ReasonCode != tc.code) {
+				t.Fatalf("lost exact upstream code: %+v", got)
+			}
+			if remove, err := s.store.ClaimImageTask(s.ctx, "control"); remove != nil || err != nil {
+				t.Fatalf("unexpected removal after OAuth conflict: %+v %v", remove, err)
 			}
 		})
 	}

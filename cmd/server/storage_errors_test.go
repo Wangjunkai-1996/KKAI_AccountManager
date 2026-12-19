@@ -49,7 +49,7 @@ func TestSub2RecoveryWorkerRetriesContendedQueue(t *testing.T) {
 		t.Fatal("metadata operation did not hold connection")
 	}
 	f.service.wg.Add(1)
-	go f.service.worker()
+	go f.service.runWorker(f.service.recoveryWake, f.service.processNextRecovery)
 	// The production read deadline is five seconds. The old worker latched its
 	// pause here and never consumed this persisted task again.
 	time.Sleep(6 * time.Second)

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -137,16 +136,7 @@ func (s *sub2ImportService) updatePlusCosts(w http.ResponseWriter, r *http.Reque
 			invalid()
 			return
 		}
-		var ended store.PlusCost
-		ended, err = s.store.EndPlusCost(ctx, id, reason)
-		if err == nil && s.configured() {
-			// Ending tracking is local and durable even if the final read fails.
-			final, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			defer cancel()
-			if row, e := s.store.GetPlusCost(final, s.destinationKey, ended.AccountID); e == nil && row.ID == id {
-				s.syncPlusCost(final, row, true)
-			}
-		}
+		_, err = s.store.EndPlusCost(ctx, id, reason)
 	default:
 		invalid()
 		return

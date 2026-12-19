@@ -24,6 +24,17 @@ func deliveryTestLogin(t *testing.T, s *Store, email string) AccountDelivery {
 	return delivery
 }
 
+func TestAccountDeliveryCheckpointReturnsCommittedState(t *testing.T) {
+	s, _ := testStore(t)
+	delivery := deliveryTestLogin(t, s, "delivery-checkpoint@example.test")
+	checkpoint := cancelAfterCheckpointCommit(t, s)
+	updated, err := s.UpdateAccountDeliveryForOperation(checkpoint, delivery, "checking", "", "", nil, 0)
+	stored, readErr := s.GetAccountDelivery(context.Background(), delivery.ID)
+	if checkpoint.Err() != context.Canceled || err != nil || readErr != nil || updated.State != "checking" || stored.State != "checking" {
+		t.Fatalf("checkpoint = %v, update = %s (%v), stored = %s (%v)", checkpoint.Err(), updated.State, err, stored.State, readErr)
+	}
+}
+
 func TestRetireLifecycleDeliveriesBeforeRestart(t *testing.T) {
 	s, dir := testStore(t)
 	ctx := context.Background()
@@ -287,6 +298,10 @@ func TestAccountDeliveryQueriesStayWithinDestination(t *testing.T) {
 	if err != nil || len(dueB) != 0 {
 		t.Fatalf("destination-b manual task selected=%+v err=%v", dueB, err)
 	}
+	window, err := s.ListDueAccountDeliveriesAfter(ctx, due, "destination-a", 0, b.ID, 10)
+	if err != nil || len(window) != 1 || window[0].ID != a.ID {
+		t.Fatalf("a newer task in destination-b hid destination-a from the cursor: %+v, %v", window, err)
+	}
 	if err := s.WakeAccountDeliveryForIntent(ctx, a); err != nil {
 		t.Fatal(err)
 	}
@@ -297,6 +312,31 @@ func TestAccountDeliveryQueriesStayWithinDestination(t *testing.T) {
 	b, err = s.GetAccountDelivery(ctx, b.ID)
 	if err != nil || b.State != "requires_action" {
 		t.Fatalf("destination-b was changed by destination-a wake: %+v err=%v", b, err)
+	}
+}
+
+func TestDeliveryCursorDoesNotClaimIntentSupersededAboveCeiling(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	older := deliveryTestLogin(t, s, "delivery-ceiling@example.test")
+	attempt, err := s.StartAttempt(ctx, "delivery-ceiling@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attempt.Release()
+	newer, err := s.FinishAttemptAndQueueDelivery(ctx, attempt.ID, &Result{
+		PlanType: "plus", AccessToken: "fixture-at-new", RefreshToken: "fixture-rt-new",
+	}, older.DestinationKey, older.Options)
+	if err != nil || newer.ID <= older.ID {
+		t.Fatalf("could not queue replacement: id=%d err=%v", newer.ID, err)
+	}
+	// Legacy rows can still appear queued despite a newer intent.
+	if _, err := s.db.ExecContext(ctx, "UPDATE account_deliveries SET state='queued',manual_action='' WHERE id=?", older.ID); err != nil {
+		t.Fatal(err)
+	}
+	window, err := s.ListDueAccountDeliveriesAfter(ctx, time.Now(), older.DestinationKey, 0, older.ID, 10)
+	if err != nil || len(window) != 0 {
+		t.Fatalf("superseded intent escaped the cursor guard: %+v, %v", window, err)
 	}
 }
 

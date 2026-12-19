@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// A due inspection must get the fourth turn even while ordinary recovery has
-// a backlog. The other three fixtures settle locally using terminal accounts.
+// A due inspection must advance even while the dedicated recovery workers
+// have a backlog.
 func TestInspectionRotationWithRecoveryBacklog(t *testing.T) {
 	f := newMonitorFixture(t)
 	seedPendingInspection(t, f)
@@ -36,17 +36,17 @@ func TestInspectionRotationWithRecoveryBacklog(t *testing.T) {
 		}
 	}
 	next := 0
-	for turn, want := range []int{1, 2, 3, 0} {
+	for turn, want := range []int{1, 2, 3} {
 		if !f.service.processNextWork(&next) || next != want {
 			t.Fatalf("turn %d next=%d want=%d", turn+1, next, want)
 		}
 	}
 	var queued int
-	if err := f.db.QueryRow("SELECT count(*) FROM account_recovery_tasks WHERE state='queued'").Scan(&queued); err != nil || queued != 2 {
+	if err := f.db.QueryRow("SELECT count(*) FROM account_recovery_tasks WHERE state='queued'").Scan(&queued); err != nil || queued != 3 {
 		t.Fatalf("ordinary backlog=%d err=%v", queued, err)
 	}
 	var review string
 	if err := f.db.QueryRow("SELECT task_state FROM sub2_inspection_findings WHERE current=1").Scan(&review); err != nil || review != "retry_wait" {
-		t.Fatalf("inspection after fourth turn=%q err=%v", review, err)
+		t.Fatalf("inspection after third turn=%q err=%v", review, err)
 	}
 }

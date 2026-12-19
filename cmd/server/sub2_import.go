@@ -34,6 +34,8 @@ type sub2ImportService struct {
 	workerMu       deliveryGate
 	delivery       *accountDeliveryService
 	deliveryWake   chan struct{}
+	deliverySlots  chan struct{}
+	inventoryMu    sync.RWMutex
 	scheduler      deliveryScheduler
 	lifecycleOnce  sync.Once
 	startOnce      sync.Once
@@ -43,11 +45,12 @@ type sub2ImportService struct {
 	wg             sync.WaitGroup
 	statusMu       sync.Mutex
 	statusCache    map[int64]sub2DetailCacheEntry
-	nameCache      map[string]sub2DisplayName
-	costMu         sync.Mutex
-	costCache      map[int64]sub2CostCacheEntry
-	costSlots      chan struct{}
-	plusEnabled    atomic.Bool
+
+	nameCache   map[string]sub2DisplayName
+	costMu      sync.Mutex
+	costCache   map[int64]sub2CostCacheEntry
+	costSlots   chan struct{}
+	plusEnabled atomic.Bool
 }
 
 // The history page polls frequently. Cache successful read-only detail
@@ -116,6 +119,7 @@ func (s *sub2ImportService) initLifecycle() {
 	s.lifecycleOnce.Do(func() {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
 		s.deliveryWake = make(chan struct{}, 1)
+		s.deliverySlots = make(chan struct{}, deliveryWorkerCount)
 	})
 }
 
@@ -156,7 +160,7 @@ func (s *sub2ImportService) Start() {
 				if s.ctx.Err() != nil {
 					return
 				}
-				if s.nextDeliveryWork(s.ctx) {
+				if s.nextDeliveryWork(s.ctx, s.dispatchDelivery) {
 					continue
 				}
 				select {
@@ -170,7 +174,7 @@ func (s *sub2ImportService) Start() {
 	})
 }
 
-// Stop cancels the importer worker and waits for an in-flight request to
+// Stop cancels the importer and waits for in-flight requests to
 // observe the cancellation. It is safe to call more than once.
 func (s *sub2ImportService) Stop() {
 	if s == nil {
@@ -334,10 +338,6 @@ func (s *sub2ImportService) buildPayloadForContext(ctx context.Context, accountI
 	return payload, operationID, idempotencyKey, nil
 }
 
-func (s *sub2ImportService) runOnce(ctx context.Context) {
-	s.nextDeliveryWork(ctx)
-}
-
 func (s *sub2ImportService) processQueued(ctx context.Context, task store.Sub2Import) error {
 	current, err := s.store.GetSub2ImportByID(ctx, task.ID)
 	if err != nil {
@@ -386,25 +386,13 @@ func (s *sub2ImportService) processQueued(ctx context.Context, task store.Sub2Im
 			return err
 		}
 	}
-	if err := s.store.MarkSub2ImportSendingForOperation(ctx, task); err != nil {
-		return err
-	}
-	if currentVersion, err = s.store.GetAccountCredentialVersion(ctx, task.AccountID); err != nil || currentVersion != task.CredentialVersion {
-		_ = s.store.UpdateSub2ImportForOperation(ctx, task, "queued", false, 0, "登录凭据版本已变化，已等待刷新导入任务")
-		return errors.New("登录凭据版本已变化，阻止旧导入任务发送")
-	}
 	payload, err := s.store.GetSub2ImportPayload(ctx, task.ID)
 	if err != nil {
 		_ = s.store.UpdateSub2ImportForOperation(ctx, task, "failed", false, 0, "读取导入任务失败")
 		return err
 	}
-	status, response, err := s.postImport(ctx, task, payload)
+	response, err := s.sendQueuedImport(ctx, task, payload)
 	if err != nil {
-		state := "unknown"
-		if status >= 400 && status < 500 {
-			state = "failed"
-		}
-		_ = s.store.UpdateSub2ImportForOperation(ctx, task, state, false, 0, err.Error())
 		return err
 	}
 	if response.Code != 0 {
@@ -441,6 +429,41 @@ func (s *sub2ImportService) processQueued(ctx context.Context, task store.Sub2Im
 	}
 	_ = s.store.UpdateSub2ImportForOperation(ctx, task, "confirming", true, 0, "")
 	return s.reconcile(ctx, task.ID)
+}
+
+func (s *sub2ImportService) sendQueuedImport(ctx context.Context, task store.Sub2Import, payload []byte) (sub2ImportEnvelope, error) {
+	s.inventoryMu.RLock()
+	defer s.inventoryMu.RUnlock()
+	version, err := s.store.GetAccountCredentialVersion(ctx, task.AccountID)
+	if err != nil {
+		return sub2ImportEnvelope{}, err
+	}
+	if version != task.CredentialVersion {
+		return sub2ImportEnvelope{}, store.ErrAccountRecoveryVersionChanged
+	}
+	if s.delivery != nil && s.delivery.recovery != nil && s.delivery.recovery.paused.Load() {
+		return sub2ImportEnvelope{}, &recoveryOperationError{Code: "interrupted"}
+	}
+	if err := s.store.MarkSub2ImportSendingForOperation(ctx, task); err != nil {
+		return sub2ImportEnvelope{}, err
+	}
+	status, response, err := s.postImport(ctx, task, payload)
+	if err != nil {
+		state := "unknown"
+		switch {
+		case status == http.StatusRequestTimeout || status == http.StatusConflict:
+			// A timed-out or still-running idempotent operation may have
+			// created the account. The next turn must look for its marker.
+			retryAfter := classifyRecoveryError(err).RetryAfterSeconds
+			failure := unconfirmedImportError(task)
+			failure.HTTPStatus, failure.RetryAfterSeconds = status, retryAfter
+			err = failure
+		case status >= 400 && status < 500:
+			state = "failed"
+		}
+		_ = s.store.UpdateSub2ImportForOperation(ctx, task, state, false, 0, err.Error())
+	}
+	return response, err
 }
 
 func (s *sub2ImportService) checkImportPlan(ctx context.Context, account store.Account) error {
@@ -522,6 +545,9 @@ func (s *sub2ImportService) postImport(ctx context.Context, task store.Sub2Impor
 	if err != nil {
 		return 0, sub2ImportEnvelope{}, err
 	}
+	// Keep the idempotency key on the request, but leave uncertain sends for
+	// the durable reconciliation path instead of replaying the body in HTTP.
+	request.GetBody = nil
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("x-api-key", s.adminAPIKey)
@@ -784,6 +810,14 @@ send:
 		}
 	}
 	return imports, statuses, nil
+}
+
+// Creation POSTs may overlap each other. A paged binding lookup gets a window
+// without local creates so our own workers cannot invalidate its totals.
+func (s *sub2ImportService) listOAuthAccountsForImport(ctx context.Context) ([]map[string]any, error) {
+	s.inventoryMu.Lock()
+	defer s.inventoryMu.Unlock()
+	return s.listOAuthAccounts(ctx)
 }
 
 func (s *sub2ImportService) listOAuthAccounts(ctx context.Context) ([]map[string]any, error) {
@@ -1784,11 +1818,6 @@ func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, l
 				return err
 			}
 		}
-		// Read billing while the verified account is paused, before the final
-		// list and authorization checks. A missing reading never vetoes cleanup.
-		if s.plusEnabled.Load() {
-			s.checkPlusCostBeforeCleanup(ctx, task)
-		}
 		// The standard DELETE cascades to Spark shadows. Check the paged
 		// account list before deleting so retirement only targets the bound ID.
 		accounts, err := s.listOAuthAccounts(ctx)
@@ -1889,7 +1918,7 @@ func (s *sub2ImportService) reconcile(ctx context.Context, id int64) error {
 	if task.State == "imported" && task.Sub2AccountID > 0 {
 		return nil
 	}
-	items, err := s.listOAuthAccounts(ctx)
+	items, err := s.listOAuthAccountsForImport(ctx)
 	if err != nil {
 		_ = s.store.UpdateSub2ImportForOperation(ctx, task, "unknown", task.CreateAcknowledged, 0, classifyRecoveryError(err).Error())
 		return err
@@ -2270,7 +2299,7 @@ func (s *sub2ImportService) ensureDeliveryTask(ctx context.Context, accountID in
 	if !allowCreate {
 		return store.Sub2Import{}, store.ErrSub2AccountMissing
 	}
-	candidates, err := s.listOAuthAccounts(ctx)
+	candidates, err := s.listOAuthAccountsForImport(ctx)
 	if err != nil {
 		return store.Sub2Import{}, err
 	}

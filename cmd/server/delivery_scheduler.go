@@ -11,6 +11,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
 )
 
+const deliveryWorkerCount = 2
+
 // A zero-value gate works for HTTP handlers and supports shutdown while the
 // single background scheduler waits for a manual operation to finish.
 type deliveryGate struct {
@@ -53,6 +55,7 @@ type deliveryScheduler struct {
 	cooldown   [3]time.Time
 	gateWaits  atomic.Int64
 	gateWaitMS atomic.Int64
+	accounts   sync.Map
 }
 
 type deliverySchedulerMetrics struct {
@@ -78,9 +81,9 @@ func (s *sub2ImportService) notifyDelivery() {
 	}
 }
 
-// Round robin across delivery, legacy import and cleanup. Each turn holds the
-// shared gate for at most one remote operation, then hands it back to HTTP.
-func (s *sub2ImportService) nextDeliveryWork(ctx context.Context) bool {
+// Round robin across delivery, legacy import and cleanup. Only the dispatcher
+// owns the cursors. Modern deliveries release its gate before remote work.
+func (s *sub2ImportService) nextDeliveryWork(ctx context.Context, dispatch func(context.Context, store.AccountDelivery) bool) bool {
 	if !s.configured() || ctx.Err() != nil {
 		return false
 	}
@@ -105,7 +108,7 @@ func (s *sub2ImportService) nextDeliveryWork(ctx context.Context) bool {
 		if time.Now().Before(s.scheduler.cooldown[kind]) {
 			continue
 		}
-		progress, err := s.deliveryTurn(ctx, kind)
+		progress, err := s.deliveryTurn(ctx, kind, dispatch)
 		if err != nil {
 			log.Printf("delivery scheduler: class=%d storage_read=%s", kind, storageErrorCode(err))
 			if s.delivery != nil && s.delivery.recovery != nil {
@@ -123,7 +126,10 @@ func (s *sub2ImportService) nextDeliveryWork(ctx context.Context) bool {
 	return false
 }
 
-func (s *sub2ImportService) deliveryTurn(parent context.Context, kind int) (bool, error) {
+func (s *sub2ImportService) deliveryTurn(parent context.Context, kind int, dispatch func(context.Context, store.AccountDelivery) bool) (bool, error) {
+	if kind == 0 && s.deliverySlots != nil && len(s.deliverySlots) == cap(s.deliverySlots) {
+		return false, nil
+	}
 	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 	defer cancel()
 	after := &s.scheduler.after[kind]
@@ -154,7 +160,7 @@ func (s *sub2ImportService) deliveryTurn(parent context.Context, kind int) (bool
 				return false, nil
 			}
 			*after = task.ID
-			if s.delivery.process(ctx, task) {
+			if dispatch(parent, task) {
 				return true, nil
 			}
 		}
@@ -194,4 +200,34 @@ func (s *sub2ImportService) deliveryTurn(parent context.Context, kind int) (bool
 		return true, nil
 	}
 	return false, nil
+}
+
+// Reservations cover the interval before the worker acquires the account
+// lease, including when the dispatcher wraps its cursor over a busy row.
+func (s *sub2ImportService) dispatchDelivery(ctx context.Context, task store.AccountDelivery) bool {
+	if _, busy := s.scheduler.accounts.LoadOrStore(task.AccountID, struct{}{}); busy {
+		return false
+	}
+	select {
+	case s.deliverySlots <- struct{}{}:
+	default:
+		s.scheduler.accounts.Delete(task.AccountID)
+		return false
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		progress := false
+		defer func() {
+			s.scheduler.accounts.Delete(task.AccountID)
+			<-s.deliverySlots
+			if progress {
+				s.notifyDelivery()
+			}
+		}()
+		if ctx.Err() == nil && s.delivery.ctx.Err() == nil && !s.delivery.recovery.paused.Load() {
+			progress = s.delivery.process(ctx, task)
+		}
+	}()
+	return true
 }

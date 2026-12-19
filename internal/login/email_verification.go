@@ -16,12 +16,28 @@ import (
 )
 
 type emailCodeURLContextKey struct{}
+type manualEmailCodeContextKey struct{}
 
 const mailboxValidationURL = "https://auth.openai.com/api/accounts/email-otp/validate"
 
 const codexConsentPath = "/sign-in-with-chatgpt/codex/consent"
 
 const mailboxWaitTimeout = 120 * time.Second
+const manualEmailCodeWait = 5 * time.Minute
+
+// WithManualEmailCode connects an interactive caller to the existing challenge.
+// The callback runs only after automatic polling times out on that challenge.
+func WithManualEmailCode(ctx context.Context, read func(context.Context) (string, error)) context.Context {
+	return context.WithValue(ctx, manualEmailCodeContextKey{}, read)
+}
+
+// ManualEmailCodeBudget is additional time reserved for interactive entry.
+func ManualEmailCodeBudget(ctx context.Context) time.Duration {
+	if read, _ := ctx.Value(manualEmailCodeContextKey{}).(func(context.Context) (string, error)); read != nil {
+		return manualEmailCodeWait
+	}
+	return 0
+}
 
 type mailboxChallenge struct {
 	endpoint        string
@@ -181,7 +197,27 @@ func (m *mailboxChallenge) checkPage(ctx context.Context, page playwright.Page) 
 	}
 	code, receivedAt, err := waitEmailVerificationCode(ctx, page, m.endpoint, m.firstReceivedAt, m.waitUntil)
 	if err != nil {
-		return true, err
+		if !errors.As(err, &rejection) || rejection.Code != "email_code_wait_timeout" || ctx.Err() != nil {
+			return true, err
+		}
+		read, _ := ctx.Value(manualEmailCodeContextKey{}).(func(context.Context) (string, error))
+		if read == nil || !emailVerificationActive(page) {
+			return true, err
+		}
+		challengeURL := page.URL()
+		manualCtx, cancel := context.WithTimeout(ctx, manualEmailCodeWait)
+		defer cancel()
+		code, err = read(manualCtx)
+		if err != nil || manualCtx.Err() != nil {
+			if errors.Is(manualCtx.Err(), context.Canceled) {
+				return true, context.Canceled
+			}
+			return true, &authRejectionError{Code: "email_manual_entry_timeout", Stage: LoginStageEmail, Message: "等待手填邮箱验证码结束，本次登录已关闭"}
+		}
+		if page.URL() != challengeURL || !emailVerificationActive(page) {
+			return true, &authRejectionError{Code: "email_challenge_expired", Stage: LoginStageEmail, Message: "当前邮箱验证页已失效，请重新登录"}
+		}
+		receivedAt = time.Now().Unix()
 	}
 	if code == "" || !emailVerificationActive(page) {
 		return false, nil
@@ -189,6 +225,9 @@ func (m *mailboxChallenge) checkPage(ctx context.Context, page playwright.Page) 
 	input := page.Locator(authCodeInputSelector).First()
 	if count, countErr := input.Count(); countErr != nil || count == 0 {
 		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return true, err
 	}
 	if err := input.Fill(code); err != nil {
 		return true, fmt.Errorf("填写邮箱验证码失败: %w", err)

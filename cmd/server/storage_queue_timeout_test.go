@@ -113,9 +113,8 @@ INSERT INTO account_recovery_tasks(account_id,sub2_account_id,destination_key,st
 			if boundary == "checkpoint" && current.State != store.RecoveryFailed {
 				t.Fatalf("state checkpoint was not saved: %s", current.State)
 			}
-			next := 0
 			for i := 0; i < 44; i++ {
-				if !f.service.processNextWork(&next) {
+				if !f.service.processNextRecovery() {
 					t.Fatalf("backlog stopped at synthetic task %d", i+1)
 				}
 			}

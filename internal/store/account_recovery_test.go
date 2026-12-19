@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,6 +54,53 @@ func TestAccountRecoveryTaskLifecycle(t *testing.T) {
 	got, err := s.GetAccountRecoveryTaskByID(ctx, second.ID)
 	if err != nil || got.AccountEmail != account.Email {
 		t.Fatalf("get = %+v,%v", got, err)
+	}
+}
+
+func cancelAfterCheckpointCommit(t *testing.T, s *Store) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	// The driver logs here after SQLite commits and before the caller
+	// can request another connection to read the updated task.
+	s.db.trace.slow = 0
+	s.db.trace.printf = func(format string, args ...any) {
+		line := fmt.Sprintf(format, args...)
+		if strings.HasPrefix(line, "db phase=transaction op=commit ") && strings.Contains(line, " code=ok ") {
+			cancel()
+		}
+	}
+	return ctx
+}
+
+func TestAccountRecoveryCheckpointReturnsCommittedState(t *testing.T) {
+	for _, state := range []string{RecoveryCompleted, RecoveryUnknown} {
+		t.Run(state, func(t *testing.T) {
+			s, _ := testStore(t)
+			ctx := context.Background()
+			accountID := checkTestAccount(t, s, "checkpoint")
+			task, _, err := s.CreateOrGetAccountRecoveryTask(ctx, accountID, 0, 42, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.UpdateAccountRecoveryTask(ctx, task.ID, RecoveryEnablingSchedule, ""); err != nil {
+				t.Fatal(err)
+			}
+
+			checkpoint := cancelAfterCheckpointCommit(t, s)
+			var updated AccountRecoveryTask
+			if state == RecoveryCompleted {
+				updated, err = s.UpdateAccountRecoveryTask(checkpoint, task.ID, state, "verified")
+			} else {
+				updated, err = s.RecordAccountRecoveryFailure(checkpoint, task.ID, RecoveryFailure{
+					State: state, Stage: RecoveryEnablingSchedule, Code: "timeout", RetryAction: "resume",
+				})
+			}
+			current, readErr := s.GetAccountRecoveryTaskByID(ctx, task.ID)
+			if checkpoint.Err() != context.Canceled || err != nil || readErr != nil || updated.State != state || current.State != state || updated.RetryCount != current.RetryCount {
+				t.Fatalf("checkpoint = %s, update = %s (%v), stored = %s (%v)", checkpoint.Err(), updated.State, err, current.State, readErr)
+			}
+		})
 	}
 }
 

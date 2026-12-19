@@ -25,7 +25,7 @@ func TestSub2TempUnschedulableMonitorWithoutRecoveryHistory(t *testing.T) {
 	if f.testCalls != 0 || len(f.service.tempCleanup.pending) != 1 {
 		t.Fatalf("scan ran probe or missed candidate: probes=%d queue=%d", f.testCalls, len(f.service.tempCleanup.pending))
 	}
-	next := 4
+	next := 3
 	if !f.service.processNextWork(&next) || next != 0 || f.testCalls != 1 || f.clearCalls != 1 || f.tempUntil != nil {
 		t.Fatalf("cleanup did not use scheduler: next=%d probes=%d clears=%d", next, f.testCalls, f.clearCalls)
 	}
