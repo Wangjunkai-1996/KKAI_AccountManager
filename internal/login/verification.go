@@ -12,6 +12,7 @@ import (
 const (
 	LoginErrorEmailVerificationRequired = "email_verification_required"
 	LoginErrorPhoneVerificationRequired = "phone_verification_required"
+	LoginErrorPhoneNumberRequired       = "phone_number_required"
 	LoginErrorPasswordRejected          = "password_rejected"
 	LoginErrorTOTPRejected              = "totp_rejected"
 	LoginErrorVerificationCodeRejected  = "verification_code_rejected"
@@ -26,6 +27,8 @@ func NormalizeErrorInfo(info LoginErrorInfo) LoginErrorInfo {
 	switch original {
 	case LoginErrorEmailVerificationRequired, "email_verification_needed":
 		code, message = LoginErrorEmailVerificationRequired, "需要邮箱验证码，已停止自动重试"
+	case LoginErrorPhoneNumberRequired:
+		code, stage, message = LoginErrorPhoneNumberRequired, LoginStagePhone, "OpenAI 要求添加手机号，请在官方登录流程中完成"
 	case LoginErrorPhoneVerificationRequired, "phone_verification_needed", "sms_verification_required":
 		code, stage, message = LoginErrorPhoneVerificationRequired, LoginStagePhone, "需要手机或短信验证，已停止自动重试"
 	case LoginErrorPasswordRejected, "invalid_password", "incorrect_password", "wrong_password":
@@ -56,7 +59,7 @@ func NormalizeErrorInfo(info LoginErrorInfo) LoginErrorInfo {
 
 func IsDeterministicFailure(info LoginErrorInfo) bool {
 	switch NormalizeErrorInfo(info).Code {
-	case LoginErrorEmailVerificationRequired, LoginErrorPhoneVerificationRequired,
+	case LoginErrorEmailVerificationRequired, LoginErrorPhoneVerificationRequired, LoginErrorPhoneNumberRequired,
 		LoginErrorPasswordRejected, LoginErrorTOTPRejected,
 		LoginErrorVerificationCodeRejected, LoginErrorCredentialsRejected:
 		return true
@@ -80,6 +83,9 @@ func visibleAuthControl(page playwright.Page, selector string) bool {
 // The caller has already checked the trusted auth origin.
 func authVerificationKind(page playwright.Page, path string) string {
 	path = strings.ToLower(path)
+	if path == "/add-phone" || path == "/add-phone/" {
+		return "add_phone"
+	}
 	codeInput := visibleAuthControl(page, authCodeInputSelector)
 	phoneInput := visibleAuthControl(page, "input[type='tel']:visible, input[name='phone_number']:visible")
 	if (path == "/email-verification" || strings.HasPrefix(path, "/email-verification/")) && codeInput {
@@ -146,6 +152,8 @@ func verificationPageRejection(page playwright.Page, path string) error {
 		return verificationRejection(LoginErrorEmailVerificationRequired, LoginStageEmail)
 	case "phone":
 		return verificationRejection(LoginErrorPhoneVerificationRequired, LoginStagePhone)
+	case "add_phone":
+		return verificationRejection(LoginErrorPhoneNumberRequired, LoginStagePhone)
 	}
 	alert := page.Locator("[role='alert']:visible, [aria-live='assertive']:visible, [data-testid='error-message']:visible").First()
 	visible, err := alert.IsVisible()

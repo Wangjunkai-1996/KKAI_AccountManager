@@ -37,6 +37,7 @@ func TestVerificationErrorClassification(t *testing.T) {
 		{"invalid_credentials", LoginStagePassword, LoginErrorCredentialsRejected, "登录凭据被拒绝"},
 		{LoginErrorEmailVerificationRequired, LoginStageEmail, LoginErrorEmailVerificationRequired, "邮箱验证码"},
 		{LoginErrorPhoneVerificationRequired, LoginStagePhone, LoginErrorPhoneVerificationRequired, "手机或短信验证"},
+		{LoginErrorPhoneNumberRequired, LoginStagePhone, LoginErrorPhoneNumberRequired, "添加手机号"},
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
 			failure := &authHTTPStatusError{Status: http.StatusForbidden, Stage: tc.stage, UpstreamCode: tc.raw, Message: "private upstream message"}
@@ -126,6 +127,8 @@ func TestVerificationPageEvidence(t *testing.T) {
 	}{
 		{"email", verificationFixturePage{address: "https://auth.openai.com/email-verification", code: true}, LoginErrorEmailVerificationRequired, false},
 		{"phone", verificationFixturePage{address: "https://auth.openai.com/phone-verification", phone: true}, LoginErrorPhoneVerificationRequired, false},
+		{"add phone", verificationFixturePage{address: "https://auth.openai.com/add-phone", phone: true}, LoginErrorPhoneNumberRequired, false},
+		{"untrusted add-phone", verificationFixturePage{address: "https://untrusted.example.test/add-phone", phone: true}, "", false},
 		{"SMS", verificationFixturePage{address: "https://auth.openai.com/mfa-challenge/sms", code: true}, LoginErrorPhoneVerificationRequired, false},
 		{"email through MFA", verificationFixturePage{address: "https://auth.openai.com/mfa-challenge/fixture", body: "Enter the code we sent to your email", code: true}, LoginErrorEmailVerificationRequired, false},
 		{"ordinary email input", verificationFixturePage{address: "https://auth.openai.com/log-in", body: "Email phone SMS password"}, "", false},
@@ -158,7 +161,7 @@ func TestVerificationPageEvidence(t *testing.T) {
 }
 
 func TestVerificationWaitStopsBeforeTimeoutOrTOTP(t *testing.T) {
-	for _, tc := range []struct{ path, code string }{{"/email-verification", LoginErrorEmailVerificationRequired}, {"/mfa-challenge/sms", LoginErrorPhoneVerificationRequired}} {
+	for _, tc := range []struct{ path, code string }{{"/email-verification", LoginErrorEmailVerificationRequired}, {"/mfa-challenge/sms", LoginErrorPhoneVerificationRequired}, {"/add-phone", LoginErrorPhoneNumberRequired}} {
 		page := verificationFixturePage{address: "https://auth.openai.com" + tc.path, code: true}
 		for _, expired := range []bool{false, true} {
 			ctx := context.Background()
