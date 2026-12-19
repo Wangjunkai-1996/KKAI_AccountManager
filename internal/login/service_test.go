@@ -571,7 +571,12 @@ func TestWaitOAuthCallbackBrowser(t *testing.T) {
 
 	t.Run("verified mailbox continues when the form stays visible", func(t *testing.T) {
 		firstReceivedAt := time.Now().Unix()
+		var polls atomic.Int32
 		fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if polls.Add(1) <= 2 {
+				fmt.Fprintf(w, `{"code":"111111","received_at":%d}`, firstReceivedAt-1)
+				return
+			}
 			fmt.Fprintf(w, `{"code":"012345","received_at":%d}`, firstReceivedAt)
 		}))
 		defer fixture.Close()
@@ -591,8 +596,8 @@ func TestWaitOAuthCallbackBrowser(t *testing.T) {
 		if _, err := page.Goto(mailPageURL); err != nil {
 			t.Fatal(err)
 		}
-		got, err := waitOAuthCallbackWithPassword(ctx, page, callbacks, nil, 8*time.Second, "fixture@example.test", "", "", firstReceivedAt, validation)
-		if err != nil || got != callbackURL || mailboxSubmissions.Load() != 1 {
+		got, err := waitOAuthCallbackWithPassword(ctx, page, callbacks, nil, 3*time.Second, "fixture@example.test", "", "", firstReceivedAt, validation)
+		if err != nil || got != callbackURL || mailboxSubmissions.Load() != 1 || polls.Load() != 3 {
 			t.Fatalf("verified mailbox did not reach the callback once: submissions=%d error=%v", mailboxSubmissions.Load(), err)
 		}
 	})

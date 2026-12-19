@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,9 +21,12 @@ const mailboxValidationURL = "https://auth.openai.com/api/accounts/email-otp/val
 
 const codexConsentPath = "/sign-in-with-chatgpt/codex/consent"
 
+const mailboxWaitTimeout = 120 * time.Second
+
 type mailboxChallenge struct {
 	endpoint        string
 	firstReceivedAt int64
+	waitUntil       time.Time
 	submitted       bool
 	submittedFrom   string
 	accepted        bool
@@ -157,9 +161,13 @@ func canHandleMailboxChallenge(ctx context.Context, page playwright.Page, failur
 	return info.Code == LoginErrorEmailVerificationRequired && info.AccountStatus == ""
 }
 
-func (m *mailboxChallenge) handle(ctx context.Context, page playwright.Page, deadline time.Time) (bool, error) {
-	if m.endpoint == "" || !emailVerificationActive(page) {
-		return false, nil
+func (m *mailboxChallenge) checkPage(ctx context.Context, page playwright.Page) (bool, error) {
+	// Classify the page once. The email form can appear between two reads
+	// during navigation; the same evidence must select polling or rejection.
+	failure := accountRejectionOnPage(page)
+	var rejection *authRejectionError
+	if m.endpoint == "" || !errors.As(failure, &rejection) || rejection.Code != LoginErrorEmailVerificationRequired {
+		return false, failure
 	}
 	if m.submitted {
 		if rejection := submittedEmailCodeRejection(page); rejection != nil {
@@ -167,8 +175,11 @@ func (m *mailboxChallenge) handle(ctx context.Context, page playwright.Page, dea
 		}
 		return true, nil
 	}
-	emitProgress(ctx, "email", "正在等待邮箱验证码")
-	code, receivedAt, err := waitEmailVerificationCode(ctx, page, m.endpoint, m.firstReceivedAt, deadline)
+	if m.waitUntil.IsZero() {
+		m.waitUntil = time.Now().Add(mailboxWaitTimeout)
+		emitProgress(ctx, "email", "正在等待邮箱验证码")
+	}
+	code, receivedAt, err := waitEmailVerificationCode(ctx, page, m.endpoint, m.firstReceivedAt, m.waitUntil)
 	if err != nil {
 		return true, err
 	}
@@ -235,10 +246,17 @@ func submittedEmailCodeRejection(page playwright.Page) error {
 	return nil
 }
 
-func waitEmailVerificationCode(ctx context.Context, page playwright.Page, endpoint string, firstReceivedAt int64, deadline time.Time) (string, int64, error) {
+func waitEmailVerificationCode(ctx context.Context, page playwright.Page, endpoint string, firstReceivedAt int64, deadline time.Time) (_ string, _ int64, resultErr error) {
 	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
+	lastResult := "not_requested"
+	defer func() {
+		var rejection *authRejectionError
+		if errors.As(resultErr, &rejection) && rejection.Code == "email_code_wait_timeout" {
+			log.Printf("邮箱验证码轮询超时: last_result=%s", lastResult)
+		}
+	}()
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", 0, mailboxWaitError(err)
@@ -250,13 +268,19 @@ func waitEmailVerificationCode(ctx context.Context, page playwright.Page, endpoi
 		if remaining <= 0 {
 			return "", 0, mailboxWaitError(context.DeadlineExceeded)
 		}
+		nextPoll := 2 * time.Second
 		requestCtx, cancel := context.WithTimeout(ctx, minDuration(remaining, 5*time.Second))
 		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
 		if err == nil {
 			req.Header.Set("Cache-Control", "no-cache")
 			resp, requestErr := client.Do(req)
+			lastResult = "request_error"
 			if requestErr == nil {
-				code, receivedAt := decodeEmailVerificationCode(resp, firstReceivedAt)
+				if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+					nextPoll = max(5*time.Second, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()))
+				}
+				code, receivedAt, observation := decodeEmailVerificationCode(resp, firstReceivedAt)
+				lastResult = observation
 				resp.Body.Close()
 				if code != "" {
 					cancel()
@@ -267,7 +291,7 @@ func waitEmailVerificationCode(ctx context.Context, page playwright.Page, endpoi
 			}
 		}
 		cancel()
-		wait := minDuration(2*time.Second, time.Until(deadline))
+		wait := minDuration(nextPoll, time.Until(deadline))
 		if wait <= 0 {
 			return "", 0, mailboxWaitError(context.DeadlineExceeded)
 		}
@@ -281,13 +305,16 @@ func waitEmailVerificationCode(ctx context.Context, page playwright.Page, endpoi
 	}
 }
 
-func decodeEmailVerificationCode(resp *http.Response, firstReceivedAt int64) (string, int64) {
-	if resp == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", 0
+func decodeEmailVerificationCode(resp *http.Response, firstReceivedAt int64) (string, int64, string) {
+	if resp == nil {
+		return "", 0, "request_error"
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", 0, fmt.Sprintf("http_%d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 	if err != nil {
-		return "", 0
+		return "", 0, "invalid_response"
 	}
 	var payload struct {
 		Code       json.RawMessage `json:"code"`
@@ -295,26 +322,35 @@ func decodeEmailVerificationCode(resp *http.Response, firstReceivedAt int64) (st
 	}
 	// received_at is the provider's Unix timestamp in seconds. The API can
 	// return its last stored message until delivery of the current challenge.
-	if json.Unmarshal(body, &payload) != nil || payload.ReceivedAt <= 0 || payload.ReceivedAt < firstReceivedAt || len(payload.Code) == 0 || string(payload.Code) == "null" {
-		return "", 0
+	if json.Unmarshal(body, &payload) != nil {
+		return "", 0, "invalid_response"
+	}
+	if len(payload.Code) == 0 || string(payload.Code) == "null" {
+		return "", 0, "waiting_for_code"
+	}
+	if payload.ReceivedAt <= 0 {
+		return "", 0, "missing_received_at"
+	}
+	if payload.ReceivedAt < firstReceivedAt {
+		return "", 0, "old_message"
 	}
 	value := strings.TrimSpace(string(payload.Code))
 	if strings.HasPrefix(value, `"`) {
 		var decoded string
 		if json.Unmarshal(payload.Code, &decoded) != nil {
-			return "", 0
+			return "", 0, "invalid_response"
 		}
 		value = strings.TrimSpace(decoded)
 	}
 	if len(value) < 4 || len(value) > 10 {
-		return "", 0
+		return "", 0, "invalid_response"
 	}
 	for _, r := range value {
 		if r < '0' || r > '9' {
-			return "", 0
+			return "", 0, "invalid_response"
 		}
 	}
-	return value, payload.ReceivedAt
+	return value, payload.ReceivedAt, "current_message"
 }
 
 func minDuration(a, b time.Duration) time.Duration {

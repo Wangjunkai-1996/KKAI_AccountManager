@@ -874,7 +874,6 @@ func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbac
 func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret, pendingPassword string, mailboxAfter int64, mailboxValidation <-chan string, authStatuses ...<-chan error) (string, error) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
-	waitDeadline := time.Now().Add(timeout)
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	var authStatusCh <-chan error
@@ -883,6 +882,16 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 	}
 	mfaSubmitted := false
 	mailbox := mailboxChallenge{endpoint: emailCodeURLFromContext(ctx), firstReceivedAt: mailboxAfter}
+	checkPage := func() (bool, error) {
+		wasSubmitted, previousWait := mailbox.submitted, mailbox.waitUntil
+		handled, err := mailbox.checkPage(ctx, page)
+		if err == nil && (!wasSubmitted && mailbox.submitted || !mailbox.waitUntil.Equal(previousWait)) {
+			// Waiting for email has a separate budget. Allow OAuth to finish
+			// after submission, within the existing overall login deadline.
+			deadline.Reset(timeout)
+		}
+		return handled, err
+	}
 	consentSubmitted := false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -905,14 +914,8 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 				return "", recoveryErr
 			}
 		}
-		emailHandled, err := mailbox.handle(ctx, page, waitDeadline)
-		if err != nil {
+		if _, err := checkPage(); err != nil {
 			return "", err
-		}
-		if !emailHandled {
-			if rejection := accountRejectionOnPage(page); rejection != nil {
-				return "", rejection
-			}
 		}
 		select {
 		case <-ctx.Done():
@@ -966,15 +969,12 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 			if err != nil || u.Scheme != "https" || u.Host != "auth.openai.com" {
 				continue
 			}
-			emailHandled, err := mailbox.handle(ctx, page, waitDeadline)
+			emailHandled, err := checkPage()
 			if err != nil {
 				return "", err
 			}
 			if emailHandled {
 				continue
-			}
-			if rejection := accountRejectionOnPage(page); rejection != nil {
-				return "", rejection
 			}
 			if pendingPassword != "" && visibleAuthControl(page, authPasswordSelector) {
 				mailbox.firstReceivedAt = max(mailbox.firstReceivedAt, time.Now().Unix())
@@ -983,6 +983,7 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 				}
 				pendingPassword = ""
 				mailbox.submitted, mailbox.accepted = false, false
+				mailbox.waitUntil = time.Time{}
 				mailbox.continuation = ""
 				continue
 			}
@@ -1010,7 +1011,10 @@ func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, ca
 					return "", errors.New("提交 TOTP 失败：未找到验证按钮")
 				}
 				if clickErr := button.Click(playwright.LocatorClickOptions{Timeout: playwright.Float(10000)}); clickErr != nil {
-					return "", authActionError(page, challenges, authStatusCh, fmt.Errorf("提交 TOTP 失败: %w", clickErr))
+					failure := authActionError(page, challenges, authStatusCh, fmt.Errorf("提交 TOTP 失败: %w", clickErr))
+					if !canHandleMailboxChallenge(ctx, page, failure) {
+						return "", failure
+					}
 				}
 				mfaSubmitted = true
 				continue

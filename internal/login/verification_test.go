@@ -186,6 +186,39 @@ func TestVerificationWaitStopsBeforeTimeoutOrTOTP(t *testing.T) {
 	}
 }
 
+type delayedMailboxControlPage struct {
+	verificationFixturePage
+	reads int
+}
+
+func (p *delayedMailboxControlPage) Locator(selector string, options ...playwright.PageLocatorOptions) playwright.Locator {
+	if selector == authCodeInputSelector {
+		p.reads++
+		return verificationFixtureLocator{visible: p.reads > 1}
+	}
+	return p.verificationFixturePage.Locator(selector, options...)
+}
+
+func TestMailboxChallengeAppearingDuringPageRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var polls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		polls.Add(1)
+		cancel()
+		fmt.Fprint(w, `{"code":null}`)
+	}))
+	defer server.Close()
+	ctx = context.WithValue(ctx, emailCodeURLContextKey{}, server.URL)
+	page := &delayedMailboxControlPage{verificationFixturePage: verificationFixturePage{
+		address: "https://auth.openai.com/email-verification",
+	}}
+	_, err := waitOAuthCallbackContext(ctx, page, nil, nil, time.Second, "", "")
+	if !errors.Is(err, context.Canceled) || polls.Load() != 1 {
+		t.Fatalf("newly visible email form did not enter polling: polls=%d error=%v", polls.Load(), err)
+	}
+}
+
 func TestMailboxChallengeWaitsForCurrentMessage(t *testing.T) {
 	const firstReceivedAt = 1797672990
 	var requests atomic.Int32
