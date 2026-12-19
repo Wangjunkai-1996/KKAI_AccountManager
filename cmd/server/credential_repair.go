@@ -372,7 +372,7 @@ func (s *sub2RecoveryService) loginCredentialRepair(ctx context.Context, repair 
 		s.pauseRecovery(0, err)
 		return
 	}
-	result, loginErr := s.loginWithProxies(ctx, credentials.Email, credentials.Password, credentials.TOTPSecret, credentials.Proxy, "")
+	result, loginErr := s.loginWithProxies(login.WithEmailCodeURL(ctx, credentials.EmailCodeURL), credentials.Email, credentials.Password, credentials.TOTPSecret, credentials.Proxy, "")
 	if loginErr == nil {
 		if result == nil || verifyOAuthIdentity(recoveryOAuthCredentials{Email: result.Email, AccessToken: result.AccessToken, RefreshToken: result.RefreshToken, ChatGPTAccountID: result.ChatGPTAccountID}, account) != nil {
 			loginErr = &recoveryOperationError{Code: "identity_changed", RequiresAction: true}

@@ -200,7 +200,8 @@ func TestDeleteAccountByIDConcurrentWork(t *testing.T) {
 func TestCredentialsAreEncryptedAndRoundTrip(t *testing.T) {
 	s, dir := testStore(t)
 	ctx := context.Background()
-	account, err := s.UpsertCredentials(ctx, Credentials{Email: "User@Example.com", Password: "pw-do-not-store", TOTPSecret: "totp-secret", Proxy: "http://user:pass@proxy"})
+	const emailCodeURL = "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test"
+	account, err := s.UpsertCredentials(ctx, Credentials{Email: "User@Example.com", Password: "pw-do-not-store", TOTPSecret: "totp-secret", EmailCodeURL: emailCodeURL, Proxy: "http://user:pass@proxy"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,14 +212,14 @@ func TestCredentialsAreEncryptedAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Password != "pw-do-not-store" || got.TOTPSecret != "totp-secret" || got.Proxy == "" {
+	if got.Password != "pw-do-not-store" || got.TOTPSecret != "totp-secret" || got.EmailCodeURL != emailCodeURL || got.Proxy == "" {
 		t.Fatalf("credentials did not round-trip: %+v", got)
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "accounts.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "pw-do-not-store") || strings.Contains(string(raw), "totp-secret") {
+	if strings.Contains(string(raw), "pw-do-not-store") || strings.Contains(string(raw), "totp-secret") || strings.Contains(string(raw), emailCodeURL) {
 		t.Fatal("plaintext secret found in sqlite database")
 	}
 	info, err := os.Stat(filepath.Join(dir, "secret.key"))

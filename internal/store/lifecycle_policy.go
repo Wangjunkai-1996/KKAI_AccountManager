@@ -239,7 +239,7 @@ func (s *Store) convergeTerminalCredentials(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `SELECT a.id FROM accounts a
-		WHERE (length(a.password_cipher)>0 OR a.totp_cipher IS NOT NULL OR a.proxy_cipher IS NOT NULL
+		WHERE (length(a.password_cipher)>0 OR a.totp_cipher IS NOT NULL OR a.email_code_url_cipher IS NOT NULL OR a.proxy_cipher IS NOT NULL
 			OR a.access_token_cipher IS NOT NULL OR a.refresh_token_cipher IS NOT NULL OR a.expires_at<>0)
 		AND EXISTS (
 			SELECT 1 FROM account_lifecycle_events e
@@ -408,8 +408,8 @@ func finalizeTerminalUnavailableTx(ctx context.Context, tx *sql.Tx, accountID in
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE accounts SET status=CASE WHEN ?='discarded' THEN 'discarded' WHEN status IN ('deleted','deactivated','deleted_or_deactivated') THEN status ELSE 'deleted_or_deactivated' END,sub2_policy=?,
- login_credentials_revision=login_credentials_revision+CASE WHEN length(password_cipher)>0 OR length(totp_cipher)>0 OR length(proxy_cipher)>0 THEN 1 ELSE 0 END,
- password_cipher=X'',totp_cipher=NULL,proxy_cipher=NULL,access_token_cipher=NULL,refresh_token_cipher=NULL,expires_at=0,updated_at=? WHERE id=?`, policy, policy, now, accountID)
+	 login_credentials_revision=login_credentials_revision+CASE WHEN length(password_cipher)>0 OR length(totp_cipher)>0 OR length(email_code_url_cipher)>0 OR length(proxy_cipher)>0 THEN 1 ELSE 0 END,
+	 password_cipher=X'',totp_cipher=NULL,email_code_url_cipher=NULL,proxy_cipher=NULL,access_token_cipher=NULL,refresh_token_cipher=NULL,expires_at=0,updated_at=? WHERE id=?`, policy, policy, now, accountID)
 	if err != nil {
 		return err
 	}

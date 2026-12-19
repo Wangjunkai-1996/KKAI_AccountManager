@@ -32,7 +32,7 @@ email----password----totp_secret
 email----password----totp_secret----mail_code_api_url
 ```
 
-第 4 段邮箱验证码接口仅用于兼容外部账号文本格式，当前登录仍使用前三段，不会调用或保存该 URL；`https\://` 写法也可直接粘贴。
+第 4 段可填写邮箱验证码接口，例如 `https\://api.icmail.pro/api/free/v4/getcode?id=邮箱`。当 OpenAI 登录明确进入邮箱验证码页面时，系统会轮询接口返回 JSON 的 `code` 字段，取得验证码后自动填写并提交；`code: null` 或等待状态会继续轮询。链接会加密保存，`https\://` 写法也可直接粘贴。
 
 开始处理前按规范化邮箱去重，重复账号只执行一次。默认逐个处理，可在页面选择 1–10 个并发；实际上限以服务端 `/health` 返回值为准。
 

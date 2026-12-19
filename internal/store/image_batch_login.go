@@ -35,6 +35,7 @@ type ImageLoginRequest struct {
 	Email                string
 	Password             string
 	TOTPSecret           string
+	EmailCodeURL         string
 	ExpectedOperationID  *string
 	ExpectedRevision     *int64
 	AdmissionUnavailable bool `json:"-"`
@@ -130,10 +131,13 @@ func migrateImageBatchLogin(tx *sql.Tx) error {
 		return err
 	}
 	// Compatibility with binaries that update encrypted fields without supplying a version.
-	_, err := tx.Exec(`CREATE TRIGGER IF NOT EXISTS legacy_login_credentials_revision
- AFTER UPDATE OF password_cipher,totp_cipher,proxy_cipher ON accounts
+	if _, err := tx.Exec(`DROP TRIGGER IF EXISTS legacy_login_credentials_revision`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`CREATE TRIGGER legacy_login_credentials_revision
+	 AFTER UPDATE OF password_cipher,totp_cipher,email_code_url_cipher,proxy_cipher ON accounts
  WHEN NEW.login_credentials_revision=OLD.login_credentials_revision
- AND (NEW.password_cipher IS NOT OLD.password_cipher OR NEW.totp_cipher IS NOT OLD.totp_cipher OR NEW.proxy_cipher IS NOT OLD.proxy_cipher)
+	 AND (NEW.password_cipher IS NOT OLD.password_cipher OR NEW.totp_cipher IS NOT OLD.totp_cipher OR NEW.email_code_url_cipher IS NOT OLD.email_code_url_cipher OR NEW.proxy_cipher IS NOT OLD.proxy_cipher)
  BEGIN
    UPDATE accounts SET login_credentials_revision=login_credentials_revision+1 WHERE id=NEW.id;
    UPDATE image_bindings SET control_revision=control_revision+1,state='review_required',
@@ -170,9 +174,9 @@ type storedLoginCredentials struct {
 
 func (s *Store) storedLoginCredentials(ctx context.Context, tx *sql.Tx, email string) (storedLoginCredentials, error) {
 	var a storedLoginCredentials
-	var password, totp, proxy []byte
-	err := tx.QueryRowContext(ctx, `SELECT id,status,sub2_policy,password_cipher,totp_cipher,proxy_cipher FROM accounts WHERE email=?`, email).
-		Scan(&a.ID, &a.Status, &a.Policy, &password, &totp, &proxy)
+	var password, totp, emailCodeURL, proxy []byte
+	err := tx.QueryRowContext(ctx, `SELECT id,status,sub2_policy,password_cipher,totp_cipher,email_code_url_cipher,proxy_cipher FROM accounts WHERE email=?`, email).
+		Scan(&a.ID, &a.Status, &a.Policy, &password, &totp, &emailCodeURL, &proxy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, nil
 	}
@@ -184,7 +188,7 @@ func (s *Store) storedLoginCredentials(ctx context.Context, tx *sql.Tx, email st
 		cipher []byte
 		value  *string
 	}{
-		{password, &a.Password}, {totp, &a.TOTPSecret}, {proxy, &a.Proxy},
+		{password, &a.Password}, {totp, &a.TOTPSecret}, {emailCodeURL, &a.EmailCodeURL}, {proxy, &a.Proxy},
 	} {
 		if *item.value, err = s.open(item.cipher); err != nil {
 			return a, err
@@ -203,7 +207,7 @@ func (s *Store) saveLoginCredentialsTx(ctx context.Context, tx *sql.Tx, credenti
 		if err = (Account{Status: a.Status, Sub2Policy: a.Policy}).terminalError(); err != nil {
 			return err
 		}
-		if a.Password == credentials.Password && a.TOTPSecret == credentials.TOTPSecret && a.Proxy == credentials.Proxy {
+		if a.Password == credentials.Password && a.TOTPSecret == credentials.TOTPSecret && a.EmailCodeURL == credentials.EmailCodeURL && a.Proxy == credentials.Proxy {
 			return nil
 		}
 	}
@@ -220,10 +224,14 @@ func (s *Store) saveLoginCredentialsTx(ctx context.Context, tx *sql.Tx, credenti
 		return err
 	}
 	now := time.Now().Unix()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO accounts(email,password_cipher,totp_cipher,proxy_cipher,created_at,updated_at,login_credentials_revision)
- VALUES(?,?,?,?,?,?,1) ON CONFLICT(email) DO UPDATE SET password_cipher=excluded.password_cipher,
- totp_cipher=excluded.totp_cipher,proxy_cipher=excluded.proxy_cipher,updated_at=excluded.updated_at,
- login_credentials_revision=accounts.login_credentials_revision+1`, credentials.Email, password, totp, proxy, now, now); err != nil {
+	emailCodeURL, err := s.seal(credentials.EmailCodeURL)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO accounts(email,password_cipher,totp_cipher,email_code_url_cipher,proxy_cipher,created_at,updated_at,login_credentials_revision)
+ VALUES(?,?,?,?,?,?,?,1) ON CONFLICT(email) DO UPDATE SET password_cipher=excluded.password_cipher,
+ totp_cipher=excluded.totp_cipher,email_code_url_cipher=excluded.email_code_url_cipher,proxy_cipher=excluded.proxy_cipher,updated_at=excluded.updated_at,
+	 login_credentials_revision=accounts.login_credentials_revision+1`, credentials.Email, password, totp, emailCodeURL, proxy, now, now); err != nil {
 		return err
 	}
 	if a.ID == 0 {
@@ -250,9 +258,13 @@ func invalidateImageCredentialsTx(ctx context.Context, tx *sql.Tx, accountID int
 }
 
 func (s *Store) imageLoginRequestHash(cfg imageConfig, req ImageLoginRequest) string {
-	// The input consists only of scalar values and optional scalar comparisons.
-	raw, _ := json.Marshal([]any{"image-login-request:v1", cfg.Source, cfg.Target, req.RequestKey,
-		req.Email, req.Password, req.TOTPSecret, req.ExpectedOperationID, req.ExpectedRevision})
+	// Preserve pre-upgrade request hashes when the optional credential is absent.
+	fields := []any{"image-login-request:v1", cfg.Source, cfg.Target, req.RequestKey,
+		req.Email, req.Password, req.TOTPSecret, req.ExpectedOperationID, req.ExpectedRevision}
+	if req.EmailCodeURL != "" {
+		fields = append(fields, req.EmailCodeURL)
+	}
+	raw, _ := json.Marshal(fields)
 	digest := hmac.New(sha256.New, s.imageRequestHMACKey)
 	digest.Write(raw)
 	return "v1:" + hex.EncodeToString(digest.Sum(nil))
@@ -622,14 +634,14 @@ func (s *Store) submitImageLoginRequest(ctx context.Context, req ImageLoginReque
 			if err != nil {
 				return out, false, false, err
 			}
-			if saved.Password != req.Password || req.TOTPSecret != "" && saved.TOTPSecret != req.TOTPSecret {
+			if saved.Password != req.Password || req.TOTPSecret != "" && saved.TOTPSecret != req.TOTPSecret || req.EmailCodeURL != "" && saved.EmailCodeURL != req.EmailCodeURL {
 				return out, false, false, ErrImageCredentialsReview
 			}
 			if a.Status == "running" {
 				return out, false, false, ErrAccountBusy
 			}
 		} else {
-			if err = s.saveLoginCredentialsTx(ctx, tx, Credentials{Email: req.Email, Password: req.Password, TOTPSecret: req.TOTPSecret}); err != nil {
+			if err = s.saveLoginCredentialsTx(ctx, tx, Credentials{Email: req.Email, Password: req.Password, TOTPSecret: req.TOTPSecret, EmailCodeURL: req.EmailCodeURL}); err != nil {
 				return out, false, false, err
 			}
 			if err = tx.QueryRowContext(ctx, `SELECT id FROM accounts WHERE email=?`, req.Email).Scan(&accountID); err != nil {

@@ -1222,13 +1222,13 @@ func (s *sub2RecoveryService) loginAgain(ctx context.Context, task store.Account
 		return out, &recoveryOperationError{Code: "manual_pause", RequiresAction: true}
 	}
 	persistCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	_, attempt, err := lease.BeginAttempt(persistCtx, store.Credentials{Email: credentials.Email, Password: credentials.Password, TOTPSecret: credentials.TOTPSecret, Proxy: credentials.Proxy, ExistingAccountID: account.ID, SingleAttempt: login.IsSingleAttempt(ctx)})
+	_, attempt, err := lease.BeginAttempt(persistCtx, store.Credentials{Email: credentials.Email, Password: credentials.Password, TOTPSecret: credentials.TOTPSecret, EmailCodeURL: credentials.EmailCodeURL, Proxy: credentials.Proxy, ExistingAccountID: account.ID, SingleAttempt: login.IsSingleAttempt(ctx)})
 	cancel()
 	if err != nil {
 		return out, err
 	}
 	defer attempt.Release()
-	result, loginErr := s.loginWithProxies(ctx, credentials.Email, credentials.Password, credentials.TOTPSecret, credentials.Proxy, "")
+	result, loginErr := s.loginWithProxies(login.WithEmailCodeURL(ctx, credentials.EmailCodeURL), credentials.Email, credentials.Password, credentials.TOTPSecret, credentials.Proxy, "")
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer finishCancel()
 	if loginErr == nil && result != nil {

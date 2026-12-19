@@ -261,7 +261,7 @@ func (s *planConfirmationService) execute(work store.PlanConfirmationWork) {
 		return
 	}
 	work.AttemptID = attempt.ID
-	result, loginErr := s.recovery.loginWithProxies(login.WithSingleAttempt(ctx), credentials.Email, credentials.Password, credentials.TOTPSecret, credentials.Proxy, "")
+	result, loginErr := s.recovery.loginWithProxies(login.WithEmailCodeURL(login.WithSingleAttempt(ctx), credentials.EmailCodeURL), credentials.Email, credentials.Password, credentials.TOTPSecret, credentials.Proxy, "")
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer finishCancel()
 	if loginErr == nil && result != nil {

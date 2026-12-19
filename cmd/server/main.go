@@ -128,6 +128,7 @@ type LoginRequest struct {
 	Email           string                 `json:"email"`
 	Password        string                 `json:"password"`
 	TotpSecret      string                 `json:"totp_secret"`
+	EmailCodeURL    string                 `json:"email_code_url"`
 	Proxy           string                 `json:"proxy"`
 	UpstreamProxy   string                 `json:"upstream_proxy"`
 }
@@ -427,6 +428,7 @@ func handleLoginRequest(service *login.Service, stream bool) http.HandlerFunc {
 				log.Printf("📧 收到登录请求: %s", maskEmail(req.Email))
 				serveLoginStream(w, r, func(ctx context.Context) (*login.LoginResult, error) {
 					return runWithHistory(ctx, req, func(ctx context.Context) (*login.LoginResult, error) {
+						ctx = login.WithEmailCodeURL(ctx, req.EmailCodeURL)
 						return service.LoginWithProxiesContext(ctx, req.Email, req.Password, req.TotpSecret, req.Proxy, req.UpstreamProxy)
 					})
 				})
@@ -471,6 +473,7 @@ func decodeLoginRequest(w http.ResponseWriter, r *http.Request) (LoginRequest, i
 func serveLoginJSON(w http.ResponseWriter, r *http.Request, service *login.Service, req LoginRequest) {
 	log.Printf("📧 收到登录请求: %s", maskEmail(req.Email))
 	result, err := runWithHistory(r.Context(), req, func(ctx context.Context) (*login.LoginResult, error) {
+		ctx = login.WithEmailCodeURL(ctx, req.EmailCodeURL)
 		return service.LoginWithProxiesContext(ctx, req.Email, req.Password, req.TotpSecret, req.Proxy, req.UpstreamProxy)
 	})
 	if err != nil {
@@ -749,6 +752,11 @@ func validateLoginIdentity(req *LoginRequest) error {
 	// 验证 TOTP 密钥格式
 	if !login.ValidateTOTPSecret(req.TotpSecret) {
 		return fmt.Errorf("TOTP 密钥格式不正确（应为 Base32 格式）")
+	}
+	var err error
+	req.EmailCodeURL, err = login.NormalizeEmailCodeURL(req.EmailCodeURL)
+	if err != nil {
+		return err
 	}
 	return nil
 }

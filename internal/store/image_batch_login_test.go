@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -411,6 +413,27 @@ func TestImageBatchLoginQuotaUnknownRuntime(t *testing.T) {
 	reconcile(row)
 	if got := read("", nil, 0); got.State != "removing" || got.CurrentTask == nil || got.CurrentTask.Reauthorization {
 		t.Fatalf("old active receipt blocked permanent removal=%+v", got)
+	}
+}
+
+func TestImageBatchLoginEmailCodeRequestHash(t *testing.T) {
+	s, _, _ := directImageStore(t)
+	cfg := imageConfig{Source: "auth", Target: "image"}
+	req := directImageRequest(1)
+	legacy, err := json.Marshal([]any{"image-login-request:v1", cfg.Source, cfg.Target, req.RequestKey,
+		req.Email, req.Password, req.TOTPSecret, req.ExpectedOperationID, req.ExpectedRevision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := hmac.New(sha256.New, s.imageRequestHMACKey)
+	digest.Write(legacy)
+	want := fmt.Sprintf("v1:%x", digest.Sum(nil))
+	if got := s.imageLoginRequestHash(cfg, req); got != want {
+		t.Fatal("legacy request hash changed")
+	}
+	req.EmailCodeURL = "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test"
+	if s.imageLoginRequestHash(cfg, req) == want {
+		t.Fatal("mailbox URL did not affect the request hash")
 	}
 }
 

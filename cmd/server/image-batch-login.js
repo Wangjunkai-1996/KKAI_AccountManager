@@ -655,7 +655,7 @@
         stopping = true;
         if (status === 401) {
             input.value = '';
-            rows.forEach(row => { row.password = row.totp = ''; });
+            rows.forEach(row => { row.password = row.totp = row.email_code_url = ''; });
         }
         imageNotice = status === 401 ? '管理会话需要重新登录，已停止继续提交。' : '页面请求被拒绝，已停止继续提交。';
     }
@@ -673,7 +673,7 @@
         render();
         try {
             const response = await post(endpoint, {request_key: row.key, email: row.email,
-                password: row.password, totp_secret: row.totp, ...row.expected}, controller.signal);
+                password: row.password, totp_secret: row.totp, email_code_url: row.email_code_url, ...row.expected}, controller.signal);
             if ([401, 403].includes(response.status)) {
                 row.state = 'uncertain';
                 pauseSession(response.status);
@@ -710,7 +710,7 @@
             }
             row.track = false;
             row.state = 'failed';
-            row.password = row.totp = '';
+            row.password = row.totp = row.email_code_url = '';
         } catch (_) {
             row.state = 'uncertain';
             row.message = '提交结果待核对。';
@@ -754,7 +754,7 @@
         row.asOf = asOf;
         if (asOf && (!lastAsOf || Date.parse(asOf) > Date.parse(lastAsOf))) lastAsOf = asOf;
         row.state = 'received';
-        row.password = row.totp = '';
+        row.password = row.totp = row.email_code_url = '';
         row.lookupFailed = row.notFound = false;
         row.message = '';
     }
@@ -849,9 +849,9 @@
     }
 
     function credentialsFor(row, accounts) {
-        if (row.password) return {email: row.email, password: row.password, totp: row.totp};
+        if (row.password) return {email: row.email, password: row.password, totp: row.totp, email_code_url: row.email_code_url || ''};
         const match = accounts.find(account => row.email ? account.email.toLowerCase() === row.email.toLowerCase() : account.lineNumber === row.line);
-        return match ? {email: match.email.toLowerCase(), password: match.password, totp: match.totp_secret} : null;
+        return match ? {email: match.email.toLowerCase(), password: match.password, totp: match.totp_secret, email_code_url: match.email_code_url || ''} : null;
     }
 
     async function run(queue) {
@@ -863,7 +863,7 @@
             for (const {row, kind, credentials} of queue) {
                 if (stopping || readOnlyResult(row.receipt) || readOnlyResult(row.current)) {
                     if (row.state === 'pending') row.state = 'canceled';
-                    credentials.password = credentials.totp = '';
+                    credentials.password = credentials.totp = credentials.email_code_url = '';
                     continue;
                 }
                 Object.assign(row, credentials);
@@ -875,7 +875,7 @@
                     row.edited = false;
                 }
                 await submit(row);
-                credentials.password = credentials.totp = '';
+                credentials.password = credentials.totp = credentials.email_code_url = '';
             }
         } finally {
             busy = false;
@@ -1043,7 +1043,7 @@
     document.addEventListener('auth-image-credentials-saved', event => {
         const {row, target, state} = event.detail;
         if (rows.includes(row)) {
-            row.password = row.totp = '';
+            row.password = row.totp = row.email_code_url = '';
             row.repairNotice = target === 'none' ? '资料已保存，可重新提交本行。' : state === 'image_waiting_receipt' ? '资料已保存，等待生图验收回执。' : '资料已保存，已登记生图续跑。';
             row.edited = target === 'none';
             row.errorCode = '';

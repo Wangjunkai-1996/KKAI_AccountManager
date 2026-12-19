@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -88,7 +89,7 @@ func main() {
 		}
 
 		// 登录并获取 token
-		result, err := service.Login(cred.Email, cred.Password, cred.TOTPSecret)
+		result, err := service.LoginWithProxiesContext(login.WithEmailCodeURL(context.Background(), cred.EmailCodeURL), cred.Email, cred.Password, cred.TOTPSecret, "", "")
 		if err != nil {
 			log.Printf("❌ 登录失败: %v", err)
 			failCount++
@@ -169,9 +170,10 @@ func main() {
 }
 
 type Credential struct {
-	Email      string
-	Password   string
-	TOTPSecret string
+	Email        string
+	Password     string
+	TOTPSecret   string
+	EmailCodeURL string
 }
 
 func readCredentialsFromFile(filename string) ([]Credential, error) {
@@ -198,10 +200,19 @@ func readCredentialsFromFile(filename string) ([]Credential, error) {
 			continue
 		}
 
+		emailCodeURL := ""
+		if len(parts) == 4 {
+			emailCodeURL = strings.TrimSpace(strings.ReplaceAll(parts[3], `https\://`, `https://`))
+			if emailCodeURL, err = login.NormalizeEmailCodeURL(emailCodeURL); err != nil {
+				log.Printf("⚠️  跳过第 %d 行：邮箱验证码接口无效", i+1)
+				continue
+			}
+		}
 		credentials = append(credentials, Credential{
-			Email:      strings.TrimSpace(parts[0]),
-			Password:   strings.TrimSpace(parts[1]),
-			TOTPSecret: strings.TrimSpace(parts[2]),
+			Email:        strings.TrimSpace(parts[0]),
+			Password:     strings.TrimSpace(parts[1]),
+			TOTPSecret:   strings.TrimSpace(parts[2]),
+			EmailCodeURL: emailCodeURL,
 		})
 	}
 

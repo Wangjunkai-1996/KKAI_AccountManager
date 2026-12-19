@@ -371,7 +371,7 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 			if proxy == "" {
 				proxy = credentials.Proxy
 			}
-			loginReq := LoginRequest{Email: credentials.Email, Password: credentials.Password, TotpSecret: credentials.TOTPSecret, Proxy: proxy, UpstreamProxy: strings.TrimSpace(req.UpstreamProxy), AutoDeliver: req.AutoDeliver, DeliveryOptions: req.DeliveryOptions}
+			loginReq := LoginRequest{Email: credentials.Email, Password: credentials.Password, TotpSecret: credentials.TOTPSecret, EmailCodeURL: credentials.EmailCodeURL, Proxy: proxy, UpstreamProxy: strings.TrimSpace(req.UpstreamProxy), AutoDeliver: req.AutoDeliver, DeliveryOptions: req.DeliveryOptions}
 			loginReq.expectedBinding = req.HistoryBindingExpectation
 			if loginReq.DeliveryOptions == nil && sub2Importer != nil && sub2Importer.configured() {
 				options, err := sub2Importer.historyDeliveryOptions(r.Context(), req.AccountID)
@@ -461,6 +461,7 @@ func verifyStoredOAuthSubject(ctx context.Context, history *store.Store, account
 }
 
 func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginRequest, run func(context.Context) (*login.LoginResult, error)) (*login.LoginResult, error) {
+	ctx = login.WithEmailCodeURL(ctx, req.EmailCodeURL)
 	if req.AutoDeliver && (loginHistory == nil || sub2Importer == nil || !sub2Importer.configured()) {
 		return nil, &recoveryOperationError{Code: "configuration", RequiresAction: true}
 	}
@@ -493,7 +494,7 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 		batch = &copy
 	}
 	_, attempt, err := loginHistory.BeginAttempt(persistCtx, store.Credentials{
-		Email: req.Email, Password: req.Password, TOTPSecret: req.TotpSecret, Proxy: req.Proxy,
+		Email: req.Email, Password: req.Password, TOTPSecret: req.TotpSecret, EmailCodeURL: req.EmailCodeURL, Proxy: req.Proxy,
 		ExistingAccountID: accountID, ExpectedBinding: req.expectedBinding, SingleAttempt: login.IsSingleAttempt(ctx),
 		PlusBatch: batch,
 	})

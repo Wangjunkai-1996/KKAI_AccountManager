@@ -391,6 +391,7 @@ function analyzeAccountInput(raw) {
             email,
             password: parts[1].trim(),
             totp_secret: parts[2].trim(),
+            email_code_url: parts.length === 4 ? parts[3].trim().replace(/^https\\:\/\//, 'https://') : '',
             lineNumber
         });
     });
@@ -727,6 +728,7 @@ startBtn.addEventListener('click', async () => {
             email: account.email,
             password: account.password,
             totp_secret: account.totp_secret,
+            email_code_url: account.email_code_url,
             status: 'pending',
             message: '等待处理',
             result: null,
@@ -4110,6 +4112,7 @@ async function loginAccount(account, proxy, signal) {
                     email: account.email,
                     password: account.password,
                     totp_secret: account.totp_secret,
+                    email_code_url: account.email_code_url,
                     proxy,
                     auto_deliver: account.autoDeliver === true,
                     ...(account.plusBatch ? { plus_batch: account.plusBatch } : {}),

@@ -263,11 +263,11 @@ const gate = () => { let release; const promise = new Promise(resolve => { relea
 const deletes = () => requests.filter(item => item.options.method === 'DELETE');
 (async () => {
     await flush();
-    const compatibleInput = run("analyzeAccountInput('alias+tag@icloud.com----synthetic-password----JBSWY3DPEHPK3PXP----https\\\\://mail.example.test/api/getcode?id=alias@icloud.com')");
+    const compatibleInput = run("analyzeAccountInput('alias+tag@icloud.com----synthetic-password----JBSWY3DPEHPK3PXP----https\\\\://api.icmail.pro/api/free/v4/getcode?id=alias@icloud.com')");
     assert.equal(compatibleInput.errors.length, 0);
     assert.deepEqual(structuredClone(compatibleInput.accounts), [{
-        email: 'alias+tag@icloud.com', password: 'synthetic-password', totp_secret: 'JBSWY3DPEHPK3PXP', lineNumber: 1
-    }], 'the optional mailbox-code URL is accepted but is not retained as a login credential');
+        email: 'alias+tag@icloud.com', password: 'synthetic-password', totp_secret: 'JBSWY3DPEHPK3PXP', email_code_url: 'https://api.icmail.pro/api/free/v4/getcode?id=alias@icloud.com', lineNumber: 1
+    }], 'the optional mailbox-code URL is retained for login');
     assert.equal(run('historyHasSnapshot'), false);
     assert.match(el('historyGrid').innerHTML, /fixture refresh unavailable/);
     assert.doesNotMatch(el('historyRefreshStatus').textContent, /上次记录/);

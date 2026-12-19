@@ -39,6 +39,7 @@ type Credentials struct {
 	Email            string
 	Password         string
 	TOTPSecret       string
+	EmailCodeURL     string
 	Proxy            string
 	// ExistingAccountID makes BeginAttempt require this identity, preventing a
 	// stale history login from recreating a deleted account. Zero allows creation.
@@ -366,6 +367,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   email TEXT NOT NULL UNIQUE,
   password_cipher BLOB NOT NULL,
   totp_cipher BLOB,
+  email_code_url_cipher BLOB,
   proxy_cipher BLOB,
   access_token_cipher BLOB,
   refresh_token_cipher BLOB,
@@ -505,6 +507,7 @@ CREATE INDEX IF NOT EXISTS sub2_imports_destination_remote ON sub2_imports(desti
 		ddl  string
 	}{
 		{name: "sub2_policy", ddl: "ALTER TABLE accounts ADD COLUMN sub2_policy TEXT NOT NULL DEFAULT 'unknown'"},
+		{name: "email_code_url_cipher", ddl: "ALTER TABLE accounts ADD COLUMN email_code_url_cipher BLOB"},
 		{name: "plan_type", ddl: "ALTER TABLE login_attempts ADD COLUMN plan_type TEXT"},
 		{name: "chatgpt_account_id", ddl: "ALTER TABLE login_attempts ADD COLUMN chatgpt_account_id TEXT"},
 		{name: "organization_id", ddl: "ALTER TABLE login_attempts ADD COLUMN organization_id TEXT"},
@@ -513,7 +516,7 @@ CREATE INDEX IF NOT EXISTS sub2_imports_destination_remote ON sub2_imports(desti
 	} {
 		var exists int
 		table := "accounts"
-		if column.name != "sub2_policy" {
+		if column.name != "sub2_policy" && column.name != "email_code_url_cipher" {
 			table = "login_attempts"
 		}
 		if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, table, column.name).Scan(&exists); err != nil {
@@ -1223,8 +1226,8 @@ func (s *Store) RefreshSub2ImportPayloadForVersion(ctx context.Context, id, cred
 
 func (s *Store) getCredentials(ctx context.Context, where string, arg interface{}) (Credentials, error) {
 	var account Account
-	var password, totp, proxy []byte
-	err := s.db.QueryRowContext(ctx, `SELECT email,status,sub2_policy,password_cipher,totp_cipher,proxy_cipher FROM accounts `+where, arg).Scan(&account.Email, &account.Status, &account.Sub2Policy, &password, &totp, &proxy)
+	var password, totp, emailCodeURL, proxy []byte
+	err := s.db.QueryRowContext(ctx, `SELECT email,status,sub2_policy,password_cipher,totp_cipher,email_code_url_cipher,proxy_cipher FROM accounts `+where, arg).Scan(&account.Email, &account.Status, &account.Sub2Policy, &password, &totp, &emailCodeURL, &proxy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Credentials{}, ErrAccountNotFound
 	}
@@ -1246,7 +1249,11 @@ func (s *Store) getCredentials(ctx context.Context, where string, arg interface{
 	if err != nil {
 		return Credentials{}, err
 	}
-	return Credentials{Email: account.Email, Password: p, TOTPSecret: t, Proxy: pr}, nil
+	e, err := s.open(emailCodeURL)
+	if err != nil {
+		return Credentials{}, err
+	}
+	return Credentials{Email: account.Email, Password: p, TOTPSecret: t, EmailCodeURL: e, Proxy: pr}, nil
 }
 
 func (s *Store) GetAccount(ctx context.Context, email string) (Account, error) {

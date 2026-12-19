@@ -169,7 +169,7 @@ make build
 ### Mac 网页版
 
 在本工具目录运行 `./start-local.sh`，打开 `http://127.0.0.1:8080`。
-账号框每行填写 `email---password---totp_secret` 或 `email----password----totp_secret`，也兼容末尾附带邮箱验证码接口的四字段文本；命令行账号文件同样支持。第 4 段当前不会被调用或保存，登录仍使用邮箱、密码和 TOTP。默认逐个处理账号；可切换为并发处理，或调整为 1–10 个并发。确认单账号稳定后再提高并发。
+账号框每行填写 `email---password---totp_secret` 或 `email----password----totp_secret`，也兼容末尾附带邮箱验证码接口的四字段文本；命令行账号文件同样支持。第 4 段使用 `https\://api.icmail.pro/api/free/v4/getcode?id=邮箱` 时，只有在 OpenAI 明确进入邮箱验证码页面后才会轮询接口的 `code` 字段并自动提交，链接会加密保存。默认逐个处理账号；可切换为并发处理，或调整为 1–10 个并发。确认单账号稳定后再提高并发。
 
 - 只使用本机 Clash：HTTP 代理填 `http://127.0.0.1:7897`。
 - 使用带用户名密码的 HTTP 节点：HTTP 代理填 `http://user:password@proxy.example.com:8080`。

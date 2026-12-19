@@ -325,7 +325,7 @@ func (s *imageSupplyService) executeLogin(task store.ImageTask) {
 	}}
 	s.loginBrowser.Store(browser)
 	defer s.loginBrowser.CompareAndSwap(browser, nil)
-	loginCtx := login.WithProgress(login.WithSingleAttempt(ctx), browser.record)
+	loginCtx := login.WithEmailCodeURL(login.WithProgress(login.WithSingleAttempt(ctx), browser.record), credentials.EmailCodeURL)
 	result, loginErr := s.login(loginCtx, credentials.Email, credentials.Password, credentials.TOTPSecret, proxy, "")
 	// Hold the account lease through persistence, release the shared browser slot now.
 	release()

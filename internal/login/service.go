@@ -845,6 +845,7 @@ func authPageWaitContextError(err error) error {
 func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret string, authStatuses ...<-chan error) (string, error) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
+	waitDeadline := time.Now().Add(timeout)
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	var authStatusCh <-chan error
@@ -852,6 +853,7 @@ func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbac
 		authStatusCh = authStatuses[0]
 	}
 	mfaSubmitted := false
+	emailSubmitted := false
 	consentSubmitted := false
 	for {
 		if err := ctx.Err(); err != nil {
@@ -870,8 +872,14 @@ func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbac
 				return "", recoveryErr
 			}
 		}
-		if rejection := accountRejectionOnPage(page); rejection != nil {
-			return "", rejection
+		emailHandled, err := handleEmailVerification(ctx, page, emailCodeURLFromContext(ctx), &emailSubmitted, waitDeadline)
+		if err != nil {
+			return "", err
+		}
+		if !emailHandled {
+			if rejection := accountRejectionOnPage(page); rejection != nil {
+				return "", rejection
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -897,6 +905,13 @@ func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbac
 		case <-tick.C:
 			u, err := url.Parse(page.URL())
 			if err != nil || u.Scheme != "https" || u.Host != "auth.openai.com" {
+				continue
+			}
+			emailHandled, err := handleEmailVerification(ctx, page, emailCodeURLFromContext(ctx), &emailSubmitted, waitDeadline)
+			if err != nil {
+				return "", err
+			}
+			if emailHandled {
 				continue
 			}
 			if rejection := accountRejectionOnPage(page); rejection != nil {
