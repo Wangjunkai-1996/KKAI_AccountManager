@@ -1,0 +1,9 @@
+[Unit]
+Description=Check unused image service tags daily
+
+[Timer]
+OnCalendar=*-*-* 06:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

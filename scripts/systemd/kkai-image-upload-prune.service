@@ -1,0 +1,12 @@
+[Unit]
+Description=Remove verified, superseded image upload archives
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/openai-login/prune-image-uploads.py --apply
+TimeoutStartSec=3min
+ProtectSystem=strict
+ReadWritePaths=/tmp /var/tmp
+NoNewPrivileges=yes
+Nice=15
+IOSchedulingClass=idle

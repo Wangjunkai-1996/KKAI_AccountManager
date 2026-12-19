@@ -1,0 +1,13 @@
+[Unit]
+Description=Read-only image settlement exception audit
+
+[Service]
+Type=oneshot
+UMask=0077
+ReadWritePaths=/var/lib/kkai-settlement-audit
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+TimeoutStartSec=45s
+ExecStart=/usr/bin/setpriv --reuid=10030 --regid=10030 --clear-groups /usr/bin/python3 -IB /usr/local/lib/kkai-settlement-audit/archive.py /srv/kkai/chatgpt-web-image/data/inventory-cutover-v12/ledger/accounts.sqlite3 /var/lib/kkai-settlement-audit/archive.sqlite3

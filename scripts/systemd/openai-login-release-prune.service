@@ -1,0 +1,10 @@
+[Unit]
+Description=Prune old AUTH releases
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/openai-login/auth-prune-releases.py --apply
+TimeoutStartSec=3min
+ProtectSystem=strict
+ReadWritePaths=/opt/openai-login/releases /opt/openai-login/release-history /opt/openai-login/candidates /opt/openai-login/.release-operation.lock /tmp /var/tmp
+NoNewPrivileges=yes

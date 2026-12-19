@@ -1,5 +1,6 @@
 """Authenticated loopback release probes. Never log configuration or cookies."""
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
@@ -9,7 +10,18 @@ import stat
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from urllib.parse import urlsplit
+
+
+@contextmanager
+def release_lock(root):
+    fd = os.open(root / ".release-operation.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
 
 
 def admin_config():

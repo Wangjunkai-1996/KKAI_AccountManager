@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from contextlib import closing
 from pathlib import Path
-from auth_ops import admin_config, open_local, verify_admin_boundary
+from auth_ops import admin_config, open_local, release_lock, verify_admin_boundary
 from auth_image_rollback import (
     install_guard, release_guard, seed_rehearsal, verify_legacy_http, verify_legacy_process,
 )
@@ -320,13 +320,18 @@ def main():
     admin_config()
     if os.geteuid() != 0:
         raise SystemExit("stage must run as root")
+    with release_lock(ROOT):
+        stage(args)
+
+
+def stage(args):
     release_id = args.release_id
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", release_id):
         raise SystemExit("release-id must be a simple directory name")
     release = ROOT / "releases" / release_id
     candidate = ROOT / "candidates" / release_id
     current = Path(os.path.realpath(ROOT / "current"))
-    if release.exists() or candidate.exists():
+    if release.exists() or candidate.exists() or (ROOT / "release-history" / release_id).exists():
         raise SystemExit(f"release already exists: {release_id}")
     if not current.is_dir() or not DB.is_file() or not KEY.is_file():
         raise SystemExit("current release or production database is missing")

@@ -1,0 +1,12 @@
+[Unit]
+Description=Clean expired and unused image service Docker tags
+After=docker.service kkai-image-upload-prune.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/openai-login/prune-image-tags.py --apply
+TimeoutStartSec=3min
+ProtectSystem=strict
+NoNewPrivileges=yes
+Nice=15
+IOSchedulingClass=idle

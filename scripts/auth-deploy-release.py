@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from auth_ops import admin_config, NoRedirect, open_local, verify_admin_boundary
+from auth_ops import admin_config, NoRedirect, open_local, release_lock, verify_admin_boundary
 from auth_inspection_gate import InventoryDrift, compare_manifest, read_remote_ids, remote_reader, reread_changes
 
 ROOT = Path("/opt/openai-login")
@@ -523,6 +523,11 @@ def main():
     admin_config()
     if os.geteuid() != 0:
         raise SystemExit("deploy must run as root")
+    with release_lock(ROOT):
+        deploy(args)
+
+
+def deploy(args):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", args.release_id):
         raise SystemExit("release-id must be a simple directory name")
     release = ROOT / "releases" / args.release_id
