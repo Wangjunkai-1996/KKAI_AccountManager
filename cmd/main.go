@@ -17,7 +17,7 @@ import (
 
 func main() {
 	// 命令行参数
-	inputFile := flag.String("input", "accounts.txt", "输入文件（每行用 --- 或 ---- 分隔 email、password、totp_secret）")
+	inputFile := flag.String("input", "accounts.txt", "输入文件（每行用 --- 或 ---- 分隔 email、password、totp_secret；可附带第 4 段邮箱验证码接口）")
 	outputFile := flag.String("output", "sub2api-accounts.json", "输出文件")
 	headless := flag.Bool("headless", false, "无头模式（默认关闭，避免被 Cloudflare 拦截）")
 	proxy := flag.String("proxy", "", "代理地址（可选，格式：http://host:port）")
@@ -190,11 +190,11 @@ func readCredentialsFromFile(filename string) ([]Credential, error) {
 		}
 
 		parts := strings.Split(line, "----")
-		if len(parts) != 3 {
+		if len(parts) != 3 && len(parts) != 4 {
 			parts = strings.Split(line, "---")
 		}
-		if len(parts) != 3 {
-			log.Printf("⚠️  跳过第 %d 行：格式错误（需要用 --- 或 ---- 分隔 email、password、totp_secret）", i+1)
+		if len(parts) != 3 && len(parts) != 4 {
+			log.Printf("⚠️  跳过第 %d 行：格式错误（需要用 --- 或 ---- 分隔 email、password、totp_secret，可附带第 4 段邮箱验证码接口）", i+1)
 			continue
 		}
 

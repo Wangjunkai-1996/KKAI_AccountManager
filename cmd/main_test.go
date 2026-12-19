@@ -12,6 +12,7 @@ func TestReadCredentialsFromFileSeparators(t *testing.T) {
 	contents := "\n  # comment\n" +
 		" alice@example.com---pass-one---TOTPONE \n" +
 		"bob@example.com----pass---two----TOTPTWO\n" +
+		"alias+tag@icloud.com----pass-four----TOTPFOUR----https\\://mail.example.test/api/getcode?id=alias@icloud.com\n" +
 		"invalid-line\n" +
 		"carol@example.com----pass-three----TOTPTHREE\n" +
 		"  # another comment\n"
@@ -25,6 +26,7 @@ func TestReadCredentialsFromFileSeparators(t *testing.T) {
 	want := []Credential{
 		{Email: "alice@example.com", Password: "pass-one", TOTPSecret: "TOTPONE"},
 		{Email: "bob@example.com", Password: "pass---two", TOTPSecret: "TOTPTWO"},
+		{Email: "alias+tag@icloud.com", Password: "pass-four", TOTPSecret: "TOTPFOUR"},
 		{Email: "carol@example.com", Password: "pass-three", TOTPSecret: "TOTPTHREE"},
 	}
 	if !reflect.DeepEqual(got, want) {

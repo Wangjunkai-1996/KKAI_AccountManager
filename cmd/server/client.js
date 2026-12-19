@@ -367,9 +367,9 @@ function analyzeAccountInput(raw) {
             return;
         }
         let parts = trimmed.split('----');
-        if (parts.length !== 3) parts = trimmed.split('---');
-        if (parts.length !== 3 || !parts[0].trim() || !parts[1].trim()) {
-            report.errors.push({ line: lineNumber, reason: '格式应为 email---password---totp_secret' });
+        if (parts.length !== 3 && parts.length !== 4) parts = trimmed.split('---');
+        if ((parts.length !== 3 && parts.length !== 4) || !parts[0].trim() || !parts[1].trim()) {
+            report.errors.push({ line: lineNumber, reason: '格式应为 email---password---totp_secret，可附带第 4 段邮箱验证码接口' });
             return;
         }
         const email = parts[0].trim();

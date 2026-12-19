@@ -2321,13 +2321,13 @@
                 <div class="input-group" id="batchAccountInput">
                     <div class="input-label-row">
                         <label for="accountsInput">账号列表</label>
-                        <span class="login-format">每行一个 · 支持 --- 或 ---- 分隔</span>
+                        <span class="login-format">每行一个 · 支持 --- / ---- · 可附带邮箱验证码接口</span>
                     </div>
                     <textarea
                         id="accountsInput"
                         aria-describedby="accountPreflight"
                         autocomplete="off" spellcheck="false"
-                        placeholder="邮箱---密码---TOTP 密钥
+                        placeholder="邮箱---密码---TOTP 密钥---邮箱验证码接口（可选）
 
 可一次粘贴多个账号"></textarea>
                     <div class="preflight-panel" id="accountPreflight" role="status" aria-live="polite" hidden></div>
