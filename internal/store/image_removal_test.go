@@ -264,3 +264,28 @@ func TestImageRemovalLegacyQueueDoesNotBlockOperator(t *testing.T) {
 		})
 	}
 }
+
+func TestImageRemovalMailboxChallengeRetained(t *testing.T) {
+	s, ctx, _ := directImageStore(t)
+	req := directImageRequest(1)
+	req.EmailCodeURL = "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test"
+	admitDirectImage(t, s, ctx, req)
+	task := directImageClaim(t, s, ctx, "login")
+	if err := s.MarkImageLoginStarted(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginImageLoginBrowserAttempt(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	failure := Failure{Code: "email_verification_required", Stage: "email", HTTPStatus: 403}
+	if err := s.StopImageLoginFailure(ctx, task, failure, failure.Code); err != nil {
+		t.Fatal(err)
+	}
+	var removed int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM image_tasks WHERE desired_state='removed'`).Scan(&removed); err != nil || removed != 0 {
+		t.Fatalf("mailbox challenge unexpectedly removed the binding: %d %v", removed, err)
+	}
+	if got, err := s.GetCredentialsByID(ctx, task.AccountID); err != nil || got.EmailCodeURL != req.EmailCodeURL {
+		t.Fatalf("mailbox credential not retained: %v", err)
+	}
+}

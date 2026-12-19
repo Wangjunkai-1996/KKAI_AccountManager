@@ -289,7 +289,8 @@ func (s *Store) SettleImageLoginFailure(ctx context.Context, task ImageTask, fai
 	}
 	var email string
 	var attempts int
-	if err = tx.QueryRowContext(ctx, `SELECT a.email,t.attempts FROM image_tasks t JOIN accounts a ON a.id=? WHERE t.id=?`, task.AccountID, task.ID).Scan(&email, &attempts); err != nil {
+	var hasMailbox bool
+	if err = tx.QueryRowContext(ctx, `SELECT a.email,t.attempts,COALESCE(length(a.email_code_url_cipher),0)>0 FROM image_tasks t JOIN accounts a ON a.id=? WHERE t.id=?`, task.AccountID, task.ID).Scan(&email, &attempts, &hasMailbox); err != nil {
 		return false, err
 	}
 	code, stage := failure.Code, failure.Stage
@@ -332,7 +333,7 @@ func (s *Store) SettleImageLoginFailure(ctx context.Context, task ImageTask, fai
 		}
 	}
 	removal := false
-	if loginAttempt && (task.EnrollmentSource == ImageSourceDirect || task.Reason == "reauthorize") &&
+	if loginAttempt && !(hasMailbox && mailboxVerificationFailure(code, stage)) && (task.EnrollmentSource == ImageSourceDirect || task.Reason == "reauthorize") &&
 		imagePoolRemovalFailure(task.EnrollmentSource, task.Reason, code, stage, failure.HTTPStatus) &&
 		stopReason != "" && (code != "email_verification_required" || stopReason == code) && !failure.Retryable &&
 		thisAttempt &&

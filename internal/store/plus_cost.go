@@ -487,7 +487,7 @@ func closeTerminalPlusTx(ctx context.Context, tx *sql.Tx, accountID, now int64) 
 	FROM accounts a JOIN plus_costs c ON c.account_id=a.id AND c.ended_at=0
 	LEFT JOIN account_lifecycle_events e ON e.account_id=a.id AND e.observed_at>=c.started_at
 	 AND e.source IN ('official','login_discarded') AND e.status IN ('deleted','deactivated','deleted_or_deactivated','discarded')
-	 AND NOT EXISTS(SELECT 1 FROM account_lifecycle_events fix WHERE fix.parent_event_id=e.id AND fix.source='workspace_correction')
+	 AND NOT EXISTS(SELECT 1 FROM account_lifecycle_events fix WHERE fix.parent_event_id=e.id AND fix.source IN ('workspace_correction','mailbox_retry'))
 	WHERE a.id=? ORDER BY e.observed_at,e.id LIMIT 1`, now, accountID).Scan(&status, &code, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil

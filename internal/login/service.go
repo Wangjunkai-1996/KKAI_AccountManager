@@ -735,39 +735,38 @@ func (s *Service) loginAttempt(ctx context.Context, email, password, totpSecret 
 		return nil, err
 	}
 
+	pendingPassword := password
+	emailChallenge := false
 	if err := page.Click("button[type='submit'], button:has-text('Continue'), button:has-text('继续'), button:has-text('下一步')"); err != nil {
-		return nil, authActionError(page, cloudflareChallengeCh, authStatusCh, fmt.Errorf("点击继续按钮失败: %w", err))
-	}
-
-	// 3. 输入密码
-	emitProgress(ctx, "password", "正在输入密码")
-	log.Printf("   🔐 输入密码...")
-	if err := waitForAuthSelector(ctx, page, "input[name='password'], input[type='password']", s.config.Timeout, cloudflareChallengeCh, authStatusCh); err != nil {
-		if errors.Is(err, ErrUnexpectedAuthPage) {
-			return nil, fmt.Errorf("%w（%s）", err, authPageSummary(page, email))
+		failure := authActionError(page, cloudflareChallengeCh, authStatusCh, fmt.Errorf("点击继续按钮失败: %w", err))
+		if !canHandleMailboxChallenge(ctx, page, failure) {
+			return nil, failure
 		}
-		return nil, err
+		emailChallenge = true
 	}
 
-	if profile == webImageOAuth && !webImageAuthPage(page.URL()) {
-		return nil, ErrUnexpectedAuthPage
-	}
-	if err := page.Fill("input[name='password'], input[type='password']", password); err != nil {
-		return nil, fmt.Errorf("填写密码失败: %w", err)
+	// Email verification can appear immediately after submitting the address.
+	// In that case the challenge may lead either to a password form or OAuth.
+	if !emailChallenge {
+		if err := waitForAuthSelector(ctx, page, authPasswordSelector, s.config.Timeout, cloudflareChallengeCh, authStatusCh); err != nil {
+			if !canHandleMailboxChallenge(ctx, page, err) {
+				if errors.Is(err, ErrUnexpectedAuthPage) {
+					return nil, fmt.Errorf("%w（%s）", err, authPageSummary(page, email))
+				}
+				return nil, err
+			}
+		} else {
+			if err := submitAuthPassword(ctx, page, password, cloudflareChallengeCh, authStatusCh); err != nil && !canHandleMailboxChallenge(ctx, page, err) {
+				return nil, err
+			}
+			pendingPassword = ""
+		}
 	}
 
-	if err := randomDelay(ctx, 100, 250); err != nil {
-		return nil, err
-	}
-
-	if err := page.Click("button[type='submit'], button:has-text('Continue'), button:has-text('继续'), button:has-text('Log in'), button:has-text('登录')"); err != nil {
-		return nil, authActionError(page, cloudflareChallengeCh, authStatusCh, fmt.Errorf("点击登录按钮失败: %w", err))
-	}
-
-	// 4. 处理可能延迟出现的 2FA，并捕获 OAuth 回调。
+	// Handle challenges and capture the OAuth callback.
 	emitProgress(ctx, "oauth", "正在等待登录确认")
 	log.Printf("   🎯 等待 OAuth 回调...")
-	callbackURL, err := waitOAuthCallbackContext(ctx, page, callbackURLCh, cloudflareChallengeCh, s.config.Timeout, email, totpSecret, authStatusCh)
+	callbackURL, err := waitOAuthCallbackWithPassword(ctx, page, callbackURLCh, cloudflareChallengeCh, s.config.Timeout, email, totpSecret, pendingPassword, authStatusCh)
 	if err != nil {
 		return nil, err
 	}
@@ -842,7 +841,31 @@ func authPageWaitContextError(err error) error {
 	return err
 }
 
+const authPasswordSelector = "input[name='password'], input[type='password']"
+
+func submitAuthPassword(ctx context.Context, page playwright.Page, password string, challenges <-chan struct{}, statuses <-chan error) error {
+	emitProgress(ctx, "password", "正在输入密码")
+	log.Printf("   🔐 输入密码...")
+	if oauthProfileFor(ctx) == webImageOAuth && !webImageAuthPage(page.URL()) {
+		return ErrUnexpectedAuthPage
+	}
+	if err := page.Fill(authPasswordSelector, password); err != nil {
+		return fmt.Errorf("填写密码失败: %w", err)
+	}
+	if err := randomDelay(ctx, 100, 250); err != nil {
+		return err
+	}
+	if err := page.Click("button[type='submit'], button:has-text('Continue'), button:has-text('继续'), button:has-text('Log in'), button:has-text('登录')"); err != nil {
+		return authActionError(page, challenges, statuses, fmt.Errorf("点击登录按钮失败: %w", err))
+	}
+	return nil
+}
+
 func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret string, authStatuses ...<-chan error) (string, error) {
+	return waitOAuthCallbackWithPassword(ctx, page, callbacks, challenges, timeout, email, totpSecret, "", authStatuses...)
+}
+
+func waitOAuthCallbackWithPassword(ctx context.Context, page playwright.Page, callbacks <-chan string, challenges <-chan struct{}, timeout time.Duration, email, totpSecret, pendingPassword string, authStatuses ...<-chan error) (string, error) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	waitDeadline := time.Now().Add(timeout)
@@ -859,7 +882,7 @@ func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbac
 		if err := ctx.Err(); err != nil {
 			return "", authPageWaitFailure(page, err)
 		}
-		if err := takeAuthFailure(nil, authStatusCh); err != nil {
+		if err := takeAuthFailure(nil, authStatusCh); err != nil && !canHandleMailboxChallenge(ctx, page, err) {
 			if !errors.Is(err, ErrCloudflareChallenge) {
 				return "", authFailureWithPage(page, err)
 			}
@@ -891,7 +914,7 @@ func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbac
 				return "", err
 			}
 		case err := <-authStatusCh:
-			if err != nil {
+			if err != nil && !canHandleMailboxChallenge(ctx, page, err) {
 				if errors.Is(err, ErrCloudflareChallenge) {
 					if recoveryErr := waitChallengeRecovery(ctx, page, challenges, authStatusCh, err); recoveryErr != nil {
 						return "", recoveryErr
@@ -916,6 +939,14 @@ func waitOAuthCallbackContext(ctx context.Context, page playwright.Page, callbac
 			}
 			if rejection := accountRejectionOnPage(page); rejection != nil {
 				return "", rejection
+			}
+			if pendingPassword != "" && visibleAuthControl(page, authPasswordSelector) {
+				if err := submitAuthPassword(ctx, page, pendingPassword, challenges, authStatusCh); err != nil && !canHandleMailboxChallenge(ctx, page, err) {
+					return "", err
+				}
+				pendingPassword = ""
+				emailSubmitted = false
+				continue
 			}
 			if strings.HasPrefix(u.Path, "/mfa-challenge/") && !mfaSubmitted && isTOTPChallenge(page) {
 				codeInput := page.Locator(authCodeInputSelector).First()

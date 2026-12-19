@@ -180,6 +180,31 @@ func TestVerificationWaitStopsBeforeTimeoutOrTOTP(t *testing.T) {
 	}
 }
 
+func TestMailboxChallengeBeforePasswordAndQueuedHTTP(t *testing.T) {
+	ctx := WithEmailCodeURL(context.Background(), "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test")
+	page := verificationFixturePage{address: "https://auth.openai.com/email-verification", code: true}
+	failure := waitForAuthSelector(ctx, page, authPasswordSelector, time.Second, nil, nil)
+	if !canHandleMailboxChallenge(ctx, page, failure) {
+		t.Fatal("email challenge before password did not continue to the OAuth challenge handler")
+	}
+	if canHandleMailboxChallenge(context.Background(), page, failure) {
+		t.Fatal("email challenge without a mailbox endpoint was accepted")
+	}
+	page.address = "https://auth.openai.com/mfa-challenge/sms"
+	failure = accountRejectionOnPage(page)
+	if canHandleMailboxChallenge(ctx, page, failure) {
+		t.Fatal("phone challenge was accepted as a mailbox challenge")
+	}
+	page = verificationFixturePage{address: "https://auth.openai.com/log-in/password"}
+	statuses := make(chan error, 1)
+	statuses <- &authHTTPStatusError{Status: 401, Stage: LoginStageEmail, UpstreamCode: LoginErrorEmailVerificationRequired}
+	callbacks := make(chan string, 1)
+	callbacks <- "fixture-callback"
+	if got, err := waitOAuthCallbackContext(ctx, page, callbacks, nil, time.Second, "", "", statuses); err != nil || got != "fixture-callback" {
+		t.Fatalf("queued mailbox requirement prematurely stopped the flow: %v", err)
+	}
+}
+
 func TestVerificationHTTPKeepsStatusAndEvidence(t *testing.T) {
 	page := verificationFixturePage{address: "https://auth.openai.com/mfa-challenge/totp", code: true}
 	failure := &authHTTPStatusError{Status: 403, Stage: LoginStageMFA, UpstreamCode: "incorrect_code"}

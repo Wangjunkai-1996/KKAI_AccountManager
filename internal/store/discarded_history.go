@@ -15,7 +15,7 @@ func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.email,f.id,f.error_code,COALESCE(f.stage,''),f.http_status,f.finished_at
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.email,f.id,f.error_code,COALESCE(f.stage,''),f.http_status,f.finished_at,COALESCE(length(a.email_code_url_cipher),0)>0
 		FROM accounts a JOIN login_attempts f ON f.id=(SELECT MAX(id) FROM login_attempts WHERE account_id=a.id)
 		WHERE a.status='failed' AND a.sub2_policy NOT IN ('discarded','official_unavailable')
 		AND f.status='failed' AND f.retryable=0 AND f.started_at>0 AND f.finished_at>=f.started_at
@@ -33,11 +33,12 @@ func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
 		var event LifecycleEvent
 		var attempt, finished int64
 		var stage string
-		if err := rows.Scan(&event.AccountID, &event.Email, &attempt, &event.Code, &stage, &event.HTTPStatus, &finished); err != nil {
+		var hasMailbox bool
+		if err := rows.Scan(&event.AccountID, &event.Email, &attempt, &event.Code, &stage, &event.HTTPStatus, &finished, &hasMailbox); err != nil {
 			rows.Close()
 			return err
 		}
-		if !isDiscardedLoginFailure(event.Code, stage, event.HTTPStatus) {
+		if hasMailbox && mailboxVerificationFailure(event.Code, stage) || !isDiscardedLoginFailure(event.Code, stage, event.HTTPStatus) {
 			continue
 		}
 		event.Source, event.Status = "login_discarded", Sub2PolicyDiscarded

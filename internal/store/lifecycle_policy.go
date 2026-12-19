@@ -104,6 +104,19 @@ func isDiscardedLoginCode(code string) bool {
 	return false
 }
 
+// A mailbox challenge or rejected mailbox code can be retried with a saved
+// code endpoint. It must not authorize irreversible retirement in that case.
+func mailboxVerificationFailure(code, stage string) bool {
+	if strings.ToLower(strings.TrimSpace(stage)) != "email" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "email_verification_required", "email_verification_needed", "verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
+		return true
+	}
+	return false
+}
+
 func isDiscardedLoginFailure(code, stage string, httpStatus int) bool {
 	// A transient response or a proxy challenge cannot authorize retirement.
 	if httpStatus == 407 || httpStatus == 408 || httpStatus == 425 || httpStatus == 429 || httpStatus >= 500 {

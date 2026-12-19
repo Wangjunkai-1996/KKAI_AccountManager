@@ -33,6 +33,61 @@ func TestDiscardedAccountWithImportedBindingCannotBeCheckedOrLinked(t *testing.T
 	}
 }
 
+func TestMailboxChallengeWithSavedURLPreservesAccountAndRetry(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	credentials := Credentials{Email: "mailbox@example.test", Password: "fixture-password"}
+	a, first, err := s.BeginAttempt(ctx, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := &Failure{Code: "email_verification_required", Stage: "email"}
+	if err := s.FinishAttempt(ctx, first.ID, false, nil, failure); err != nil {
+		t.Fatal(err)
+	}
+	first.Release()
+	if _, _, err := s.BeginAttempt(ctx, credentials); !errors.Is(err, ErrAccountDiscarded) {
+		t.Fatalf("retired account without mailbox URL: %v", err)
+	}
+	credentials.EmailCodeURL = "https://api.icmail.pro/api/free/v4/getcode?id=mailbox@example.test"
+	reopened, second, err := s.BeginAttempt(ctx, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.ID != a.ID || !second.NewAccount {
+		t.Fatal("could not retry a never-successful, unlinked mailbox retirement")
+	}
+	var costCount, openPending int
+	if err := s.db.QueryRow(`SELECT COUNT(*),SUM(ended_at=0 AND pending=1) FROM plus_costs WHERE account_id=?`, a.ID).Scan(&costCount, &openPending); err != nil || costCount != 1 || openPending != 1 {
+		t.Fatalf("pending purchase was duplicated or lost: %d/%d %v", costCount, openPending, err)
+	}
+	if err := s.FinishAttempt(ctx, second.ID, false, nil, failure); err != nil {
+		t.Fatal(err)
+	}
+	second.Release()
+	if err := s.convergeDiscardedAttempts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetCredentialsByID(ctx, a.ID); err != nil || got.EmailCodeURL != credentials.EmailCodeURL {
+		t.Fatalf("mailbox credential was discarded: %v", err)
+	}
+	_, third, err := s.BeginAttempt(ctx, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishAttempt(ctx, third.ID, false, nil, &Failure{Code: "password_rejected", Stage: "password"}); err != nil {
+		t.Fatal(err)
+	}
+	third.Release()
+	var costReason string
+	if err := s.db.QueryRow(`SELECT reason FROM plus_costs WHERE account_id=?`, a.ID).Scan(&costReason); err != nil || costReason != "密码被拒，已退役" {
+		t.Fatalf("later genuine retirement was misattributed: %q %v", costReason, err)
+	}
+	if _, _, err := s.BeginAttempt(ctx, credentials); !errors.Is(err, ErrAccountDiscarded) {
+		t.Fatalf("password retirement bypassed: %v", err)
+	}
+}
+
 func TestDiscardedLoginRevokesAccess(t *testing.T) {
 	for _, scenario := range []struct {
 		code, stage   string

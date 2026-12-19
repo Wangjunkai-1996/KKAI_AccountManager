@@ -55,8 +55,19 @@ func emailVerificationActive(page playwright.Page) bool {
 	return err == nil && u.Scheme == "https" && u.Host == "auth.openai.com" && authVerificationKind(page, u.Path) == "email"
 }
 
+// An upstream email-required response may precede the rendered code input.
+// Keep the flow alive only for this solvable challenge; the actual code is
+// fetched and filled only after the trusted page provides positive evidence.
+func canHandleMailboxChallenge(ctx context.Context, page playwright.Page, failure error) bool {
+	if failure == nil || emailCodeURLFromContext(ctx) == "" || ctx.Err() != nil {
+		return false
+	}
+	info := DescribeError(authFailureWithPage(page, failure))
+	return info.Code == LoginErrorEmailVerificationRequired && info.AccountStatus == ""
+}
+
 func handleEmailVerification(ctx context.Context, page playwright.Page, codeURL string, submitted *bool, deadline time.Time) (bool, error) {
-	if !emailVerificationActive(page) || strings.TrimSpace(codeURL) == "" {
+	if strings.TrimSpace(codeURL) == "" || !emailVerificationActive(page) {
 		return false, nil
 	}
 	if *submitted {
