@@ -16,6 +16,8 @@ func TestDiscardedHistory(t *testing.T) {
 		{"TOTP rejection", "totp_rejected", "", true, true},
 		{"verification rejection", "verification_code_rejected", "", true, true},
 		{"phone verification", "phone_verification_required", "", true, true},
+		{"add phone", "phone_number_required", "", true, true},
+		{"add phone with transient response", "phone_number_required", "overload", false, false},
 		{"TOTP transient response", "totp_rejected", "overload", false, false},
 		{"TOTP later success", "totp_rejected", "later-success", false, false},
 		{"TOTP edited credentials", "totp_rejected", "edited", false, false},
@@ -58,7 +60,7 @@ func TestDiscardedHistory(t *testing.T) {
 				stage = "email"
 			case "totp_rejected", "verification_code_rejected":
 				stage = "mfa"
-			case "phone_verification_required":
+			case "phone_verification_required", "phone_number_required":
 				stage = "phone"
 			}
 			exec(`INSERT INTO login_attempts(account_id,status,stage,error_code,http_status,started_at,finished_at) VALUES(?,'failed',?,?,401,?,?)`, b.AccountID, stage, tc.code, start, start+1)

@@ -58,7 +58,7 @@ func (e *recoveryOperationError) Error() string {
 		"account_unavailable": "账号当前不可用", "login_required": "登录需要人工处理，请检查账号信息或验证要求",
 		"login_failed": "登录暂未完成，稍后自动重试", "identity_changed": "账号身份或绑定发生变化，请人工核对",
 		"email_verification_required": "需要邮箱验证码，自动恢复已停止", "phone_verification_required": "需要手机/短信验证，自动恢复已停止",
-		"phone_number_required": "OpenAI 要求添加手机号，请在官方登录流程中完成",
+		"phone_number_required": "OpenAI 要求添加手机号，账号已在本地退役",
 		"password_rejected":     "密码错误，自动恢复已停止", "totp_rejected": "TOTP 验证码被拒绝，自动恢复已停止",
 		"verification_code_rejected": "验证码被拒绝，自动恢复已停止", "credentials_rejected": "登录凭据被拒绝，自动恢复已停止",
 		"auth_page_timeout": "认证页面暂未加载完成，稍后自动重试", "auth_page_timeout_exhausted": "本任务多次恢复失败且认证页面仍未完成，请人工核对",

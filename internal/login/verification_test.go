@@ -16,7 +16,7 @@ import (
 )
 
 func TestDiscardEvidencePreservesStage(t *testing.T) {
-	for _, code := range []string{"invalid_password", "email_verification_required"} {
+	for _, code := range []string{"invalid_password", "email_verification_required", LoginErrorPhoneNumberRequired} {
 		for _, stage := range []string{LoginStageToken, LoginStageProxy, LoginStageUnknown} {
 			info := DescribeError(&authHTTPStatusError{Status: http.StatusForbidden, Stage: stage, UpstreamCode: code})
 			if info.Stage != stage {

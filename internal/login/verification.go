@@ -28,7 +28,7 @@ func NormalizeErrorInfo(info LoginErrorInfo) LoginErrorInfo {
 	case LoginErrorEmailVerificationRequired, "email_verification_needed":
 		code, message = LoginErrorEmailVerificationRequired, "需要邮箱验证码，已停止自动重试"
 	case LoginErrorPhoneNumberRequired:
-		code, stage, message = LoginErrorPhoneNumberRequired, LoginStagePhone, "OpenAI 要求添加手机号，请在官方登录流程中完成"
+		code, message = LoginErrorPhoneNumberRequired, "OpenAI 要求添加手机号，已停止自动重试"
 	case LoginErrorPhoneVerificationRequired, "phone_verification_needed", "sms_verification_required":
 		code, stage, message = LoginErrorPhoneVerificationRequired, LoginStagePhone, "需要手机或短信验证，已停止自动重试"
 	case LoginErrorPasswordRejected, "invalid_password", "incorrect_password", "wrong_password":

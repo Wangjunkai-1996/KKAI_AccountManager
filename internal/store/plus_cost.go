@@ -468,6 +468,8 @@ func plusTerminalReason(status, code string) string {
 			return "二次验证被拒，已退役"
 		case "email_verification_required", "email_verification_needed":
 			return "需要邮箱验证，已退役"
+		case "phone_number_required":
+			return "要求添加手机号，已退役"
 		case "phone_verification_required", "phone_verification_needed", "sms_verification_required":
 			return "需要手机验证，已退役"
 		case "verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp":

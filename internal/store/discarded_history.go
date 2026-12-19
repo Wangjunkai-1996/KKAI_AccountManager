@@ -48,6 +48,8 @@ func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
 		switch strings.ToLower(strings.TrimSpace(event.Code)) {
 		case "email_verification_required", "email_verification_needed":
 			event.Reason = "登录要求邮箱验证，账号已废弃"
+		case "phone_number_required":
+			event.Reason = "登录要求添加手机号，账号已废弃"
 		case "phone_verification_required", "phone_verification_needed", "sms_verification_required":
 			event.Reason = "登录要求手机验证，账号已废弃"
 		case "totp_rejected", "invalid_totp", "incorrect_totp", "verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
