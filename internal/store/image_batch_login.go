@@ -395,6 +395,12 @@ func retryImageLogin(cfg imageConfig, a imageSource, b imageBinding, op imageLog
 		op.State != "review_required" || !a.imageEligible(b) {
 		return false
 	}
+	if b.EnrollmentSource == ImageSourceDirect && op.Reason != nil {
+		switch *op.Reason {
+		case "plan_missing", "plan_conflict", "paid_plan":
+			return true
+		}
+	}
 	// These diagnoses require review or an explicit input repair.
 	return imageLoginRequired(op.Reason) == "none"
 }

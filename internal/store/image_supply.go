@@ -601,20 +601,20 @@ func imageBindingFor(ctx context.Context, q imageQuerier, cfg imageConfig, aid i
 }
 
 type imageSource struct {
-	Email, Status, Policy, Plan, Workspace string
-	Version, CredentialsRevision           int64
-	HasLogin, TrustedPlan                  bool
+	Email, Status, Policy, Plan  string
+	Version, CredentialsRevision int64
+	HasLogin                     bool
 }
 
 const imageCurrentPlan = `CASE WHEN observation_source IN ('oauth_login','token_refresh') THEN lower(trim(coalesce(plan_type,''))) ELSE '' END`
-const imagePlanPrefix = `WITH plan_versions AS (SELECT id,account_id,` + imageCurrentPlan + ` AS plan,COALESCE(chatgpt_account_id,'') AS workspace,observation_source IN ('oauth_login','token_refresh') AS trusted FROM login_attempts WHERE status='success') `
+const imagePlanPrefix = `WITH plan_versions AS (SELECT id,account_id,` + imageCurrentPlan + ` AS plan FROM login_attempts WHERE status='success') `
 
 func imageSourceFor(ctx context.Context, q imageQuerier, accountID int64) (imageSource, error) {
 	var a imageSource
-	query := imagePlanPrefix + `SELECT a.email,a.status,a.sub2_policy,COALESCE(cur.id,0),COALESCE(cur.plan,''),length(a.password_cipher)>0,a.login_credentials_revision,COALESCE(cur.workspace,''),COALESCE(cur.trusted,0)
+	query := imagePlanPrefix + `SELECT a.email,a.status,a.sub2_policy,COALESCE(cur.id,0),COALESCE(cur.plan,''),length(a.password_cipher)>0,a.login_credentials_revision
  FROM accounts a LEFT JOIN plan_versions cur
  ON cur.id=(SELECT MAX(id) FROM plan_versions WHERE account_id=a.id) WHERE a.id=?`
-	err := q.QueryRowContext(ctx, query, accountID).Scan(&a.Email, &a.Status, &a.Policy, &a.Version, &a.Plan, &a.HasLogin, &a.CredentialsRevision, &a.Workspace, &a.TrustedPlan)
+	err := q.QueryRowContext(ctx, query, accountID).Scan(&a.Email, &a.Status, &a.Policy, &a.Version, &a.Plan, &a.HasLogin, &a.CredentialsRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, nil
 	}
@@ -737,13 +737,7 @@ func (s *Store) reconcileImagePlanTx(ctx context.Context, tx *sql.Tx, accountID,
 		return nil
 	}
 	if b.EnrollmentSource == ImageSourceDirect {
-		// A separate ordinary workspace cannot replace the target's personal evidence.
-		if b.DesiredState == "active" && b.WebUserID != "" && a.TrustedPlan &&
-			b.Remote.ActiveRevision > 0 && b.Remote.WorkspaceID != nil &&
-			a.Workspace != "" && a.Workspace == strings.TrimSpace(*b.Remote.WorkspaceID) && a.Plan != "free" {
-			_, _, err = enqueueImageTaskTx(ctx, tx, b, imageIntent{Desired: "paused", Reason: "plan_unconfirmed", Version: a.Version})
-			return err
-		}
+		// Direct enrollment relies on the image service's verified web capability.
 		return nil
 	}
 	// A normal AUTH review may produce this new source version itself. Resume
@@ -2334,7 +2328,7 @@ func (s *Store) reconcileImageAccountTx(ctx context.Context, tx *sql.Tx, cfg *im
 			case "done":
 				if !b.effectiveActiveRemote(cfg.Source, row.AccountID) || b.Remote.OperationID != row.OperationID ||
 					b.WebUserID == "" || b.Remote.WebUserID == nil || strings.TrimSpace(*b.Remote.WebUserID) != strings.TrimSpace(b.WebUserID) ||
-					b.Remote.WorkspaceID == nil || b.Remote.PlanType == nil || !imageInstalledProfile(b, b.Remote) {
+					b.Remote.WorkspaceID == nil || !imageInstalledProfile(b, b.Remote) {
 					return &imageReconcileError{ErrImageConflict, "cached_profile_mismatch"}
 				}
 				var result imageOperationResult

@@ -231,7 +231,7 @@ func (b imageBinding) quotaDiagnostic(source string, id int64, at time.Time) str
 	if !r.QuotaUncertain && r.QuotaMode == "unreported" && r.QuotaRemaining == nil && r.QuotaCheckedAt != nil && !r.QuotaCheckedAt.IsZero() &&
 		r.CheckedAt != nil && r.CheckedAt.Equal(*r.QuotaCheckedAt) && !r.CheckedAt.After(at) && !r.quotaExpired(at) &&
 		b.State == "ready" && r.State == "ready" && !r.Permanent && r.OperationID != "" && b.currentActiveRemote(source, id) &&
-		r.WorkspaceID != nil && r.PlanType != nil && imageInstalledProfile(b, r) {
+		r.WorkspaceID != nil && imageInstalledProfile(b, r) {
 		return "unreported"
 	}
 	return ""

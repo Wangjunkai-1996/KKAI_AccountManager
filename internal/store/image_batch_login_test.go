@@ -749,11 +749,19 @@ func TestImageDirectInputRevisionAndOrdinaryObservation(t *testing.T) {
 	}
 }
 
-func TestImageDirectConfirmedWorkspacePlanConflict(t *testing.T) {
+func TestImageDirectRemainsActiveAfterOrdinaryPlanChange(t *testing.T) {
 	s, ctx, _ := directImageStore(t)
 	req := directImageRequest(1)
 	r := admitDirectImage(t, s, ctx, req)
-	directImageInstall(t, s, ctx, r)
+	row := directImageInstall(t, s, ctx, r)
+	row.PlanType = strptr("plus")
+	if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
+		t.Fatalf("verified paid receipt: %v", err)
+	}
+	row.PlanType = nil
+	if err := s.ReconcileImageAccount(ctx, "image", row); err != nil {
+		t.Fatalf("verified image receipt without a reported plan: %v", err)
+	}
 	for i := 0; i < 2; i++ {
 		_, attempt, err := s.BeginAttempt(ctx, Credentials{Email: req.Email, Password: req.Password})
 		if err != nil {
@@ -765,13 +773,15 @@ func TestImageDirectConfirmedWorkspacePlanConflict(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pause := directImageClaim(t, s, ctx, "control")
-	if pause.ManagedRevision != r.ManagedRevision+1 || pause.DesiredState != "paused" || pause.Reason != "plan_unconfirmed" ||
-		pause.EnrollmentSource != ImageSourceDirect || pause.Credentials != nil {
-		t.Fatalf("wrong same-workspace plan pause: %+v", pause)
+	if task, err := s.ClaimImageTask(ctx, "control"); err != nil || task != nil {
+		t.Fatalf("ordinary plan observation paused verified image capability: %+v %v", task, err)
 	}
 	if task, err := s.ClaimImageTask(ctx, "login"); err != nil || task != nil {
-		t.Fatalf("plan conflict issued another login: %+v %v", task, err)
+		t.Fatalf("ordinary plan observation issued another login: %+v %v", task, err)
+	}
+	got := directImageQuery(t, s, ctx, r.RequestKey)[0].Receipt
+	if got.OperationOutcome != "installed" || got.BindingState == nil || *got.BindingState != "ready" {
+		t.Fatalf("verified image capability lost: %+v", got)
 	}
 }
 

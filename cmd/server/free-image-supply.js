@@ -39,7 +39,7 @@
         official_terminal_unconfirmed: '账号的停用或删除状态待核实', plan_review_completed: '套餐复核已完成',
         email_verification_required: '需要邮箱验证', phone_verification_required: '需要手机验证',
         identity_mismatch: '生图身份待核对', binding_conflict: '生图身份已关联其他账号',
-        plan_unconfirmed: '个人套餐待复核', plan_missing: '个人套餐待复核', plan_conflict: '两边套餐待复核',
+        plan_unconfirmed: '个人套餐待复核', plan_missing: '网页账号信息待复核', plan_conflict: '网页账号或工作区待复核',
         payment_required: '个人套餐待复核', subscription_expired: '个人套餐待复核', deactivated_workspace: '工作区待复核',
         quota_unknown: '图片额度未知', quota_unreported: '图服未提供额度，接入待核验', quota_exhausted: '图片额度已用完', paid_plan: '已确认付费套餐',
         plan_paid: '已确认付费套餐', operator_pause: '暂停供应', operator_remove: '移出生图池',

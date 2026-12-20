@@ -11,7 +11,7 @@
 | 来源实例、来源账号 ID、目标本地调度 ID | 前两者共同定位托管绑定。首次建号时分配本地调度 ID，重授权保留原 ID。 |
 | `accepted_revision`、`active_revision`、`credential_revision` | 分别代表已接收命令、已生效版本及绑定内单调递增的凭据版本。每次新凭据安装或实际刷新时推进凭据版本，暂停和移除保留最后值。等待排空期间前两项允许不同。 |
 | 最高操作回执及原请求指纹 | 识别相同版本的准确重放。按共享协议使用独立、持久的目标侧 HMAC 密钥，密钥轮转遵循回执验证的兼容要求。 |
-| 生效凭据、待验收凭据、网页身份 | 分开存放。首次严格验收后固定网页用户及个人工作区身份。待验收凭据由对应版本的验收任务读取。 |
+| 生效凭据、待验收凭据、网页身份 | 分开存放。首次严格验收后固定网页用户及工作区身份。待验收凭据由对应版本的验收任务读取。 |
 | 期望操作、调度状态、最近审查证据、配额提示和重试时间 | 按白名单更新。额度数值可未知，展示其观察时间。 |
 | 租约、提交边界、`terminal_blocked` | 每号最多一个租约。移除时清秘密并保留无秘密的最高版本、来源、指纹和回执。`terminal_blocked` 是本地永久屏障，独立于最近管理命令的 `permanent`。 |
 
@@ -34,9 +34,9 @@
 
 ## 可信身份、套餐与配额
 
-验收从生图运行出口发起。候选网页 AT 的 `/backend-api/me` 必须明确返回可核对的用户身份。将可信返回的邮箱与命令中的 `expected_email` 去外层空白后按项目规则作大小写无关比较，邮箱缺失或不匹配进入 `review_required`，不安装凭据。邮箱的比较规范化只用于核验，回执指纹仍按共享协议对收到的原值计算。首次保存网页用户 ID，后续同源绑定核验既有网页用户和个人工作区。工作区变化进入复核。不同 OAuth 客户端的 `sub` 可能不同，网页用户 ID、工作区 ID 和 AUTH 账号 ID 各自保留。冲突来源不能因为邮箱相同而合并。个人工作区及 `free` 套餐必须由账号接口明确返回，缺 `plan_type`、个人标志或身份冲突时进入 `review_required`。原 `get_user_info()` 对缺字段会默认 Free，且只在日志记录 `is_deactivated`。托管验收使用受信原始返回的结构化字段。精确个人工作区字段和返回形状在阶段 0 用脱敏结果固化。 [目标身份及配额请求](/Users/tokk/Documents/Codex/chatgpt-web-image/src/cgimg/_vendor/services/openai_backend_api.py:289) · [共享协议](contract.md)
+验收从生图运行出口发起。候选网页 AT 的 `/backend-api/me` 必须明确返回可核对的用户身份。将可信返回的邮箱与命令中的 `expected_email` 去外层空白后按项目规则作大小写无关比较，邮箱缺失或不匹配进入 `review_required`，不安装凭据。邮箱的比较规范化只用于核验，回执指纹仍按共享协议对收到的原值计算。首次保存网页用户 ID，后续同源绑定核验既有网页用户和工作区。工作区变化进入复核。不同 OAuth 客户端的 `sub` 可能不同，网页用户 ID、工作区 ID 和 AUTH 账号 ID 各自保留。冲突来源不能因为邮箱相同而合并。网页工作区 ID 必须可核验且工作区未停用。套餐按实际观察保存，缺失保留为空；直接接入以网页身份和生图能力为准。个人工作区标志仍用于约束账号级终态证据。原 `get_user_info()` 对缺字段会默认 Free，且只在日志记录 `is_deactivated`。托管验收使用受信原始返回的结构化字段。精确个人工作区字段和返回形状在阶段 0 用脱敏结果固化。 [目标身份及配额请求](/Users/tokk/Documents/Codex/chatgpt-web-image/src/cgimg/_vendor/services/openai_backend_api.py:289) · [共享协议](contract.md)
 
-`conversation/init` 必须提供可识别的 `image_gen` 额度记录。明确正额度为可生图，明确零额度可进入 `quota_wait`。缺字段、不合法的额度或无法证明图片能力时应保持待确认。服务避免把 `last_quota` 本地递减提示当成实时额度。成功生成后可递减该版本的本地提示。通过上游重置时间等待额度再次可用，解析不到时间时显示未知并按保守策略安排下次检查。AUTH 页面读回最近额度观察、重置时间及状态；对未知值使用明确的未知展示，不推算为零。 [现有额度提取及默认值](/Users/tokk/Documents/Codex/chatgpt-web-image/src/cgimg/_vendor/services/openai_backend_api.py:277) · [现有额度时间解析](/Users/tokk/Documents/Codex/chatgpt-web-image/src/cgimg/auth/reset_at.py:51)
+`conversation/init` 提供可识别的 `image_gen` 能力及额度记录。明确正额度为可生图，明确零额度进入 `quota_wait`，未报告有效数值时按未知额度处理。个人 Free 账号沿用既有未知额度规则，其他账号至少需要明确的 `image_gen` 能力记录，缺失时等待重查。服务避免把 `last_quota` 本地递减提示当成实时额度。成功生成后可递减该版本的本地提示。通过上游重置时间等待额度再次可用，解析不到时间时显示未知并按保守策略安排下次检查。AUTH 页面读回最近额度观察、重置时间及状态；对未知值使用明确的未知展示，不推算为零。 [现有额度提取及默认值](/Users/tokk/Documents/Codex/chatgpt-web-image/src/cgimg/_vendor/services/openai_backend_api.py:277) · [现有额度时间解析](/Users/tokk/Documents/Codex/chatgpt-web-image/src/cgimg/auth/reset_at.py:51)
 
 ## 生图单次提交与错误取证
 

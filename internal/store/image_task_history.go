@@ -312,7 +312,7 @@ func (s *Store) ReconcileSupersededImageTask(ctx context.Context, task ImageTask
 				// installed credentials while its own validation is pending.
 				if b.EnrollmentSource != ImageSourceDirect && task.DesiredState == "active" && row.ActiveRevision == task.ManagedRevision &&
 					row.DesiredState == "active" && (row.State == "draining" || row.State == "pending_validation" || row.State == "review_required") &&
-					row.WorkspaceID != nil && row.PlanType != nil && imageInstalledIdentity(b, *row) {
+					row.WorkspaceID != nil && imageInstalledIdentity(b, *row) {
 					outcome = "installed"
 				}
 				result = imageResult(*row, outcome, nil, now)
@@ -413,10 +413,10 @@ func imageInstalledProfile(binding imageBinding, row ImageRemoteAccount) bool {
 			return false
 		}
 	}
-	if row.PlanType != nil && strings.ToLower(strings.TrimSpace(*row.PlanType)) != "free" {
+	if row.PlanType != nil && strings.TrimSpace(*row.PlanType) == "" {
 		return false
 	}
-	return binding.EnrollmentSource != ImageSourceDirect || row.PlanType != nil && row.WorkspaceID != nil
+	return binding.EnrollmentSource != ImageSourceDirect || row.WorkspaceID != nil
 }
 
 func imageObservationTime(observedAt time.Time, created int64, now time.Time) time.Time {

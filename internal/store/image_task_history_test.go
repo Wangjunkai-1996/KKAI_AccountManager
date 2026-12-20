@@ -258,7 +258,7 @@ func TestImageOperationHistoryRejectsContradictoryProof(t *testing.T) {
 		func(r *ImageRemoteAccount) { r.WebUserID = strptr("  ") },
 		func(r *ImageRemoteAccount) { r.WorkspaceID = strptr("unrelated") },
 		func(r *ImageRemoteAccount) { r.WorkspaceID = strptr(" ") },
-		func(r *ImageRemoteAccount) { r.PlanType = strptr("team") },
+		func(r *ImageRemoteAccount) { r.PlanType = strptr(" ") },
 		func(r *ImageRemoteAccount) { r.QuotaRemaining = &zero },
 	} {
 		row := base
@@ -368,12 +368,12 @@ func TestImageOperationHistoryRejectsContradictoryCurrentReceipt(t *testing.T) {
 	quota := 3
 	row := ImageRemoteAccount{SourceInstance: "auth", AccountID: account.ID, OperationID: control.OperationID,
 		DesiredState: "active", State: "ready", AcceptedRevision: control.ManagedRevision, ActiveRevision: control.ManagedRevision,
-		CredentialRevision: 1, WebUserID: strptr("fixture-user"), WorkspaceID: strptr("fixture-workspace"), PlanType: strptr("team"), QuotaRemaining: &quota}
+		CredentialRevision: 1, WebUserID: strptr("fixture-user"), WorkspaceID: strptr("fixture-workspace"), PlanType: strptr(" "), QuotaRemaining: &quota}
 	if err := s.ReconcileImageAccount(ctx, "image", row); !errors.Is(err, ErrImageConflict) ||
 		ImageReconcileConflictReason(err) != "installed_state_invalid" {
-		t.Fatalf("paid ready receipt accepted or misclassified: %v (%q)", err, ImageReconcileConflictReason(err))
+		t.Fatalf("blank plan metadata accepted or misclassified: %v (%q)", err, ImageReconcileConflictReason(err))
 	}
-	row.PlanType = strptr("free")
+	row.PlanType = strptr("team")
 	quota = 0
 	if err := s.ReconcileImageAccount(ctx, "image", row); !errors.Is(err, ErrImageConflict) {
 		t.Fatalf("ready without quota accepted: %v", err)

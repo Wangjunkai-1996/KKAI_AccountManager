@@ -62,7 +62,7 @@
 | `credential_revision` | 生图服务生成的凭据版本，新凭据安装和实际刷新均递增，停调或移除保留最后值。仅绑定内有意义。 |
 | `terminal_blocked` | 目标已持久禁止该来源绑定重新启用。目标先观察到个人终态时可为 `true`，即使最高接收命令的 `permanent` 仍为 `false`。 |
 | `state` | `pending_validation`, `draining`, `ready`, `quota_wait`, `paused`, `reauth_required`, `review_required`, `removed`。 |
-| `web_user_id`, `workspace_id`, `plan_type` | 已核验身份/工作区/套餐，可空。`plan_type` 必须显式观察，缺失用 `null`。 |
+| `web_user_id`, `workspace_id`, `plan_type` | 已核验身份/工作区/套餐，可空。`plan_type` 必须显式观察，缺失用 `null`。直接接入的验收以已核验的网页身份和生图能力为准，套餐仅作为观察信息。 |
 | `quota_remaining`, `quota_reset_at`, `checked_at`, `next_check_at` | 整数额度或 `null`。时间统一 RFC 3339 UTC 或 `null`。零额度与未知严格区分。 |
 | `observation` | 最近待处理的持久结构化证据，或 `null`。普通健康检查不得覆盖尚未解决的失效和终态证据。 |
 

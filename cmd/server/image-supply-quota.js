@@ -8,8 +8,8 @@
     const codes = {
         upstream_401: '上游拒绝授权', token_revoked: '生图授权已撤销', invalid_grant: '生图授权已失效',
         account_deleted: '账号已删除', account_deactivated: '账号已停用', payment_required: '上游要求付款',
-        subscription_expired: '订阅已过期', deactivated_workspace: '工作区已停用', plan_missing: '缺少套餐信息',
-        plan_conflict: '套餐信息冲突', paid_plan: '检测到付费套餐', identity_mismatch: '账号身份不匹配',
+        subscription_expired: '订阅已过期', deactivated_workspace: '工作区已停用', plan_missing: '缺少网页账号信息',
+        plan_conflict: '网页账号或工作区待复核', paid_plan: '此前检测到付费套餐', identity_mismatch: '账号身份不匹配',
         quota_unknown: '上游未返回额度', quota_exhausted: '生图额度耗尽', upstream_429: '上游请求限流',
         upstream_403: '上游拒绝访问', upstream_timeout: '上游响应超时', upstream_5xx: '上游服务异常',
         invalid_client: '授权客户端无效', worker_timeout: '执行超时', worker_failed: '执行进程失败',

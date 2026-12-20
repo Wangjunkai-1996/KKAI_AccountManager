@@ -29,7 +29,7 @@
         verify: ['待核对生图验收', '正在核对生图验收'], review: ['等待复核', '正在复核']};
     const taskStates = new Set(['queued', 'running', 'retry_wait', 'review_required', 'done', 'canceled', 'superseded_pending', 'superseded']);
     const requiredActions = {none: '', edit_credentials: '需要更新登录资料', review_identity: '请核对生图身份',
-        review_plan: '请核对个人套餐', view_supply: '请查看生图供应', repair_configuration: '请检查生图管理配置'};
+        review_plan: '请核对网页账号及生图能力', view_supply: '请查看生图供应', repair_configuration: '请检查生图管理配置'};
     const errors = {invalid_request: '请求格式有误，请修正本行后重新提交。', request_too_large: '本行请求超过大小限制。',
         unsupported_media_type: '请求格式不受支持。', method_not_allowed: '请求方式不受支持。',
         request_key_conflict: '请求编号与原提交不匹配，请核对原结果。', version_changed: '账号状态已更新，本次重试未登记。',

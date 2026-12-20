@@ -868,7 +868,7 @@ func TestImageDirectReviewDoesNotCreateOrdinaryLogin(t *testing.T) {
 				row := &store.ImageRemoteAccount{SourceInstance: "auth-test", AccountID: accepted.AccountID, OperationID: cmd.OperationID,
 					AcceptedRevision: cmd.Revision, DesiredState: "active", State: "review_required",
 					Observation: &store.ImageObservation{ID: "fixture-plan-review", Kind: "plan_unconfirmed", Stage: "validation",
-						Code: "plan_missing", ManagedRevision: cmd.Revision, CheckedAt: now}}
+						Code: "plan_conflict", ManagedRevision: cmd.Revision, CheckedAt: now}}
 				_ = json.NewEncoder(w).Encode(imageRemotePoint{Target: "image-test", Row: row})
 			}))
 			if _, err := s.store.SetImageSupplyEnabled(s.ctx, true, 0); err != nil {
@@ -892,7 +892,8 @@ func TestImageDirectReviewDoesNotCreateOrdinaryLogin(t *testing.T) {
 			if err := s.store.SetImageSupplyStatus(s.ctx, "", &now); err != nil {
 				t.Fatal(err)
 			}
-			if got := batchQueryReceipt(t, h, imageTestKey); got.TaskState != "review_required" || got.Relation != "current" {
+			if got := batchQueryReceipt(t, h, imageTestKey); got.TaskState != "review_required" || got.Relation != "current" ||
+				got.RetryAllowed != (state == "target_observation") {
 				t.Fatalf("direct result was silently remapped: %+v", got)
 			}
 			if work, err := s.store.ClaimImageTask(s.ctx, "control"); err != nil || work != nil {
