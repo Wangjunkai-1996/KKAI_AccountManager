@@ -4787,6 +4787,8 @@ exportBtn.addEventListener('click', () => {
             extra: {
                 email: r.Email,
                 codex_fingerprint_mode: r.fingerprint_mode || 'device',
+                openai_oauth_responses_websockets_v2_enabled: true,
+                openai_oauth_responses_websockets_v2_mode: 'ctx_pool',
                 recovery: {
                     email: r.Email
                 }

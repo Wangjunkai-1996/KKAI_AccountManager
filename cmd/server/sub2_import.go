@@ -299,6 +299,8 @@ func (s *sub2ImportService) buildPayloadForContext(ctx context.Context, accountI
 	extra := map[string]any{
 		"email":                  email,
 		"codex_fingerprint_mode": opt.FingerprintMode,
+		"openai_oauth_responses_websockets_v2_enabled": true,
+		"openai_oauth_responses_websockets_v2_mode":    "ctx_pool",
 		"kkai_auth_import": map[string]any{
 			"source_instance_id": strings.TrimSpace(os.Getenv("AUTH_INSTANCE_ID")),
 			"source_account_id":  accountID,

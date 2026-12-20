@@ -62,6 +62,8 @@ type Sub2APIExtra struct {
 	DisplayName          string          `json:"display_name"`
 	OpenAIPassthrough    bool            `json:"openai_passthrough"`
 	CodexFingerprintMode string          `json:"codex_fingerprint_mode"`
+	WSv2Enabled          bool            `json:"openai_oauth_responses_websockets_v2_enabled"`
+	WSv2Mode             string          `json:"openai_oauth_responses_websockets_v2_mode"`
 	Recovery             Sub2APIRecovery `json:"recovery"`
 }
 
@@ -110,6 +112,8 @@ func GenerateSub2APIJson(results []*AccountResult) *Sub2APIData {
 				DisplayName:          displayName,
 				OpenAIPassthrough:    false,
 				CodexFingerprintMode: "device",
+				WSv2Enabled:          true,
+				WSv2Mode:             "ctx_pool",
 				Recovery: Sub2APIRecovery{
 					Email:         result.Email,
 					LoginPassword: result.Password,

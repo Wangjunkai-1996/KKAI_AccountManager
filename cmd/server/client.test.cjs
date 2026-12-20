@@ -2551,6 +2551,8 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     run("results = [{Email:'export@example.test', AccessToken:'synthetic-access', RefreshToken:'synthetic-refresh'}]");
     await click('exportBtn');
     const exported = JSON.parse(await exportedBlob.text());
+    assert.equal(exported.accounts[0].extra.openai_oauth_responses_websockets_v2_enabled, true);
+    assert.equal(exported.accounts[0].extra.openai_oauth_responses_websockets_v2_mode, 'ctx_pool');
     assert.equal(downloadClicks, 1);
     assert.equal(exported.accounts[0].extra.codex_fingerprint_mode, 'device', 'exported accounts default to device fingerprint convergence');
     assert.equal(Object.hasOwn(exported.accounts[0].extra, 'codex_fingerprint_seed'), false, 'Sub2 generates each account fingerprint seed');
