@@ -487,13 +487,22 @@ def monitor_advanced(settings, baseline):
 
 
 def wait_monitor_progress(baseline):
-    deadline = time.monotonic() + 135
+    started = time.monotonic()
+    deadline = started + 135
+    last_attempt = baseline["inspection"]["attempt_seq"]
     while (remaining := deadline - time.monotonic()) > 0:
         settings = read_monitor_settings(timeout=min(8, remaining))
         if time.monotonic() >= deadline:
             break
         if monitor_advanced(settings, baseline):
             return
+        # The live monitor reads one inventory page per minute. Allow ongoing
+        # scans to finish, but never accept an incomplete inventory.
+        inspection = settings["inspection"]
+        if (not inspection["complete"] and inspection["attempt_seq"] > last_attempt
+                and settings["last_effective_seq"] == settings["scan_seq"] > baseline["scan_seq"]):
+            last_attempt = inspection["attempt_seq"]
+            deadline = min(started + 270, time.monotonic() + 135)
         time.sleep(max(0, min(5, deadline - time.monotonic())))
     raise RuntimeError("no new effective recovery scan within the delayed acceptance window")
 
@@ -521,7 +530,7 @@ def main():
     p.add_argument("--release-id", required=True)
     p.add_argument("--source-commit", required=True)
     p.add_argument("--binary-sha256", required=True)
-    p.add_argument("--delay-seconds", type=int, default=120)
+    p.add_argument("--delay-seconds", type=int, default=60)
     p.add_argument("--workspace-migration", metavar="SCRIPT", help="run the offline workspace correction before starting the new release")
     p.add_argument("--auth-mode", choices=("basic", "session"), default="basic", help="basic during first adoption; session after the gateway switch")
     p.add_argument("--skip-independent-inspection", action="store_true",

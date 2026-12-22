@@ -24,6 +24,14 @@ errors = deploy.journal('unused')
 assert errors['oauth_5xx'] == errors['oauth_403'] == errors['oauth_401'] == 1, errors
 print('PASS: timing ignored; explicit OAuth HTTP errors counted')
 
+with patch('sys.argv', ['deploy', '--release-id', 'test', '--source-commit', 'test', '--binary-sha256', 'test']), \
+        patch.object(deploy.os, 'geteuid', return_value=0), patch.object(deploy, 'admin_config'), \
+        patch.object(deploy, 'release_lock'), patch.object(deploy, 'deploy') as launch:
+    deploy.main()
+    args = launch.call_args.args[0]
+    assert args.delay_seconds == 60 and not args.skip_independent_inspection
+print('PASS: 60-second default retains independent inspection')
+
 deploy.assert_idle({'login': 0, 'recovery': 0})
 for counters in ({'login': None}, {'login': 1}, {'image_writes_unresolved': None}):
     try:
@@ -211,14 +219,14 @@ for invalid in (
         raise AssertionError(f"invalid snapshot accepted: {invalid}")
 
 
-def poll_fixture(snapshots, expect_success):
+def poll_fixture(snapshots, expect_success, deadline=135):
     now = 0
     responses = iter(snapshots)
     def advance(seconds):
         nonlocal now
         now += seconds
     def read(timeout):
-        assert 0 < timeout <= min(8, 135 - now)
+        assert 0 < timeout <= min(8, deadline - now)
         advance(timeout / 2)
         return next(responses, baseline)
     with patch.object(deploy.time, "monotonic", side_effect=lambda: now), \
@@ -226,13 +234,21 @@ def poll_fixture(snapshots, expect_success):
         try:
             deploy.wait_monitor_progress(baseline)
         except RuntimeError:
-            assert not expect_success and now == 135
+            assert not expect_success and now == deadline
         else:
-            assert expect_success and now < 135
+            assert expect_success and now < deadline
+    return now
 
 
 poll_fixture([baseline, first], True)
 poll_fixture([baseline], False)
+pages = [dict(first, scan_seq=n, last_effective_seq=n,
+              inspection=dict(inspection, attempt_seq=n)) for n in range(1, 7)]
+finished = dict(first, scan_seq=5, last_effective_seq=5,
+                inspection=dict(complete_inspection, attempt_seq=5, complete_seq=5))
+assert poll_fixture([p for p in pages[:4] for _ in range(6)] + [finished], True, 270) > 135
+poll_fixture([pages[0]] * 30, False, 139)
+poll_fixture([p for p in pages for _ in range(6)], False, 270)
 print("PASS: fresh progress, valid empty and partial rounds, latest failures, restart, missing fields and polling deadline")
 
 
