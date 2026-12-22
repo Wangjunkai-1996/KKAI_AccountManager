@@ -35,13 +35,16 @@ func (s *sub2RecoveryService) readMonitorStatuses(ctx context.Context, report *m
 	}
 	bindings := make(map[int64]store.Sub2Import)
 	for _, b := range imports {
-		if b.DestinationKey == s.sub2.destinationKey {
+		if b.DestinationKey == s.sub2.destinationKey && !s.sub2.vm2.managed(b.AccountID) {
 			bindings[b.AccountID] = b
 		}
 	}
 	byID := make(map[int64]store.Account, len(accounts))
 	var discover []store.Account
 	for _, a := range accounts {
+		if s.sub2.vm2.managed(a.ID) {
+			continue
+		}
 		byID[a.ID] = a
 		if a.Sub2EligibilityError() != nil || !store.IsSub2PaidPlan(a.PlanType) {
 			continue

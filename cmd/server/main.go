@@ -186,6 +186,11 @@ func runServer() error {
 		}
 	}()
 	sub2Importer = newSub2ImportService(loginHistory)
+	pool, vmErr := loadVM2(os.Getenv("KKAI_VM2_CONFIG"))
+	if vmErr != nil {
+		return vmErr
+	}
+	sub2Importer.vm2 = pool
 	defer sub2Importer.Stop()
 	sub2Importer.startPlusSync()
 	accountChecker = newAccountCheckService(loginHistory, *proxy, *upstreamProxy)

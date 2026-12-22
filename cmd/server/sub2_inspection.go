@@ -16,6 +16,9 @@ import (
 // The scope follows the binding through ordinary recovery and its follow-ups.
 // Correcting a local eligibility label never bypasses this gate or normal OAuth.
 func (s *sub2RecoveryService) inspectionBindingGate(ctx context.Context, b store.Sub2Import) error {
+	if s.sub2 != nil && s.sub2.vm2.managed(b.AccountID) {
+		return &recoveryOperationError{Code: "inspection_scope_paused"}
+	}
 	allowed, managed, err := s.store.InspectionBindingActionAllowed(ctx, b)
 	if err != nil {
 		return err

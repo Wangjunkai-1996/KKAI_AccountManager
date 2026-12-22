@@ -55,6 +55,15 @@ func (s *sub2RecoveryService) handlePlusActivation(w http.ResponseWriter, r *htt
 			unavailable()
 			return
 		}
+		if s.sub2.vm2 != nil {
+			items, _ := result["items"].([]map[string]any)
+			for _, item := range items {
+				id, _ := item["account_id"].(int64)
+				if target, ok := s.sub2.vm2.Targets[id]; ok {
+					item["vm2_slot"] = target.Slot
+				}
+			}
+		}
 		runtime := result["runtime"].(map[string]any)
 		reason := s.activationBlockReason()
 		runtime["running"] = reason == "" && result["settings"].(map[string]any)["enabled"] == true

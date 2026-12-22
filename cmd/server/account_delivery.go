@@ -183,6 +183,10 @@ func (s *accountDeliveryService) process(ctx context.Context, task store.Account
 		s.failed(task, err)
 		return true
 	}
+	if s.importer.vm2.managed(task.AccountID) {
+		s.deliverVM2(ctx, task, account, binding)
+		return true
+	}
 	if err := s.importer.importMissing(ctx, task.AccountID); err != nil {
 		if errors.Is(err, store.ErrSub2AccountMissing) {
 			s.failed(task, err)

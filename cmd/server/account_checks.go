@@ -198,6 +198,10 @@ func (s *accountCheckService) process(work *store.AccountCheckWork) {
 			}
 		}
 	}
+	if r := accountRecoveryService; r != nil && r.sub2 != nil && r.sub2.vm2.managed(accountID) {
+		s.finish(work.Check.ID, accountID, r.checkVM2(ctx, accountID))
+		return
+	}
 	if work.PrecheckResult != nil {
 		s.finish(work.Check.ID, accountID, *work.PrecheckResult)
 		return

@@ -321,6 +321,10 @@ func TestAccountDeliveryLegacyMigrationDoesNotAuthorizeCreation(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 	task := deliveryTestLogin(t, s, "legacy-intent@example.test")
+	// The legacy schema predates this trigger, which reads import_operation_id.
+	if _, err := s.db.Exec("DROP TRIGGER IF EXISTS plus_supplier_binding"); err != nil {
+		t.Fatal(err)
+	}
 	for _, column := range []string{"allow_create", "import_operation_id"} {
 		if _, err := s.db.Exec(`ALTER TABLE account_deliveries DROP COLUMN ` + column); err != nil {
 			t.Fatal(err)

@@ -127,5 +127,6 @@ func (s *sub2ImportService) handleHistoryStatuses(w http.ResponseWriter, r *http
 			remoteID: b.Sub2AccountID, operation: b.OperationID, state: b.State, status: status}
 	}
 	s.statusMu.Unlock()
+	s.vm2.mergeHistory(accounts, statuses)
 	respondJSON(w, historyStatusResponse{Success: true, Statuses: statuses, Imports: imports, Versions: versions})
 }

@@ -46,6 +46,9 @@ type activationSample struct {
 }
 
 func (s *sub2RecoveryService) readActivationQuota(ctx context.Context, t *store.PlusActivation, a store.Account, b store.Sub2Import, before activationExit) (activationSample, bool) {
+	if s.sub2.vm2.managed(t.AccountID) {
+		return s.vm2ActivationQuota(ctx, t, a, before)
+	}
 	var q activationQuota
 	start := s.activationTime().Unix()
 	path := "/admin/openai/accounts/" + strconv.FormatInt(t.RemoteID, 10) + "/quota"

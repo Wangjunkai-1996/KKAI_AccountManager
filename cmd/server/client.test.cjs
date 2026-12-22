@@ -340,6 +340,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     run("historyAccounts.find(account => account.id === '1').sub2Status.sub2AccountID = ''; renderHistory()"); await flush();
     // Pool membership is independent from credential health, and unknown reads stay unknown.
     assert.equal(run("historyPoolState(normalizeHistoryAccount({id: 1}, normalizeSub2Status({imported: true, exists: true, status: 'error'}))).kind"), 'present');
+    assert.match(run("renderSub2Status({sub2Status:normalizeSub2Status({vm2_slot:'vm-01',vm2_state:'limited'})})"), /vm2 · vm-01 · 额度或调度受限/);
     assert.equal(run("historyPoolState(normalizeHistoryAccount({id: 1}, normalizeSub2Status(null))).kind"), 'unknown');
     assert.equal(run("historyPoolState(normalizeHistoryAccount({id: 1}, normalizeSub2Status({exists: false}))).kind"), 'unknown', 'exists=false alone is not proof of a missing association');
     assert.equal(run("historyPoolState(normalizeHistoryAccount({id: 1}, normalizeSub2Status({exists: false, stale: true}))).kind"), 'unknown');

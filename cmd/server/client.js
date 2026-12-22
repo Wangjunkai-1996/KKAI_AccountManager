@@ -1972,6 +1972,8 @@ function normalizeSub2Status(value) {
         configured: source.configured !== false,
         imported: source.imported !== false,
         exists: source.exists !== false,
+        vm2Slot: String(source.vm2_slot || ''),
+        vm2State: String(source.vm2_state || ''),
         sub2AccountID: String(source.sub2_account_id ?? source.sub2AccountId ?? source.id ?? ''),
         status: String(source.status || 'unknown').toLowerCase(),
         schedulable: typeof source.schedulable === 'boolean' ? source.schedulable : null,
@@ -2578,6 +2580,11 @@ function renderAccountStatusSource(account) {
 }
 
 function renderSub2Status(account) {
+    if (account.sub2Status?.vm2Slot) {
+        const { vm2Slot, vm2State } = account.sub2Status;
+        const label = { ready: '可调度', limited: '额度或调度受限', paused: '已暂停', proxy: '代理异常', credential: '凭据待续期', expired: '授权已到期', verifying: '复检中', review: '需要人工核对', mismatch: '绑定不一致', unavailable: '暂不可用' }[vm2State] || '状态待核对';
+        return `<span class="history-status ${vm2State === 'ready' ? 'sub2-ok' : 'sub2-warning'}">vm2 · ${escapeHTML(vm2Slot)} · ${escapeHTML(label)}</span>`;
+    }
     const state = account.sub2Status || normalizeSub2Status(null);
     const block = sub2AutomationBlock(account);
     if (block?.pendingDelivery) return `<span class="history-status">${escapeHTML(block.label)}</span>`;

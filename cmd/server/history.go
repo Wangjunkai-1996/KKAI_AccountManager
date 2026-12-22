@@ -119,6 +119,9 @@ func handleHistory() http.HandlerFunc {
 		} else if configured {
 			imports, sub2Statuses, importsErr = sub2Importer.syncAccountStatuses(withSub2StatusCache(r.Context()))
 		}
+		if configured {
+			sub2Importer.vm2.mergeHistory(accounts, sub2Statuses)
+		}
 		var recoveries map[int64]store.AccountRecoveryTask
 		recoveryDestination := ""
 		if configured {

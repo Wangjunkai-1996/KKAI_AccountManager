@@ -69,12 +69,14 @@ func (s *sub2RecoveryService) enqueueForScan(ctx context.Context, accountID int6
 }
 
 type sub2MonitorState struct {
-	ScanCycle        *monitorScanCycle  `json:"scan_cycle,omitempty"`
-	MonitorInstance  string             `json:"monitor_instance"`
-	ScanSeq          uint64             `json:"scan_seq"`
-	LastScan         *monitorScanResult `json:"last_scan"`
-	LastEffectiveSeq uint64             `json:"last_effective_seq"`
-	LastEffectiveAt  *time.Time         `json:"last_effective_at"`
+	VM2              map[int64]sub2AccountStatus `json:"vm2,omitempty"`
+	VM2Enabled       bool                        `json:"vm2_enabled,omitempty"`
+	ScanCycle        *monitorScanCycle           `json:"scan_cycle,omitempty"`
+	MonitorInstance  string                      `json:"monitor_instance"`
+	ScanSeq          uint64                      `json:"scan_seq"`
+	LastScan         *monitorScanResult          `json:"last_scan"`
+	LastEffectiveSeq uint64                      `json:"last_effective_seq"`
+	LastEffectiveAt  *time.Time                  `json:"last_effective_at"`
 
 	LastScanAt       *time.Time `json:"last_scan_at"`
 	NextScanAt       *time.Time `json:"next_scan_at"`
@@ -98,6 +100,10 @@ func (s *sub2RecoveryService) recoverySettings() any {
 	s.monitorMu.Lock()
 	defer s.monitorMu.Unlock()
 	state := s.monitorState
+	if s.sub2 != nil {
+		state.VM2 = s.sub2.vm2.snapshot()
+		state.VM2Enabled = s.sub2.vm2.enabled()
+	}
 	enabled := s.autoRecovery.Load()
 	blockedReason := ""
 	switch {

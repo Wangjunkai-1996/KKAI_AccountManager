@@ -158,6 +158,10 @@ func (s *sub2RecoveryService) Start() {
 	s.wg.Add(2 + recoveryWorkerCount)
 	go s.worker()
 	if s.configured() {
+		if s.sub2.vm2 != nil {
+			s.wg.Add(1)
+			go s.monitorVM2()
+		}
 		s.wg.Add(plusActivationWorkers)
 		for range plusActivationWorkers {
 			go s.plusActivationWorker()
@@ -435,6 +439,9 @@ func (s *sub2RecoveryService) enqueue(ctx context.Context, accountID int64) (sto
 }
 
 func (s *sub2RecoveryService) enqueueWithIntent(ctx context.Context, accountID int64, manual bool, expected ...sub2RecoveryRequest) (store.AccountRecoveryTask, bool, error) {
+	if s.sub2 != nil && s.sub2.vm2.managed(accountID) {
+		return store.AccountRecoveryTask{}, false, errVM2
+	}
 	receiptRetry := len(expected) == 1 && expected[0].receipt != nil
 	matchesReceipt := func(task store.AccountRecoveryTask) bool {
 		return !receiptRetry || expected[0].ExpectedTaskID != nil && task.ID == *expected[0].ExpectedTaskID &&
@@ -633,6 +640,10 @@ func (s *sub2RecoveryService) process(task store.AccountRecoveryTask) bool {
 }
 
 func (s *sub2RecoveryService) processClaimed(ctx context.Context, task store.AccountRecoveryTask, lease *store.AccountRecoveryLease) {
+	if s.sub2 != nil && s.sub2.vm2.managed(task.AccountID) {
+		s.fail(task.ID, store.RecoveryCanceled, "账号已由 vm2 接管")
+		return
+	}
 	if task.ManualAttempt() {
 		ctx = login.WithSingleAttempt(ctx)
 		task.RetryAction = task.ExecutionRetryAction()

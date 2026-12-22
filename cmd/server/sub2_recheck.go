@@ -122,6 +122,10 @@ func (s *sub2RecoveryService) recheckFailure(check store.AccountRecoveryRecheck,
 }
 
 func (s *sub2RecoveryService) processRecheck(check store.AccountRecoveryRecheck) {
+	if s.sub2 != nil && s.sub2.vm2.managed(check.AccountID) {
+		s.finishRecheck(check, "canceled", "账号已由 vm2 接管", nil)
+		return
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, recoveryProbeTimeout+30*time.Second)
 	defer cancel()
 	lease, err := s.store.AcquireAccountRecovery(ctx, check.AccountID)

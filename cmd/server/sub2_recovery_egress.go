@@ -22,6 +22,13 @@ func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account 
 }
 
 func (s *sub2ImportService) boundLoginProxy(ctx context.Context, account store.Account, binding store.Sub2Import, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error), allowStaleProxyAuth bool) (string, error) {
+	if s.vm2.managed(account.ID) {
+		x, err := s.vm2Ready(ctx, account, binding)
+		if err != nil || !x.running() {
+			return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
+		}
+		return s.vm2LoginProxy(ctx, x.Proxy, check)
+	}
 	if binding.State != "imported" || binding.Sub2AccountID <= 0 || binding.AccountID != account.ID {
 		return "", &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
 	}
@@ -174,6 +181,9 @@ func (s *sub2ImportService) accountLoginProxy(ctx context.Context, account store
 		return savedProxy, nil
 	}
 	binding, err := s.store.GetSub2Import(ctx, s.destinationKey, account.ID)
+	if s.vm2.managed(account.ID) && (err != nil || binding.State != "imported") {
+		return "", errVM2
+	}
 	if err == nil && binding.State == "imported" {
 		return s.boundAccountLoginProxy(ctx, account, binding, savedProxy, check)
 	}

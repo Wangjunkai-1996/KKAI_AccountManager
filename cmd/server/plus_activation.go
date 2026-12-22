@@ -203,7 +203,11 @@ func (s *sub2RecoveryService) runPlusActivation(ctx context.Context, t *store.Pl
 	if !s.activationCurrent(ctx, t) {
 		return
 	}
-	err = s.probeSub2Model(ctx, t.RemoteID, plusActivationModel)
+	if s.sub2.vm2.managed(t.AccountID) {
+		err = s.vm2Activate(ctx, t, a, b, latest)
+	} else {
+		err = s.probeSub2Model(ctx, t.RemoteID, plusActivationModel)
+	}
 	if err == nil {
 		t.ProbeResult, t.Reason = "success", "unconfirmed"
 	} else {
@@ -241,6 +245,9 @@ func (s *sub2RecoveryService) activationDetail(ctx context.Context, t *store.Plu
 	var exit activationExit
 	if !s.activationCurrent(ctx, t) {
 		return exit, false
+	}
+	if s.sub2.vm2.managed(t.AccountID) {
+		return s.vm2ActivationDetail(ctx, t, a, b)
 	}
 	var d map[string]any
 	// Direct uncached GET: unlike the recovery helper this does not mark a

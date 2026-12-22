@@ -53,7 +53,7 @@ func (s *sub2RecoveryService) automationFailure(ctx context.Context, accountID i
 	if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
 		return nil, err
 	}
-	if err == nil {
+	if err == nil && !s.sub2.vm2.managed(accountID) {
 		if err := s.inspectionBindingGate(ctx, binding); err != nil {
 			var failure *recoveryOperationError
 			if errors.As(err, &failure) {

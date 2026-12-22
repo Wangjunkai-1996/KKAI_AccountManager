@@ -26,6 +26,7 @@ import (
 const sub2OAuthClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 type sub2ImportService struct {
+	vm2            *vm2Pool
 	store          *store.Store
 	baseURL        string
 	adminAPIKey    string
@@ -341,6 +342,9 @@ func (s *sub2ImportService) buildPayloadForContext(ctx context.Context, accountI
 }
 
 func (s *sub2ImportService) processQueued(ctx context.Context, task store.Sub2Import) error {
+	if s.vm2.managed(task.AccountID) {
+		return errVM2
+	}
 	current, err := s.store.GetSub2ImportByID(ctx, task.ID)
 	if err != nil {
 		return err
@@ -584,6 +588,8 @@ type sub2ListResponse struct {
 // current remote account state. A failed lookup is marked stale/unknown so a
 // transient management API failure cannot be mistaken for a deleted account.
 type sub2AccountStatus struct {
+	VM2Slot                 string                `json:"vm2_slot,omitempty"`
+	VM2State                string                `json:"vm2_state,omitempty"`
 	readyRecheckID          int64                 // Private evidence from a fresh, identity-checked scan only.
 	tempCandidate           *tempCleanupCandidate // Private scan evidence; never serialized to history.
 	confirmedMissing        bool                  // True only for a fresh trusted 404 saved for the observed binding.
@@ -1691,6 +1697,9 @@ func accountDeactivationConfirmed(code string) bool {
 // the account recovery lease. The caller must keep that lease until this
 // method returns.
 func (s *sub2ImportService) deleteDeletedAccountWithLease(ctx context.Context, lease *store.AccountRecoveryLease, accountID, expectedCredentialAttemptID int64, frozen ...store.Sub2Import) error {
+	if s.vm2.managed(accountID) {
+		return errVM2
+	}
 	if s == nil || !s.configured() || lease == nil || accountID <= 0 {
 		return nil
 	}
@@ -2277,6 +2286,9 @@ func (s *sub2ImportService) ensureTask(ctx context.Context, accountID int64, opt
 }
 
 func (s *sub2ImportService) ensureDeliveryTask(ctx context.Context, accountID int64, allowCreate bool, options ...store.DeliveryOptions) (store.Sub2Import, error) {
+	if s.vm2.managed(accountID) {
+		return store.Sub2Import{}, errVM2
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	account, err := s.store.GetAccountByID(ctx, accountID)
