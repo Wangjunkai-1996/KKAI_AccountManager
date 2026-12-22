@@ -15,7 +15,7 @@ func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.email,f.id,f.error_code,COALESCE(f.stage,''),f.http_status,f.finished_at,COALESCE(length(a.email_code_url_cipher),0)>0
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.email,f.id,f.error_code,COALESCE(f.stage,''),f.http_status,f.finished_at
 		FROM accounts a JOIN login_attempts f ON f.id=(SELECT MAX(id) FROM login_attempts WHERE account_id=a.id)
 		WHERE a.status='failed' AND a.sub2_policy NOT IN ('discarded','official_unavailable')
 		AND f.status='failed' AND f.retryable=0 AND f.started_at>0 AND f.finished_at>=f.started_at
@@ -33,12 +33,11 @@ func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
 		var event LifecycleEvent
 		var attempt, finished int64
 		var stage string
-		var hasMailbox bool
-		if err := rows.Scan(&event.AccountID, &event.Email, &attempt, &event.Code, &stage, &event.HTTPStatus, &finished, &hasMailbox); err != nil {
+		if err := rows.Scan(&event.AccountID, &event.Email, &attempt, &event.Code, &stage, &event.HTTPStatus, &finished); err != nil {
 			rows.Close()
 			return err
 		}
-		if hasMailbox && mailboxVerificationFailure(event.Code, stage) || !isDiscardedLoginFailure(event.Code, stage, event.HTTPStatus) {
+		if !isDiscardedLoginFailure(event.Code, stage, event.HTTPStatus) {
 			continue
 		}
 		event.Source, event.Status = "login_discarded", Sub2PolicyDiscarded
@@ -46,8 +45,6 @@ func (s *Store) convergeDiscardedAttempts(ctx context.Context) error {
 		event.ObservedAt = time.Unix(finished, 0)
 		event.Reason = "登录凭据被拒绝，账号已废弃"
 		switch strings.ToLower(strings.TrimSpace(event.Code)) {
-		case "email_verification_required", "email_verification_needed":
-			event.Reason = "登录要求邮箱验证，账号已废弃"
 		case "phone_number_required":
 			event.Reason = "登录要求添加手机号，账号已废弃"
 		case "phone_verification_required", "phone_verification_needed", "sms_verification_required":

@@ -12,7 +12,7 @@ func TestDiscardedHistory(t *testing.T) {
 		discard, pending   bool
 	}{
 		{"confirmed original binding", "invalid_username_or_password", "", true, true},
-		{"email verification", "email_verification_required", "", true, true},
+		{"email verification", "email_verification_required", "", false, false},
 		{"TOTP rejection", "totp_rejected", "", true, true},
 		{"verification rejection", "verification_code_rejected", "", true, true},
 		{"phone verification", "phone_verification_required", "", true, true},

@@ -73,6 +73,34 @@ func (s *sub2RecoveryService) finishRecheck(check store.AccountRecoveryRecheck, 
 	}
 }
 
+func (s *sub2RecoveryService) advanceSchedulingRechecks(ctx context.Context, statuses map[int64]sub2AccountStatus, generation uint64) error {
+	dest := s.sub2.destinationKey
+	checks, err := s.store.SchedulingRechecks(ctx, dest)
+	if err != nil {
+		return err
+	}
+	for id, check := range checks {
+		st := statuses[id]
+		if !st.Imported || st.Stale || st.Unknown || st.readyRecheckID != check.TaskID || st.CheckedAt.Sub(check.UpdatedAt) < time.Minute {
+			continue
+		}
+		s.monitorMu.Lock()
+		if s.monitorGeneration != generation || !s.autoRecovery.Load() || s.paused.Load() || s.ctx.Err() != nil {
+			s.monitorMu.Unlock()
+			return nil
+		}
+		moved, err := s.store.AdvanceSchedulingRecheck(ctx, dest, check, st.Sub2AccountID, st.CheckedAt)
+		s.monitorMu.Unlock()
+		if err != nil {
+			return err
+		}
+		if moved {
+			s.notify()
+		}
+	}
+	return nil
+}
+
 func (s *sub2RecoveryService) recheckFailure(check store.AccountRecoveryRecheck, err error) {
 	failure := classifyRecoveryError(err)
 	var localRead *recoveryStorageReadError
@@ -135,6 +163,13 @@ func (s *sub2RecoveryService) processRecheck(check store.AccountRecoveryRecheck)
 			return &recoveryOperationError{Code: "inspection_scope_paused"}
 		}
 		return nil
+	}
+	if check.LastError == store.SchedulingRecheckMessage {
+		// The limit can return between monitor observation and worker claim.
+		if err := verifySub2Scheduling(beforeProbe, true); err != nil {
+			s.recheckFailure(check, err)
+			return
+		}
 	}
 	err = s.verifySub2AccountProbe(ctx, task.Sub2AccountID)
 	// The probe preserves concurrent failures. Re-read ownership and runtime

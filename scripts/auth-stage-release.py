@@ -279,6 +279,7 @@ def isolate_candidate_work(db, now):
     db.execute("""INSERT INTO recovery_settings(id,enabled) VALUES(1,0)
                   ON CONFLICT(id) DO UPDATE SET enabled=0""")
     stop_candidate_plan_confirmations(db, now)
+    stop("plus_activation_settings", "enabled=0", "enabled<>0")
     stop("login_attempts", "status='interrupted',finished_at=?", "status='running'", (now // 1000,))
     stop("accounts", "status='interrupted',updated_at=?", "status='running'", (now // 1000,))
     for table, states in (

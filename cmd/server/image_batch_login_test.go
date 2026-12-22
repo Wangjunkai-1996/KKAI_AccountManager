@@ -524,6 +524,30 @@ func TestImageBatchLoginHTTPBoundary(t *testing.T) {
 	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL+"/query", imageTestQuery(imageTestKey)), 503)
 }
 
+func TestImageBatchLoginSupplier(t *testing.T) {
+	_, h, logins := newBatchLoginFixture(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("supplier metadata must only use local storage")
+	}))
+	withSupplier := func(body, value string) string {
+		return strings.TrimSuffix(body, "}") + `,"supplier":` + value + "}"
+	}
+	for _, invalid := range []string{`null`, `123`, fmt.Sprintf("%q", strings.Repeat("供", 65)), `"样例\t供应商"`} {
+		checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, withSupplier(imageTestBody, invalid)), 400)
+	}
+	request := withSupplier(imageTestBody, `"  样例供应商  "`)
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, request), 202)
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, withSupplier(imageTestBody, `"样例供应商"`)), 200)
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, imageTestBody), 409)
+	second := strings.Replace(imageTestBody, imageTestKey, imageTestKey2, 1)
+	checkBatchResponse(t, h.call(http.MethodPost, imageBatchURL, withSupplier(second, `"另一供应商"`)), 200)
+	firstReceipt := batchQueryReceipt(t, h, imageTestKey)
+	secondReceipt := batchQueryReceipt(t, h, imageTestKey2)
+	if firstReceipt.Supplier != "样例供应商" || secondReceipt.Supplier != "另一供应商" ||
+		firstReceipt.OperationID != secondReceipt.OperationID || logins.Load() != 0 {
+		t.Fatalf("supplier labels should be stored per receipt: first=%q second=%q", firstReceipt.Supplier, secondReceipt.Supplier)
+	}
+}
+
 func TestImageDirectValidationOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name string

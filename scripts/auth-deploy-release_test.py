@@ -367,3 +367,29 @@ with tempfile.TemporaryDirectory() as directory:
         else:
             raise AssertionError("unsafe legacy rollback evidence accepted")
 print("PASS: rollback proof binds the actual legacy binary, frozen writes and explicit re-upgrade")
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "activation.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE plus_activation_settings(enabled INTEGER)")
+        assert deploy.counts(path)["plus_activation_enabled"] is None
+        db.executescript("""
+            CREATE TABLE plus_activation_targets(lease_until_ms INTEGER);
+            CREATE TABLE plus_activation_cycles(intent_ms INTEGER);
+            CREATE TABLE plus_activation_events(id INTEGER);
+            INSERT INTO plus_activation_settings VALUES(1);
+            INSERT INTO plus_activation_targets VALUES(1),((unixepoch('now')+60)*1000);
+            INSERT INTO plus_activation_cycles VALUES(1);
+        """)
+        for key in ("plus_activation_enabled", "plus_activation_inflight"):
+            assert deploy.counts(path)[key] == 1
+            try:
+                deploy.assert_idle({key: 1})
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(key)
+        db.executescript("UPDATE plus_activation_settings SET enabled=0; UPDATE plus_activation_targets SET lease_until_ms=0;")
+        report = deploy.counts(path)
+        assert report["plus_activation_enabled"] == report["plus_activation_inflight"] == 0
+print("PASS: activation must be disabled and drained, pending intents are retained")

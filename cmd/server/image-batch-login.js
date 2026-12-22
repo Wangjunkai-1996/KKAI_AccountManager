@@ -5,6 +5,7 @@
     const input = $('accountsInput'), startButton = $('startBtn'), stopButton = $('stopBtn');
     const retryButton = $('retryFailedBtn'), exportButton = $('exportBtn'), notice = $('imageBatchNotice');
     const image = $('loginTargetImage'), codex = $('loginTargetCodex');
+    const supplier = $('imageBatchSupplier');
     const host = window.imageBatchHost;
     if (!host || !image) return;
 
@@ -72,7 +73,7 @@
     }
 
     function persist() {
-        const saved = rows.filter(row => row.key && row.track).map(row => ({request_key: row.key, line: row.line,
+        const saved = rows.filter(row => row.key && row.track).map(row => ({request_key: row.key, line: row.line, supplier: row.supplier || undefined,
             account_id: row.receipt?.account_id || row.accountID || null, operation_id: row.receipt?.operation_id || row.operationID || null,
             expected_operation_id: row.expected?.expected_operation_id || null, expected_revision: row.expected?.expected_revision ?? null}));
         try {
@@ -90,6 +91,7 @@
                 if (!requestPattern.test(value?.request_key) || !uint(value.line) || !value.line || seen.has(value.request_key)) continue;
                 seen.add(value.request_key);
                 rows.push({line: value.line, key: value.request_key, track: true, state: 'uncertain',
+                    supplier: typeof value.supplier === 'string' ? value.supplier : '',
                     accountID: uint(value.account_id) ? value.account_id : null, operationID: operationID(value.operation_id),
                     expected: operationID(value.expected_operation_id) && uint(value.expected_revision) ?
                         {expected_operation_id: value.expected_operation_id, expected_revision: value.expected_revision} : null});
@@ -107,6 +109,7 @@
             accountID && raw.account_id !== accountID || !operationID(raw.operation_id) ||
             savedOperationID && raw.operation_id !== savedOperationID) return null;
         const receipt = {request_key: key, account_id: raw.account_id, email: safeEmail(raw.email), operation_id: raw.operation_id,
+            supplier: typeof raw.supplier === 'string' ? raw.supplier : '',
             disposition: known(raw.disposition, dispositions), enrollment_source: raw.enrollment_source === 'direct_image' ? 'direct_image' : raw.enrollment_source === 'auth_free' ? 'auth_free' : null,
             task_state: taskStates.has(raw.task_state) ? raw.task_state : null, task_phase: known(raw.task_phase, phases),
             task_reason: raw.task_reason ? reason(raw.task_reason) : null, operation_outcome: known(raw.operation_outcome, outcomes),
@@ -569,6 +572,9 @@
         setText($('imageBatchDetailFreshness'), freshness + (freshness && row.asOf ? ' · 上次快照 ' + dateText(row.asOf) + '（北京时间）' : ''));
         setTone($('imageBatchLoginResult'), view.result, view.resultTone);
         setTone($('imageBatchPoolState'), view.pool, view.poolTone);
+        const supplierName = r?.supplier || row.supplier || '';
+        $('imageBatchSupplierResult').hidden = !supplierName;
+        setText($('imageBatchSupplierName'), supplierName);
         const allowed = rowActions(row);
         for (const [name, action] of actions) {
             action.hidden = !allowed[name];
@@ -626,6 +632,7 @@
         setTone($('imageBatchStatus'), activeStatus, busy || live ? 'live' : 'neutral');
         setText($('imageBatchUpdated'), lastAsOf ? '快照 ' + shortDate(lastAsOf, new Date().toISOString()) + ' · 北京时间' : '');
         setText($('imageBatchInputSummary'), inputSummary || '批量输入与登录目标');
+        supplier.disabled = busy;
         setText(startButton, busy ? '正在登记…' : '开始生图登录');
         setText(stopButton, '停止继续提交');
         stopButton.title = '停止提交本批剩余请求，已受理的任务继续处理';
@@ -673,7 +680,8 @@
         render();
         try {
             const response = await post(endpoint, {request_key: row.key, email: row.email,
-                password: row.password, totp_secret: row.totp, email_code_url: row.email_code_url, ...row.expected}, controller.signal);
+                password: row.password, totp_secret: row.totp, email_code_url: row.email_code_url, supplier: row.supplier || undefined,
+                ...row.expected}, controller.signal);
             if ([401, 403].includes(response.status)) {
                 row.state = 'uncertain';
                 pauseSession(response.status);
@@ -887,6 +895,14 @@
 
     function start() {
         if (busy || sessionStopped || host.busy() || rows.some(row => row.state === 'uncertain')) return;
+        const supplierName = supplier.value.trim();
+        if (supplierName.length > 64 || /\p{Cc}/u.test(supplierName)) {
+            imageNotice = '请输入 64 字以内的供应商名称，去掉控制字符后再提交。';
+            intake.open = true;
+            supplier.focus();
+            render();
+            return;
+        }
         const report = host.analyze();
         if (!report.accounts.length || report.errors.length || report.duplicates.length) {
             imageNotice = '请检查输入中的空行、格式错误或重复邮箱后再开始。';
@@ -901,7 +917,7 @@
         filter = 'all';
         search.value = '';
         inputSummary = '批量输入 · ' + report.accounts.length + ' 行通过校验';
-        rows = report.accounts.map(account => ({line: account.lineNumber, email: account.email.toLowerCase(), state: 'pending'}));
+        rows = report.accounts.map(account => ({line: account.lineNumber, email: account.email.toLowerCase(), state: 'pending', supplier: supplierName}));
         const queue = rows.map((row, index) => ({row, kind: 'submit', credentials: credentialsFor(row, [report.accounts[index]])}));
         intake.open = false;
         return run(queue);
@@ -949,6 +965,7 @@
         const items = rows.map(row => {
             const r = row.receipt || {}, current = row.current || r;
             return {line: row.line, request_key: row.key || null, account_id: r.account_id || row.accountID || null, email: r.email || row.email || null,
+                supplier: r.supplier || row.supplier || null,
                 operation_id: r.operation_id || null, disposition: r.disposition || null, operation_outcome: r.operation_outcome || null,
                 relation: r.relation || null, operation_reason: r.operation_reason || null, task_reason: r.task_reason || null,
                 operation_observed_at: r.operation_observed_at || null, binding_operation_id: current.binding_operation_id || null,
@@ -970,6 +987,7 @@
             $(id).classList.toggle('image-target-hidden', imageMode);
         }
         $('imageBatchHint').hidden = !imageMode;
+        $('imageBatchSupplierGroup').hidden = !imageMode;
         workspace.hidden = !imageMode;
         if (imageMode === modeActive) return;
         const focusWasTarget = document.activeElement === (imageMode ? image : codex);

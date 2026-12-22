@@ -111,7 +111,7 @@ func manualLoginRetryAllowed(code string) bool {
 		return true
 	}
 	switch code {
-	case "auth_page_timeout_exhausted", "auth_page_timeout", "timeout", "network_error", "challenge", "login_failed", "interrupted", "process_interrupted", "rate_limited", "upstream_error", "browser_runtime_permission":
+	case login.EmailCodeWaitTimeout, "auth_page_timeout_exhausted", "auth_page_timeout", "timeout", "network_error", "challenge", "login_failed", "interrupted", "process_interrupted", "rate_limited", "upstream_error", "browser_runtime_permission":
 		return true
 	}
 	return false
@@ -129,7 +129,7 @@ func (s *sub2RecoveryService) successfulLoginSupersedesFailure(ctx context.Conte
 			return false, nil
 		}
 	case store.RecoveryLoggingIn:
-		if !login.IsDeterministicFailure(login.LoginErrorInfo{Code: task.ErrorCode}) && task.ErrorCode != "auth_page_timeout_exhausted" {
+		if !login.IsDeterministicFailure(login.LoginErrorInfo{Code: task.ErrorCode}) && task.ErrorCode != "auth_page_timeout_exhausted" && task.ErrorCode != login.EmailCodeWaitTimeout {
 			return false, nil
 		}
 	case store.RecoveryLoginSucceeded, store.RecoveryRefreshingCredentials:

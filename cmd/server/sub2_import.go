@@ -584,6 +584,7 @@ type sub2ListResponse struct {
 // current remote account state. A failed lookup is marked stale/unknown so a
 // transient management API failure cannot be mistaken for a deleted account.
 type sub2AccountStatus struct {
+	readyRecheckID          int64                 // Private evidence from a fresh, identity-checked scan only.
 	tempCandidate           *tempCleanupCandidate // Private scan evidence; never serialized to history.
 	confirmedMissing        bool                  // True only for a fresh trusted 404 saved for the observed binding.
 	bindingChanged          bool
@@ -1133,6 +1134,11 @@ func (s *sub2ImportService) readSub2AccountStatus(ctx context.Context, id int64,
 	status.TempUnschedulableReason, _ = detail["temp_unschedulable_reason"].(string)
 	status.ExpiresAt = detail["expires_at"]
 	status.Quota = sub2QuotaSnapshot(detail)
+	if expected != nil && len(accounts) == 1 && !sub2StatusCacheEnabled(ctx) && verifySub2Scheduling(detail, true) == nil {
+		extra, _ := detail["extra"].(map[string]any)
+		marker, _ := extra["kkai_auth_recovery"].(map[string]any)
+		status.readyRecheckID, _ = sub2AccountID(marker["task_id"])
+	}
 	if value, ok := detail["schedulable"].(bool); ok {
 		status.Schedulable = &value
 		effective := value
@@ -1599,6 +1605,18 @@ func (s *sub2ImportService) apiJSONStatus(ctx context.Context, method, path stri
 		return response.StatusCode, &recoveryOperationError{Code: "protocol_error", HTTPStatus: response.StatusCode}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		// Sub2 passes through an individual account's upstream 401/403. Only
+		// the quota endpoint identifies it with this exact error envelope.
+		if _, quota := out.(*activationQuota); quota && method == http.MethodGet &&
+			(response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
+			var failure struct {
+				Code   int    `json:"code"`
+				Reason string `json:"reason"`
+			}
+			if json.Unmarshal(body, &failure) == nil && failure.Code == response.StatusCode && failure.Reason == "OPENAI_QUOTA_UPSTREAM_ERROR" {
+				return response.StatusCode, &recoveryOperationError{Code: "credential_invalid", HTTPStatus: response.StatusCode}
+			}
+		}
 		return response.StatusCode, recoveryHTTPError(response.StatusCode, recoveryRetryAfter(response.Header.Get("Retry-After")))
 	}
 	var envelope struct {

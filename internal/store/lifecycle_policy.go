@@ -104,8 +104,7 @@ func isDiscardedLoginCode(code string) bool {
 	return false
 }
 
-// A mailbox challenge or rejected mailbox code can be retried with a saved
-// code endpoint. It must not authorize irreversible retirement in that case.
+// A mailbox challenge or rejected mailbox code identifies a verification step.
 func mailboxVerificationFailure(code, stage string) bool {
 	if strings.ToLower(strings.TrimSpace(stage)) != "email" {
 		return false
@@ -125,13 +124,13 @@ func isDiscardedLoginFailure(code, stage string, httpStatus int) bool {
 	stage = strings.ToLower(strings.TrimSpace(stage))
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "email_verification_required", "email_verification_needed":
-		return stage == "email"
+		return false
 	case "phone_number_required", "phone_verification_required", "phone_verification_needed", "sms_verification_required":
 		return stage == "phone"
 	case "totp_rejected", "invalid_totp", "incorrect_totp":
 		return stage == "mfa"
 	case "verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
-		return stage == "mfa" || stage == "email" || stage == "phone"
+		return stage == "mfa" || stage == "phone"
 	case "credentials_rejected", "invalid_credentials", "incorrect_credentials", "invalid_username_or_password":
 		return stage == "password" || stage == "email"
 	default:

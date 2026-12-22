@@ -10,6 +10,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -36,6 +38,7 @@ type ImageLoginRequest struct {
 	Password             string
 	TOTPSecret           string
 	EmailCodeURL         string
+	Supplier             string
 	ExpectedOperationID  *string
 	ExpectedRevision     *int64
 	AdmissionUnavailable bool `json:"-"`
@@ -53,6 +56,7 @@ type ImageLoginReceipt struct {
 	RequestKey              string              `json:"request_key"`
 	AccountID               int64               `json:"account_id"`
 	Email                   *string             `json:"email"`
+	Supplier                string              `json:"supplier,omitempty"`
 	OperationID             string              `json:"operation_id"`
 	Disposition             string              `json:"disposition"`
 	EnrollmentSource        string              `json:"enrollment_source"`
@@ -109,9 +113,11 @@ func migrateImageBatchLogin(tx *sql.Tx) error {
 	for _, column := range []struct{ table, name, definition string }{
 		{"accounts", "login_credentials_revision", "INTEGER NOT NULL DEFAULT 0 CHECK(login_credentials_revision>=0)"},
 		{"image_bindings", "enrollment_source", "TEXT NOT NULL DEFAULT 'auth_free' CHECK(enrollment_source IN ('auth_free','direct_image'))"},
+		{"image_bindings", "supplier", "TEXT NOT NULL DEFAULT ''"},
 		{"image_tasks", "enrollment_source", "TEXT NOT NULL DEFAULT 'auth_free' CHECK(enrollment_source IN ('auth_free','direct_image'))"},
 		{"image_tasks", "input_credential_revision", "INTEGER NOT NULL DEFAULT 0 CHECK(input_credential_revision>=0)"},
 		{"image_tasks", "breaker_trial", "INTEGER NOT NULL DEFAULT 0 CHECK(breaker_trial IN (0,1))"},
+		{"image_tasks", "login_supplier", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var present bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)", column.table, column.name).Scan(&present); err != nil {
@@ -206,6 +212,9 @@ func (s *Store) saveLoginCredentialsTx(ctx context.Context, tx *sql.Tx, credenti
 	if a.ID != 0 {
 		if err = (Account{Status: a.Status, Sub2Policy: a.Policy}).terminalError(); err != nil {
 			return err
+		}
+		if credentials.ManualEmailCode && credentials.EmailCodeURL == "" {
+			credentials.EmailCodeURL = a.EmailCodeURL
 		}
 		if a.Password == credentials.Password && a.TOTPSecret == credentials.TOTPSecret && a.EmailCodeURL == credentials.EmailCodeURL && a.Proxy == credentials.Proxy {
 			return nil
@@ -406,7 +415,7 @@ func retryImageLogin(cfg imageConfig, a imageSource, b imageBinding, op imageLog
 }
 
 func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, op imageLoginOperation, key, disposition string, now time.Time, opts ImageLoginQueryOptions) (ImageLoginReceipt, error) {
-	out := ImageLoginReceipt{RequestKey: key, AccountID: b.AccountID, OperationID: op.OperationID, EnrollmentSource: op.Source,
+	out := ImageLoginReceipt{RequestKey: key, AccountID: b.AccountID, OperationID: op.OperationID, EnrollmentSource: op.Source, Supplier: b.Supplier,
 		Disposition: disposition, ManagedRevision: op.ManagedRevision, TaskState: op.State, OperationOutcome: "unknown",
 		ControlRevision: b.ControlRevision, BindingManagedRevision: b.ManagedRevision, Relation: "current",
 		RequiredAction: "none", ImageActions: imageActions(cfg, a, b, false, current.operatorRemoval),
@@ -507,7 +516,9 @@ func imageLoginReceipt(cfg imageConfig, a imageSource, b imageBinding, current, 
 
 func (s *Store) SubmitImageLoginRequest(ctx context.Context, req ImageLoginRequest) (ImageLoginReceipt, bool, error) {
 	req.Email = normalizeEmail(req.Email)
+	req.Supplier = strings.TrimSpace(req.Supplier)
 	if !ValidImageLoginRequestKey(req.RequestKey) || req.Email == "" || len(req.Password) < 8 || len(req.Password) > 4096 ||
+		utf8.RuneCountInString(req.Supplier) > 64 || strings.IndexFunc(req.Supplier, unicode.IsControl) >= 0 ||
 		(req.ExpectedOperationID == nil) != (req.ExpectedRevision == nil) ||
 		req.ExpectedRevision != nil && (*req.ExpectedRevision < 0 || !imageOperationID.MatchString(*req.ExpectedOperationID)) {
 		return ImageLoginReceipt{}, false, ErrImageInvalid
@@ -539,15 +550,15 @@ func (s *Store) submitImageLoginRequest(ctx context.Context, req ImageLoginReque
 	}
 	now := time.Now().UTC()
 	hash := s.imageLoginRequestHash(cfg, req)
-	var saved, disposition string
+	var saved, disposition, supplier string
 	var accountID, taskID int64
-	err = tx.QueryRowContext(ctx, `SELECT r.request_hash,r.reason,r.effective_task_id,b.auth_account_id FROM image_tasks r
- JOIN image_bindings b ON b.id=r.binding_id WHERE r.request_key=?`, req.RequestKey).Scan(&saved, &disposition, &taskID, &accountID)
+	err = tx.QueryRowContext(ctx, `SELECT r.request_hash,r.reason,r.login_supplier,r.effective_task_id,b.auth_account_id FROM image_tasks r
+ JOIN image_bindings b ON b.id=r.binding_id WHERE r.request_key=?`, req.RequestKey).Scan(&saved, &disposition, &supplier, &taskID, &accountID)
 	replayed := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return out, false, false, err
 	}
-	if replayed && !hmac.Equal([]byte(saved), []byte(hash)) {
+	if replayed && (!hmac.Equal([]byte(saved), []byte(hash)) || supplier != req.Supplier) {
 		return out, false, false, ErrImageRequestConflict
 	}
 	if !replayed {
@@ -578,6 +589,9 @@ func (s *Store) submitImageLoginRequest(ctx context.Context, req ImageLoginReque
 			return out, true, false, ErrImageUnavailable
 		}
 		out, err = imageLoginReceipt(cfg, a, b, current, op, req.RequestKey, disposition, now, ImageLoginQueryOptions{})
+		if supplier != "" {
+			out.Supplier = supplier
+		}
 		return out, true, false, err
 	}
 	if current.ID != 0 {
@@ -690,12 +704,21 @@ func (s *Store) submitImageLoginRequest(ctx context.Context, req ImageLoginReque
 		}
 		disposition = "accepted"
 	}
+	if b.Supplier == "" && req.Supplier != "" {
+		if _, err = tx.ExecContext(ctx, `UPDATE image_bindings SET supplier=? WHERE id=? AND supplier=''`, req.Supplier, b.ID); err != nil {
+			return out, false, false, err
+		}
+		b.Supplier = req.Supplier
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO image_tasks(binding_id,request_key,request_hash,effective_task_id,
- reason,enrollment_source,state,created_at,updated_at) VALUES(?,?,?,?,?,?,'receipt',?,?)`,
-		b.ID, req.RequestKey, hash, taskID, disposition, current.Source, now.UnixMilli(), now.UnixMilli()); err != nil {
+ reason,enrollment_source,login_supplier,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'receipt',?,?)`,
+		b.ID, req.RequestKey, hash, taskID, disposition, current.Source, req.Supplier, now.UnixMilli(), now.UnixMilli()); err != nil {
 		return out, false, false, err
 	}
 	out, err = imageLoginReceipt(cfg, a, b, current, current, req.RequestKey, disposition, now, ImageLoginQueryOptions{})
+	if req.Supplier != "" {
+		out.Supplier = req.Supplier
+	}
 	if err != nil {
 		return out, false, false, err
 	}
@@ -736,7 +759,7 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string, opti
 	}
 	query.AsOf = time.Now().UTC()
 	args = append(args, cfg.Source, cfg.Target)
-	rows, err := tx.QueryContext(ctx, imagePlanPrefix+`SELECT r.request_key,r.reason,
+	rows, err := tx.QueryContext(ctx, imagePlanPrefix+`SELECT r.request_key,r.reason,r.login_supplier,
  `+qualifiedImageColumns("b", imageBindingColumns)+`,`+qualifiedImageColumns("t", imageLoginOperationColumns)+","+imageLoginRemovalResultSQL+`,
  COALESCE(current.id,0),COALESCE(current.operation_id,''),COALESCE(current.phase,''),current.login_progress_json,
  COALESCE(current.source_auth_version,0),COALESCE(current.input_credential_revision,0),COALESCE(current.sent,0),
@@ -753,11 +776,11 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string, opti
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var key, disposition, raw string
+		var key, disposition, supplier, raw string
 		var a imageSource
 		var b imageBinding
 		var op, current imageLoginOperation
-		fields := append([]any{&key, &disposition}, b.scanValues(&raw)...)
+		fields := append([]any{&key, &disposition, &supplier}, b.scanValues(&raw)...)
 		fields = append(fields, op.scanValues()...)
 		fields = append(fields, &current.ID, &current.OperationID, &current.Phase, &current.Progress, &current.SourceVersion,
 			&current.InputRevision, &current.Sent, &current.Result, &current.State, &current.Reason, &a.Email, &a.Status, &a.Policy, &a.Plan, &a.HasLogin)
@@ -770,6 +793,9 @@ func (s *Store) QueryImageLoginRequests(ctx context.Context, keys []string, opti
 		out, err := imageLoginReceipt(cfg, a, b, current, op, key, disposition, query.AsOf, opts)
 		if err != nil {
 			return query, err
+		}
+		if supplier != "" {
+			out.Supplier = supplier
 		}
 		query.Items[index[key]] = ImageLoginQueryItem{RequestKey: key, Found: true, Receipt: &out}
 	}

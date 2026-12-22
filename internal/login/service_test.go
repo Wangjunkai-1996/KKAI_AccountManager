@@ -613,7 +613,7 @@ func TestWaitOAuthCallbackBrowser(t *testing.T) {
 		}
 		validation := observeMailboxValidation(page, codexOAuth, "fixture")
 		before := mailboxSubmissions.Load()
-		mailbox := mailboxChallenge{endpoint: "http://unused.invalid", waitUntil: time.Now().Add(-time.Second)}
+		mailbox := mailboxChallenge{}
 		ctx := WithManualEmailCode(context.Background(), func(context.Context) (string, error) {
 			return "012345", nil
 		})

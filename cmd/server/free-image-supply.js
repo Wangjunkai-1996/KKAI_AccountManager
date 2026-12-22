@@ -616,6 +616,7 @@
             if (supply.enrollment_source === 'direct_image') {
                 children.push(detail('生图直登' + ((row.source_version ?? row.credential_version) === 0 ? ' · 尚未进行 Codex 登录' : '')));
             } else if (supply.enrollment_source === 'auth_free') children.push(detail('普通 Free 供应'));
+            if (supply.supplier) children.push(detail('供应商 · ' + supply.supplier));
             const balance = validNumber(supply.quota_remaining) ? String(supply.quota_remaining) : '未知';
             const cooldown = supply.dispatch_block_reason === 'image_poll_cooldown';
             const quotaLabel = stale ? '额度上次记录' : cooldown && supply.quota_remaining > 0 ? '最近核验余额'

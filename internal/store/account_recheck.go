@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// Legacy tasks belong to a destination only through one unambiguous import.
+const latestRecheckDestination = ` AND (latest.destination_key=? OR (latest.destination_key='' AND (SELECT COUNT(DISTINCT legacy_dest.destination_key) FROM sub2_imports legacy_dest WHERE legacy_dest.account_id=latest.account_id AND legacy_dest.sub2_account_id=latest.sub2_account_id AND legacy_dest.state='imported')=1 AND EXISTS (SELECT 1 FROM sub2_imports i WHERE i.destination_key=? AND i.account_id=latest.account_id AND i.sub2_account_id=latest.sub2_account_id AND i.state='imported')))`
+
 const accountRecoveryFirstRecheckDelay = 30 * time.Second
 
 // AccountRecoveryRecheck tracks the two follow-up probes without changing the
@@ -75,22 +78,33 @@ func scanAccountRecoveryRecheck(row scanner) (AccountRecoveryRecheck, error) {
 }
 
 func (s *Store) ListAccountRecoveryRechecks(ctx context.Context) (map[int64]AccountRecoveryRecheck, error) {
-	return s.listAccountRecoveryRechecks(ctx)
+	return s.listAccountRecoveryRechecks(ctx, "", "")
 }
 
 func (s *Store) ListAccountRecoveryRechecksForDestination(ctx context.Context, destination string) (map[int64]AccountRecoveryRecheck, error) {
-	return s.listAccountRecoveryRechecks(ctx, destination)
+	return s.listAccountRecoveryRechecks(ctx, destination, "")
 }
 
-func (s *Store) listAccountRecoveryRechecks(ctx context.Context, destinations ...string) (map[int64]AccountRecoveryRecheck, error) {
+// SchedulingRecheckMessage is the persisted discriminator for scheduling
+// holds, including existing rows predating early wakeups.
+const SchedulingRecheckMessage = "凭据探测通过，等待临时限制、额度或过载恢复"
+
+func (s *Store) SchedulingRechecks(ctx context.Context, destination string) (map[int64]AccountRecoveryRecheck, error) {
+	return s.listAccountRecoveryRechecks(ctx, destination, SchedulingRecheckMessage)
+}
+
+func (s *Store) listAccountRecoveryRechecks(ctx context.Context, destination, reason string) (map[int64]AccountRecoveryRecheck, error) {
 	query := accountRecheckSelect + ` WHERE t.id=(SELECT MAX(latest.id) FROM account_recovery_tasks latest WHERE latest.account_id=t.account_id`
 	args := make([]any, 0, 2)
-	if len(destinations) > 0 && strings.TrimSpace(destinations[0]) != "" {
-		destination := strings.TrimSpace(destinations[0])
-		query += ` AND (latest.destination_key=? OR (latest.destination_key='' AND (SELECT COUNT(DISTINCT legacy_dest.destination_key) FROM sub2_imports legacy_dest WHERE legacy_dest.account_id=latest.account_id AND legacy_dest.sub2_account_id=latest.sub2_account_id AND legacy_dest.state='imported')=1 AND EXISTS (SELECT 1 FROM sub2_imports i WHERE i.destination_key=? AND i.account_id=latest.account_id AND i.sub2_account_id=latest.sub2_account_id AND i.state='imported')))`
+	if destination = strings.TrimSpace(destination); destination != "" {
+		query += latestRecheckDestination
 		args = append(args, destination, destination)
 	}
 	query += `)`
+	if reason != "" {
+		query += ` AND r.state='pending' AND r.retry_count>0 AND r.last_error=? AND r.next_check_at>?`
+		args = append(args, reason, time.Now().UnixMilli())
+	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -105,6 +119,27 @@ func (s *Store) listAccountRecoveryRechecks(ctx context.Context, destinations ..
 		out[item.AccountID] = item
 	}
 	return out, rows.Err()
+}
+
+// AdvanceSchedulingRecheck only changes the due time. The normal worker
+// still claims the exact task and validates ownership and credentials.
+func (s *Store) AdvanceSchedulingRecheck(ctx context.Context, dest string, check AccountRecoveryRecheck, remoteID int64, observed time.Time) (bool, error) {
+	if dest == "" || remoteID <= 0 || check.TaskID <= 0 || check.LastError != SchedulingRecheckMessage || check.NextCheckAt == nil {
+		return false, nil
+	}
+	now := time.Now().UnixMilli()
+	res, err := s.db.ExecContext(ctx, `UPDATE account_recovery_rechecks SET next_check_at=?,updated_at=?
+ WHERE task_id=? AND state='pending' AND retry_count>0 AND last_error=? AND manual_action=''
+ AND next_check_at=? AND next_check_at>? AND updated_at=? AND updated_at<?
+ AND EXISTS(SELECT 1 FROM account_recovery_tasks t WHERE t.id=task_id
+   AND t.account_id=? AND t.sub2_account_id=? AND t.state='completed' AND t.original_schedulable=1
+   AND t.id=(SELECT MAX(latest.id) FROM account_recovery_tasks latest WHERE latest.account_id=t.account_id`+latestRecheckDestination+`))`,
+		now, now, check.TaskID, check.LastError, check.NextCheckAt.UnixMilli(), now, check.UpdatedAt.UnixMilli(), observed.UnixMilli(), check.AccountID, remoteID, dest, dest)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // RetryAccountRecoveryRecheck is called after account/configuration details
@@ -180,7 +215,7 @@ func (s *Store) claimAccountRecoveryRecheck(ctx context.Context, now time.Time, 
 	args := []any{now.UnixMilli()}
 	if len(destinations) > 0 && strings.TrimSpace(destinations[0]) != "" {
 		destination := strings.TrimSpace(destinations[0])
-		query += ` AND (latest.destination_key=? OR (latest.destination_key='' AND (SELECT COUNT(DISTINCT legacy_dest.destination_key) FROM sub2_imports legacy_dest WHERE legacy_dest.account_id=latest.account_id AND legacy_dest.sub2_account_id=latest.sub2_account_id AND legacy_dest.state='imported')=1 AND EXISTS (SELECT 1 FROM sub2_imports i WHERE i.destination_key=? AND i.account_id=latest.account_id AND i.sub2_account_id=latest.sub2_account_id AND i.state='imported')))`
+		query += latestRecheckDestination
 		args = append(args, destination, destination)
 	}
 	query += `) ORDER BY r.next_check_at LIMIT 1`

@@ -1230,6 +1230,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.deepEqual(requests.filter(item => item.url === '/api/login/stream').slice(loginRequestsBefore).map(item => JSON.parse(item.options.body).proxy), ['', ''], 'login batches leave route selection to Sub2');
     await window.retryAccount(0);
     assert.equal(JSON.parse(requests.filter(item => item.url === '/api/login/stream').at(-1).options.body).auto_deliver, true, 'login retries retain the original delivery choice');
+    assert.equal(JSON.parse(requests.filter(item => item.url === '/api/login/stream').at(-1).options.body).manual_email_code, true, 'a single retry without a mailbox URL allows manual entry');
     assert.deepEqual(JSON.parse(requests.filter(item => item.url === '/api/login/stream').at(-1).options.body).delivery_options, importSettings.defaults, 'retries retain original options after defaults change');
     assert.equal(run('accounts[0].status'), 'success');
     assert.equal(run('accounts[0].historyID'), '9001', 'the persisted account ID is read from SSE result.data');
@@ -1247,12 +1248,13 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     emailForm.elements = { namedItem: () => codeInput };
     emailForm.querySelector = selector => selector === 'button' ? codeButton : codeFeedback;
     emailForm.reset = () => { codeInput.value = ''; };
-    context.manualAccount = { id: 90, status: 'processing', email: 'manual@example.test', email_code_url: 'https://api.icmail.pro/api/free/v4/getcode?id=fixture' };
+    context.manualAccount = { id: 90, status: 'processing', email: 'manual@example.test', email_code_url: '', manualEmailCodeOnly: true };
     const beforeManualFetch = context.fetch;
     let manualStream;
     context.fetch = async (url, options) => {
         if (url === '/api/login/stream') {
             assert.equal(JSON.parse(options.body).manual_email_code, true);
+            assert.equal(JSON.parse(options.body).email_code_url, '');
             return { ok: true, headers: new Map([['content-type', 'text/event-stream']]), body: new ReadableStream({
                 start(controller) {
                     manualStream = controller;
@@ -1270,6 +1272,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await flush();
     run('updateStatusRow(manualAccount, statusState)');
     assert.equal(emailForm.hidden, false, 'the live challenge reveals the row input');
+    assert.equal(statusState.message.textContent, '请填入本次登录收到的邮箱验证码');
     codeInput.value = '012345';
     await run('submitManualEmailCode(manualAccount, statusState.emailCode)');
     run('updateStatusRow(manualAccount, statusState)');

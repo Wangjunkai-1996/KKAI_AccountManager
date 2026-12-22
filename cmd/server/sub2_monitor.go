@@ -166,6 +166,13 @@ func (s *sub2RecoveryService) monitor() {
 		}
 		if !s.paused.Load() {
 			if s.configured() {
+				if err := s.store.SyncPlusActivation(s.ctx, s.sub2.destinationKey, s.activationTime()); err != nil {
+					if s.ctx.Err() == nil {
+						s.activationBlocked.Store(true)
+					}
+				} else {
+					s.wakePlusActivation()
+				}
 				_ = s.observeInspection(s.ctx) // Remote and local persistence budgets are independent of the recovery switch.
 				s.notify()
 			}
@@ -272,6 +279,10 @@ func (s *sub2RecoveryService) scanSub2Accounts() {
 	discoveryIncomplete = errors.Is(err, errMonitorDiscoveryIncomplete)
 	if err != nil && !discoveryIncomplete {
 		lastError = "Sub2 状态同步失败，下次扫描重试"
+		return
+	}
+	if err := s.advanceSchedulingRechecks(ctx, statuses, generation); err != nil {
+		lastError = "更新调度限制解除后的复检时间失败"
 		return
 	}
 	result.TempCleanupQueued, result.TempCleanupDeferred = s.enqueueTempCleanups(statuses, generation, scanSeq)
@@ -397,6 +408,11 @@ func (s *sub2RecoveryService) automaticRecoveryAllowed(ctx context.Context, id i
 	if failure, err := s.automationFailure(ctx, id); err != nil || failure != nil {
 		return false, err
 	}
+	return s.recoveryTaskAllowsCheck(ctx, id)
+}
+
+// Shared task exclusions do not imply that automatic recovery is enabled.
+func (s *sub2RecoveryService) recoveryTaskAllowsCheck(ctx context.Context, id int64) (bool, error) {
 	if _, active, err := s.store.GetActiveAccountRecoveryTaskForDestination(ctx, id, s.sub2.destinationKey); err != nil || active {
 		return false, err
 	}

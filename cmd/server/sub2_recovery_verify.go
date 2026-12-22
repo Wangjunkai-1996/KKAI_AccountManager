@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/accountstate"
+	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/login"
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
 )
 
@@ -25,6 +26,7 @@ const (
 // Only fixed codes/messages leave the recovery boundary. Upstream bodies and
 // transport errors can contain credentials and must never be persisted.
 type recoveryOperationError struct {
+	mailboxHint       string
 	Code              string
 	HTTPStatus        int
 	RetryAfterSeconds int
@@ -34,6 +36,9 @@ type recoveryOperationError struct {
 }
 
 func (e *recoveryOperationError) Error() string {
+	if e.Code == login.EmailCodeWaitTimeout {
+		return login.SafeMailboxTimeoutMessage(e.mailboxHint)
+	}
 	if e.Code == "account_discarded" {
 		return "账号已在本地退役，操作已停止"
 	}
@@ -75,7 +80,7 @@ func (e *recoveryOperationError) Error() string {
 		"temp_state_changed":       "探测期间临时禁调度、调度状态或模型映射发生变化，稍后重新核对",
 		"temp_cleanup_unconfirmed": "临时禁调度字段尚未确认清除，稍后重新核对",
 		"scheduling_unknown":       "凭据探测通过，调度条件仍待核对",
-		"scheduling_blocked":       "凭据探测通过，等待临时限制、额度或过载恢复",
+		"scheduling_blocked":       store.SchedulingRecheckMessage,
 		"account_expired":          "Sub2 账号有效期已到期且启用了到期停调，请人工核对",
 		"binding_evidence_missing": "旧任务等待按当前绑定重新核对",
 		"checkpoint_unconfirmed":   "无法确认恢复检查点归属，请人工核对", "account_busy": "账号正在处理其他任务，稍后自动重试",
@@ -347,16 +352,24 @@ func recoveryProbeEventError(payload []byte) *recoveryOperationError {
 // tests clear runtime errors and can hide a concurrent automatic 401 pause.
 // Sub2 resolves the account's own credentials and egress for this probe.
 func (s *sub2RecoveryService) verifySub2AccountProbe(ctx context.Context, accountID int64) error {
+	return s.probeSub2Model(ctx, accountID, store.AccountCheckModel)
+}
+
+func (s *sub2RecoveryService) probeSub2Model(ctx context.Context, accountID int64, model string) error {
 	if s == nil || s.sub2 == nil || s.sub2.client == nil || accountID <= 0 {
 		return &recoveryOperationError{Code: "configuration", RequiresAction: true}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, recoveryProbeTimeout)
 	defer cancel()
-	body := strings.NewReader(`{"model_id":"` + store.AccountCheckModel + `"}`)
+	body := strings.NewReader(`{"model_id":"` + model + `"}`)
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost,
 		s.sub2.baseURL+"/admin/accounts/"+strconv.FormatInt(accountID, 10)+"/probe", body)
 	if err != nil {
 		return &recoveryOperationError{Code: "configuration", RequiresAction: true}
+	}
+	// The activation intent permits only one submission, even after a transport failure.
+	if model == plusActivationModel {
+		req.GetBody = nil
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Content-Type", "application/json")

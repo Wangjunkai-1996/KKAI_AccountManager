@@ -125,6 +125,15 @@ func TestHandleLoginStreamValidationStaysJSON(t *testing.T) {
 	}
 
 	valid := `{"email":"test@example.com","password":"test-password","totp_secret":"JBSWY3DPEHPK3PXP"}`
+	unsupported := httptest.NewRequest(http.MethodPost, "/api/login/stream", strings.NewReader(
+		strings.TrimSuffix(valid, "}")+`,"email_code_url":"https://mailbox.example.test/code"}`))
+	unsupported.Header.Set("Content-Type", "application/json")
+	unsupportedRecorder := httptest.NewRecorder()
+	handleLoginStream(nil)(unsupportedRecorder, unsupported)
+	if unsupportedRecorder.Code != http.StatusBadRequest || !strings.Contains(unsupportedRecorder.Body.String(), "email_code_url_unsupported") ||
+		!strings.Contains(unsupportedRecorder.Body.String(), "手填验证码") {
+		t.Fatalf("unsupported mailbox did not return separate manual-entry guidance: %s", unsupportedRecorder.Body.String())
+	}
 	loginSlots <- struct{}{}
 	busy := httptest.NewRequest(http.MethodPost, "/api/login/stream", strings.NewReader(valid))
 	busy.Header.Set("Content-Type", "application/json")

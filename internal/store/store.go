@@ -47,6 +47,8 @@ type Credentials struct {
 	ExpectedBinding   *HistoryBindingExpectation
 	// SingleAttempt records explicit one-shot intent before the browser starts.
 	SingleAttempt bool
+	// ManualEmailCode allows a one-shot retry of a legacy mailbox retirement.
+	ManualEmailCode bool `json:"-"`
 }
 
 // HistoryBindingExpectation is the target the operator saw before choosing
@@ -271,6 +273,10 @@ func Open(dbPath, keyPath string) (*Store, error) {
 	if err = s.migrateImageSupply(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err = s.migratePlusActivation(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("initialize Plus activation: %w", err)
 	}
 	if err = s.migratePlusCosts(); err != nil {
 		db.Close()
@@ -755,7 +761,8 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 			return Account{}, Attempt{}, ErrAccountNotFound
 		}
 		if err := (Account{Status: existingStatus, Sub2Policy: existingPolicy}).terminalError(); err != nil {
-			if errors.Is(err, ErrAccountDiscarded) && credentials.ExistingAccountID == 0 && credentials.ExpectedBinding == nil && credentials.EmailCodeURL != "" {
+			if errors.Is(err, ErrAccountDiscarded) && credentials.ExistingAccountID == 0 && credentials.ExpectedBinding == nil &&
+				(credentials.EmailCodeURL != "" || credentials.ManualEmailCode && credentials.SingleAttempt) {
 				var reopenErr error
 				reopened, reopenErr = reopenUnlinkedEmailVerificationAccountTx(ctx, tx, existingID)
 				if reopenErr != nil {
@@ -825,7 +832,7 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 	return account, Attempt{NewAccount: errors.Is(existingErr, sql.ErrNoRows) || reopened, ID: attemptID, AccountID: accountID, Email: credentials.Email, StartedAt: time.Unix(now, 0), Release: release}, nil
 }
 
-// A fresh four-field submission can recover a mistaken challenge-only
+// A fresh submission with mailbox verification can recover a mistaken challenge-only
 // retirement. Prior successful identities and accounts with remote bindings
 // or confirmed purchases require separate reconciliation before they can return.
 func reopenUnlinkedEmailVerificationAccountTx(ctx context.Context, tx *sql.Tx, accountID int64) (bool, error) {
@@ -854,7 +861,7 @@ func reopenUnlinkedEmailVerificationAccountTx(ctx context.Context, tx *sql.Tx, a
 	// only the automatic retirement of this never-confirmed identity.
 	if _, err = tx.ExecContext(ctx, `INSERT INTO account_lifecycle_events
 		(account_id,email,source,status,reason,code,dedupe_key,observed_at,parent_event_id)
-		SELECT account_id,email,'mailbox_retry','failed','已提供邮箱验证码接口，重新尝试登录',code,
+		SELECT account_id,email,'mailbox_retry','failed','已选择邮箱验证码验证方式，重新尝试登录',code,
 			'mailbox-retry:'||id,unixepoch(),id FROM account_lifecycle_events
 		WHERE account_id=? AND source='login_discarded' AND code IN ('email_verification_required','email_verification_needed')
 		ON CONFLICT(dedupe_key) DO NOTHING`, accountID); err != nil {
@@ -1492,8 +1499,7 @@ func (s *Store) FinishAttempt(ctx context.Context, id int64, success bool, resul
 func (s *Store) finishAttemptTx(ctx context.Context, tx *sql.Tx, id int64, success bool, result *Result, failure *Failure) error {
 	var accountID, started int64
 	var email, status, accountStatus, policy string
-	var hasMailbox bool
-	err := tx.QueryRowContext(ctx, `SELECT la.account_id,a.email,la.started_at,la.status,a.status,COALESCE(a.sub2_policy,'unknown'),COALESCE(length(a.email_code_url_cipher),0)>0 FROM login_attempts la JOIN accounts a ON a.id=la.account_id WHERE la.id=?`, id).Scan(&accountID, &email, &started, &status, &accountStatus, &policy, &hasMailbox)
+	err := tx.QueryRowContext(ctx, `SELECT la.account_id,a.email,la.started_at,la.status,a.status,COALESCE(a.sub2_policy,'unknown') FROM login_attempts la JOIN accounts a ON a.id=la.account_id WHERE la.id=?`, id).Scan(&accountID, &email, &started, &status, &accountStatus, &policy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrAttemptNotFound
 	} else if err != nil {
@@ -1555,7 +1561,7 @@ func (s *Store) finishAttemptTx(ctx context.Context, tx *sql.Tx, id int64, succe
 		source := "official"
 		if isOfficialLifecycleStatus(status) {
 			policyValue = Sub2PolicyOfficialUnavailable
-		} else if !failure.Retryable && !(hasMailbox && mailboxVerificationFailure(failure.Code, failure.Stage)) && isDiscardedLoginFailure(failure.Code, failure.Stage, failure.HTTPStatus) {
+		} else if !failure.Retryable && isDiscardedLoginFailure(failure.Code, failure.Stage, failure.HTTPStatus) {
 			var superseded bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM login_attempts newer
 				WHERE newer.account_id=f.account_id AND newer.status='success' AND newer.id>f.id)

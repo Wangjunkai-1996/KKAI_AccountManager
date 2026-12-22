@@ -450,3 +450,27 @@ func TestRecoveryVerifyUpdatedMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryLoginMailboxTimeout(t *testing.T) {
+	info := login.LoginErrorInfo{Stage: login.LoginStageEmail, Code: login.EmailCodeWaitTimeout, Message: "private@example.test 123456"}
+	failure := classifyRecoveryLoginInfo(info, 0)
+	if failure.Code != login.EmailCodeWaitTimeout || !failure.RequiresAction || strings.Contains(failure.Error(), "private") || !strings.Contains(failure.Error(), "收码") || !manualLoginRetryAllowed(failure.Code) {
+		t.Fatal("timeout should allow only manual action", failure)
+	}
+	info.Message = "邮箱验证码超时，收码接口最后返回 404。请核对收码地址和邮箱绑定"
+	failure = classifyRecoveryLoginInfo(info, 0)
+	if failure.Error() != info.Message || failure.HTTPStatus != 0 {
+		t.Fatal("mailbox 404 is not an upstream account failure", failure)
+	}
+	f := newRecoveryFixture(t, true)
+	f.service.recordRecoveryFailure(f.task, store.RecoveryLoggingIn, failure)
+	task := f.state(t)
+	if task.RetryAction != "manual" || task.ManualAction != info.Message || task.NextRetryAt != nil {
+		t.Fatalf("lost manual reason %s %s", task.RetryAction, task.ManualAction)
+	}
+	a := store.Account{LastErrorCode: login.EmailCodeWaitTimeout, LastError: "等待本次登录的新邮箱验证码超时"}
+	normalizeHistoryLoginFailure(&a)
+	if !strings.Contains(a.LastError, "手动重试") {
+		t.Fatal("no guidance for legacy rows")
+	}
+}

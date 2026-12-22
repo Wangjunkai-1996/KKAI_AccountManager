@@ -26,17 +26,22 @@ const mailboxWaitTimeout = 120 * time.Second
 const manualEmailCodeWait = 5 * time.Minute
 
 // WithManualEmailCode connects an interactive caller to the existing challenge.
-// The callback runs only after automatic polling times out on that challenge.
+// The callback runs on the email form if no endpoint was supplied or polling timed out.
 func WithManualEmailCode(ctx context.Context, read func(context.Context) (string, error)) context.Context {
 	return context.WithValue(ctx, manualEmailCodeContextKey{}, read)
 }
 
 // ManualEmailCodeBudget is additional time reserved for interactive entry.
 func ManualEmailCodeBudget(ctx context.Context) time.Duration {
-	if read, _ := ctx.Value(manualEmailCodeContextKey{}).(func(context.Context) (string, error)); read != nil {
+	if manualEmailCodeReader(ctx) != nil {
 		return manualEmailCodeWait
 	}
 	return 0
+}
+
+func manualEmailCodeReader(ctx context.Context) func(context.Context) (string, error) {
+	read, _ := ctx.Value(manualEmailCodeContextKey{}).(func(context.Context) (string, error))
+	return read
 }
 
 type mailboxChallenge struct {
@@ -131,10 +136,12 @@ func NormalizeEmailCodeURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "api.icmail.pro") || u.Port() != "" || u.Path != "/api/free/v4/getcode" || u.User != nil || u.Fragment != "" || strings.TrimSpace(u.Query().Get("id")) == "" {
-		return "", errors.New("邮箱验证码接口必须是 https://api.icmail.pro/api/free/v4/getcode")
+		return "", ErrUnsupportedEmailCodeURL
 	}
 	return u.String(), nil
 }
+
+var ErrUnsupportedEmailCodeURL = errors.New("自动收码仅支持 https://api.icmail.pro/api/free/v4/getcode")
 
 func WithEmailCodeURL(ctx context.Context, raw string) context.Context {
 	url, err := NormalizeEmailCodeURL(raw)
@@ -161,10 +168,10 @@ func emailVerificationActive(page playwright.Page) bool {
 }
 
 // An upstream email-required response may precede the rendered code input.
-// Keep the flow alive only for this solvable challenge; the actual code is
-// fetched and filled only after the trusted page provides positive evidence.
+// Keep the flow alive only for this solvable challenge. The code is obtained
+// only after the trusted page provides positive evidence.
 func canHandleMailboxChallenge(ctx context.Context, page playwright.Page, failure error) bool {
-	if failure == nil || emailCodeURLFromContext(ctx) == "" || ctx.Err() != nil {
+	if failure == nil || (emailCodeURLFromContext(ctx) == "" && manualEmailCodeReader(ctx) == nil) || ctx.Err() != nil {
 		return false
 	}
 	if errors.Is(failure, ErrCloudflareChallenge) {
@@ -182,7 +189,8 @@ func (m *mailboxChallenge) checkPage(ctx context.Context, page playwright.Page) 
 	// during navigation; the same evidence must select polling or rejection.
 	failure := accountRejectionOnPage(page)
 	var rejection *authRejectionError
-	if m.endpoint == "" || !errors.As(failure, &rejection) || rejection.Code != LoginErrorEmailVerificationRequired {
+	read := manualEmailCodeReader(ctx)
+	if (m.endpoint == "" && read == nil) || !errors.As(failure, &rejection) || rejection.Code != LoginErrorEmailVerificationRequired {
 		return false, failure
 	}
 	if m.submitted {
@@ -191,22 +199,26 @@ func (m *mailboxChallenge) checkPage(ctx context.Context, page playwright.Page) 
 		}
 		return true, nil
 	}
-	if m.waitUntil.IsZero() {
-		m.waitUntil = time.Now().Add(mailboxWaitTimeout)
-		emitProgress(ctx, "email", "正在等待邮箱验证码")
+	var code string
+	var receivedAt int64
+	if m.endpoint != "" {
+		if m.waitUntil.IsZero() {
+			m.waitUntil = time.Now().Add(mailboxWaitTimeout)
+			emitProgress(ctx, "email", "正在等待邮箱验证码")
+		}
+		var err error
+		code, receivedAt, err = waitEmailVerificationCode(ctx, page, m.endpoint, m.firstReceivedAt, m.waitUntil)
+		if err == nil {
+			read = nil
+		} else if read == nil || !errors.As(err, &rejection) || rejection.Code != EmailCodeWaitTimeout || ctx.Err() != nil || !emailVerificationActive(page) {
+			return true, err
+		}
 	}
-	code, receivedAt, err := waitEmailVerificationCode(ctx, page, m.endpoint, m.firstReceivedAt, m.waitUntil)
-	if err != nil {
-		if !errors.As(err, &rejection) || rejection.Code != "email_code_wait_timeout" || ctx.Err() != nil {
-			return true, err
-		}
-		read, _ := ctx.Value(manualEmailCodeContextKey{}).(func(context.Context) (string, error))
-		if read == nil || !emailVerificationActive(page) {
-			return true, err
-		}
+	if read != nil && emailVerificationActive(page) {
 		challengeURL := page.URL()
 		manualCtx, cancel := context.WithTimeout(ctx, manualEmailCodeWait)
 		defer cancel()
+		var err error
 		code, err = read(manualCtx)
 		if err != nil || manualCtx.Err() != nil {
 			if errors.Is(manualCtx.Err(), context.Canceled) {
@@ -261,11 +273,37 @@ func (m *mailboxChallenge) submissionRejection(failure error) error {
 	return errors.Join(failure, verificationRejection(LoginErrorVerificationCodeRejected, LoginStageEmail))
 }
 
+const EmailCodeWaitTimeout = "email_code_wait_timeout"
+
+const mailboxTimeoutDefault = "等待新邮箱验证码超时，请检查收码接口和邮件投递后手动重试"
+
+// Only fixed, local reasons can reach account history. The observation is
+// from the final poll, not proof of whether a message was sent or delivered.
+var mailboxTimeoutMessages = map[string]string{
+	"old_message":         "邮箱验证码超时，最后一次只查到旧邮件。请确认新邮件投递和收件时间",
+	"waiting_for_code":    "邮箱验证码超时，最后一次查询未返回验证码。请检查收件箱和垃圾邮件",
+	"request_error":       "邮箱验证码超时，最后一次收码请求失败。请检查接口连通性后手动重试",
+	"http_404":            "邮箱验证码超时，收码接口最后返回 404。请核对收码地址和邮箱绑定",
+	"http_429":            "邮箱验证码超时，收码接口最后返回 429。请等待限流解除后手动重试",
+	"invalid_response":    "邮箱验证码超时，收码接口最后返回的格式无效。请检查接口响应格式",
+	"missing_received_at": "邮箱验证码超时，最后一次查询缺少有效收件时间。请检查接口时间字段",
+}
+
+// SafeMailboxTimeoutMessage also handles old rows without a poll result.
+func SafeMailboxTimeoutMessage(message string) string {
+	for _, allowed := range mailboxTimeoutMessages {
+		if message == allowed {
+			return allowed
+		}
+	}
+	return mailboxTimeoutDefault
+}
+
 func mailboxWaitError(err error) error {
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
-	return &authRejectionError{Code: "email_code_wait_timeout", Stage: LoginStageEmail, Message: "等待本次登录的新邮箱验证码超时"}
+	return &authRejectionError{Code: EmailCodeWaitTimeout, Stage: LoginStageEmail, Message: mailboxTimeoutDefault}
 }
 
 func submittedEmailCodeRejection(page playwright.Page) error {
@@ -292,7 +330,10 @@ func waitEmailVerificationCode(ctx context.Context, page playwright.Page, endpoi
 	lastResult := "not_requested"
 	defer func() {
 		var rejection *authRejectionError
-		if errors.As(resultErr, &rejection) && rejection.Code == "email_code_wait_timeout" {
+		if errors.As(resultErr, &rejection) && rejection.Code == EmailCodeWaitTimeout {
+			if hint := mailboxTimeoutMessages[lastResult]; hint != "" {
+				rejection.Message = hint
+			}
 			log.Printf("邮箱验证码轮询超时: last_result=%s", lastResult)
 		}
 	}()

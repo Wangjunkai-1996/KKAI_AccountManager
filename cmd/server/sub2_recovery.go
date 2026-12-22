@@ -50,6 +50,12 @@ type sub2RecoveryService struct {
 	wake                    chan struct{}
 	recoveryWake            chan struct{}
 	activeRecoveryTargets   sync.Map
+	activationMu            sync.Mutex
+	activationInFlight      atomic.Int64
+	activationBlocked       atomic.Bool
+	activationDenied        atomic.Bool
+	activationWake          chan struct{}
+	activationNow           func() time.Time
 	paused                  atomic.Bool
 	autoRecovery            atomic.Bool
 	checker                 *accountCheckService
@@ -110,6 +116,8 @@ func newSub2RecoveryService(history *store.Store, loginService *login.Service, i
 	ctx, cancel := context.WithCancel(context.Background())
 	service := &sub2RecoveryService{store: history, sub2: importer, timeout: 6 * time.Minute, ctx: ctx, cancel: cancel,
 		wake: make(chan struct{}, 1), recoveryWake: make(chan struct{}, 1), monitorWake: make(chan struct{}, 1)}
+	service.activationWake = make(chan struct{}, plusActivationWorkers)
+	service.activationNow = time.Now
 	service.monitorState.MonitorInstance = rand.Text()
 	service.autoRecovery.Store(envBool("AUTH_AUTO_RECOVERY"))
 	if history != nil {
@@ -149,6 +157,12 @@ func (s *sub2RecoveryService) Start() {
 	}
 	s.wg.Add(2 + recoveryWorkerCount)
 	go s.worker()
+	if s.configured() {
+		s.wg.Add(plusActivationWorkers)
+		for range plusActivationWorkers {
+			go s.plusActivationWorker()
+		}
+	}
 	go s.monitor()
 	for range recoveryWorkerCount {
 		go s.runWorker(s.recoveryWake, s.processNextRecovery)
@@ -1585,6 +1599,9 @@ func classifyRecoveryLoginInfo(info login.LoginErrorInfo, retryAfter int) *recov
 	}
 	if login.IsDeterministicFailure(info) {
 		return &recoveryOperationError{Code: info.Code, HTTPStatus: info.HTTPStatus, RequiresAction: true}
+	}
+	if info.Code == login.EmailCodeWaitTimeout && info.Stage == login.LoginStageEmail && info.HTTPStatus == 0 {
+		return &recoveryOperationError{Code: login.EmailCodeWaitTimeout, mailboxHint: login.SafeMailboxTimeoutMessage(info.Message), RequiresAction: true}
 	}
 	isChallenge := info.Code == login.LoginErrorCloudflareChallenge
 	if info.HTTPStatus == http.StatusRequestTimeout {

@@ -75,7 +75,7 @@ func (s *imageSupplyService) handleLoginRequests(w http.ResponseWriter, r *http.
 		confirmationError(w, 405, "method_not_allowed", "仅支持 POST")
 		return
 	}
-	values, ok := confirmationBody(w, r, "request_key", "email", "password", "totp_secret", "email_code_url", "expected_operation_id", "expected_revision")
+	values, ok := confirmationBody(w, r, "request_key", "email", "password", "totp_secret", "email_code_url", "supplier", "expected_operation_id", "expected_revision")
 	if !ok {
 		return
 	}
@@ -87,6 +87,10 @@ func (s *imageSupplyService) handleLoginRequests(w http.ResponseWriter, r *http.
 	}
 	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 	req.TOTPSecret = strings.TrimSpace(req.TOTPSecret)
+	if _, present := values["supplier"]; present && !imageLoginString(values, "supplier", &req.Supplier) {
+		imageLoginError(w, store.ErrImageInvalid)
+		return
+	}
 	if raw, present := values["email_code_url"]; present && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &req.EmailCodeURL); err != nil {
 			imageLoginError(w, store.ErrImageInvalid)

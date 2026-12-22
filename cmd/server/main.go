@@ -276,6 +276,9 @@ func runServer() error {
 	mux.HandleFunc("/api/account-deliveries/", corsMiddleware(deliveryService.handleAction))
 	mux.HandleFunc("/api/sub2/import", corsMiddleware(sub2Importer.handleImport))
 	mux.HandleFunc("/api/sub2/import/", corsMiddleware(sub2Importer.handleAction))
+	for _, path := range []string{"/api/plus-activation", "/api/plus-activation/settings", "/api/plus-activation/accounts"} {
+		mux.HandleFunc(path, corsMiddleware(recoveryService.handlePlusActivation))
+	}
 	mux.HandleFunc("/api/account-recovery", corsMiddleware(recoveryService.handleCollection))
 	mux.HandleFunc("/api/account-recovery/", corsMiddleware(recoveryService.handleAction))
 	mux.HandleFunc("/health", handleHealth)
@@ -410,6 +413,14 @@ func handleLoginRequest(service *login.Service, stream bool) http.HandlerFunc {
 			return
 		}
 		if err := validateLoginIdentity(&req); err != nil {
+			if errors.Is(err, login.ErrUnsupportedEmailCodeURL) {
+				message := err.Error()
+				if stream {
+					message += "。如需手填验证码，请移除第 4 段地址，并单独提交这个账号"
+				}
+				respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Message: message, Code: "email_code_url_unsupported"})
+				return
+			}
 			respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Message: err.Error()})
 			return
 		}
@@ -429,7 +440,7 @@ func handleLoginRequest(service *login.Service, stream bool) http.HandlerFunc {
 
 			if stream {
 				log.Printf("📧 收到登录请求: %s", maskEmail(req.Email))
-				if req.ManualEmailCode && req.EmailCodeURL != "" {
+				if req.ManualEmailCode {
 					r = r.WithContext(context.WithValue(r.Context(), manualEmailStreamKey{}, true))
 				}
 				serveLoginStream(w, r, func(ctx context.Context) (*login.LoginResult, error) {

@@ -319,6 +319,291 @@ let historyRecoveryRestoringFocus = false;
 // served by an older binary; the server's advertised cap raises it later.
 let serverMaxConcurrent = 1;
 const historySelectedIDs = new Set();
+// Plus window activation. Viewing the table reads only AUTH's local snapshots.
+const plusActivation = (() => {
+    const el = suffix => document.getElementById('activation' + suffix);
+    const dialog = el('Dialog'), toggle = el('Toggle'), batch = el('Batch');
+    const submit = el('Submit'), picker = el('Action');
+    const reasonText = {
+        binding_changed: '绑定已变化', not_plus: '不属于 Plus 主账号', disabled: '账号已停用', paused: '已设置暂停时不激活',
+        busy: '登录或恢复中', limited: '上游受限', weekly_guard: '周额度保护', credit_risk: '兑换或付费风险',
+        egress_conflict: '出口冲突', egress_unavailable: '出口不可用', egress_changed: '出口已变化',
+        sample_needed: '等待独立样本', quota_unknown: '额度待核对', quota_auth: '账号额度查询鉴权失败', permission: '权限不足', storage: '存储异常',
+        probe_failed: '探测失败', send_unknown: '派发结果未知', unconfirmed: '倒计时尚未确认',
+        isolated: '当前实例已隔离', unconfigured: 'Sub2 未配置'
+    };
+    const phaseText = {excluded:'未加入', waiting:'等待本轮结束', due:'等待检查', observing:'正在判断是否已启动',
+        sending:'已派发', verifying:'正在确认倒计时', blocked:'已暂缓', review:'结果待核对'};
+    const outcomeText = {confirmed:'已确认启动', already_active:'检查时已启动，本轮未发送',
+        uncertain_active:'已启动，来源未明', pending:'待确认', failed:'探测失败'};
+    const egressText = {configured:'已沿用账号出口，实际 IP 未核实', verified_same:'已核实与业务出口一致',
+        conflict:'出口冲突', unavailable:'出口不可用', changed:'出口已变化，实际 IP 未核实', unknown:'出口待核对'};
+    const actions = {include:'恢复默认参与', exclude:'排除所选账号', allow_paused:'允许暂停期间激活',
+        revoke_paused:'暂停时不激活', recheck:'重新核对额度', enable:'开启自动激活'};
+    const usage = '到期后可能发送一次真实模型请求，会消耗部分额度。已有请求启动倒计时时会跳过。';
+    const defaults = '现有和新增的 Plus 账号默认参与，暂停调度时也会激活。';
+    const hints = {include: '恢复默认参与，暂停调度时也会激活。' + usage, enable: defaults + '手动排除和暂停例外继续生效。' + usage,
+        exclude:'排除后，后续巡检不会自动加回这些账号。已在途的请求仍可能生效。',
+        allow_paused:'允许所选账号在每次暂停期间激活，不改变业务调度。' + usage,
+        revoke_paused:'所选账号在暂停调度期间不再激活，恢复调度后继续参与。', recheck:'将查询上游额度，不会重发模型请求。'};
+    const label = (labels, key) => Object.hasOwn(labels, key) ? labels[key] : '状态待核对';
+    const num = n => Number.isSafeInteger(n) && n >= 0 ? n : '—';
+    const format = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', dateStyle:'short', timeStyle:'medium', hour12:false});
+    const time = t => Number.isFinite(Date.parse(t)) ? format.format(new Date(t)) : '—';
+    let snapshot, stale = false, reading = 0, saving = false, readKey = '', preview, opener;
+    const records = new Map();
+    const binding = row => JSON.stringify([row.credentialVersion, row.planType, row.status,
+        historyImports.get(row.id)?.operation_id, historyImports.get(row.id)?.sub2_account_id]);
+    const pageRows = () => getHistoryPageAccounts(getFilteredHistoryAccounts());
+    const pageKey = rows => JSON.stringify([historySyncedAt, ...rows.map(r => [r.id, binding(r)])]);
+
+    function phase(item) {
+        if (item.phase === 'waiting' && Date.parse(item.reset_at) <= Date.now()) return '已到期，等待检查';
+        return label(phaseText, item.phase) + (item.reason ? ' · ' + label(reasonText, item.reason) : '');
+    }
+
+    function paintRows() {
+        for (const node of historyGrid.querySelectorAll('[data-activation-row]')) {
+            const item = records.get(node.dataset.activationRow)?.item;
+            node.hidden = !item?.included;
+            node.textContent = item?.included ? '自动激活 · ' + (stale ? '上次记录 · ' : '') +
+                (snapshot.settings.enabled ? phase(item) : '全局已关闭') : '';
+        }
+        if (historyDetail.hidden) return;
+        const detail = historyDetailBody.querySelector('[data-activation-detail]');
+        if (!detail) return;
+        const item = records.get(historyDetailID)?.item;
+        const info = detail.querySelector('p');
+        if (!info) return;
+        info.textContent = item ? [
+            (stale ? '上次记录 · ' : '') + (item.included ? (item.allow_paused ? '已加入 · 暂停时也激活' : '已加入 · 暂停时不激活') :
+                item.manually_excluded ? '已手动排除' : item.binding_version ? '等待巡检自动加入' : '无有效绑定'),
+            '当前状态 · ' + (!snapshot.settings.enabled ? '全局已关闭' : phase(item)),
+            '最近结果 · ' + (item.outcome ? label(outcomeText, item.outcome) : '—'),
+            '出口 · ' + label(egressText, item.egress),
+            '窗口截止 ' + time(item.reset_at) + '　最近观测 ' + time(item.observed_at),
+            '上次派发 ' + time(item.last_probe_at) + '　最近确认 ' + time(item.confirmed_at),
+            '下次检查 ' + (snapshot.settings.enabled ? time(item.next_check_at) : '—') + '（北京时间）'
+        ].join('\n') : '请刷新账号表核对当前绑定。';
+    }
+
+    function updatePanel() {
+        const state = el('State');
+        if (!snapshot) {
+            el('Summary').textContent = 'Plus 自动激活 · ' + (stale ? '读取失败，请刷新' : '读取中');
+            state.textContent = stale ? '未能读取配置，请刷新账号表。' : '正在读取配置…';
+            toggle.disabled = true;
+            return;
+        }
+        const {settings:s, runtime:r, coverage:c, today:t} = snapshot;
+        const mode = s.enabled ? r.running ? '已开启' : '已开启，当前无法执行' : '已关闭';
+        el('Summary').textContent = 'Plus 自动激活 · ' + mode + (t.pending ? ' · 待确认 ' + num(t.pending) : '') + (stale ? ' · 记录已过期' : '');
+        state.textContent = mode + (r.blocked_reason ? ' · ' + label(reasonText, r.blocked_reason) : '') +
+            ' · ' + s.model + ' · ' + time(snapshot.as_of) + '（北京时间）';
+        toggle.textContent = s.enabled ? '停止自动激活' : '开启自动激活';
+        toggle.disabled = saving || (!s.enabled && (stale || r.blocked_reason || historyLoadError !== ''));
+        el('Hint').textContent = stale ? '读取失败，暂时显示上次记录，请刷新。' : defaults +
+            (s.enabled ? '可勾选账号进行排除。停止后，在途请求仍可能生效。' : '目前全局已关闭，现有倒计时继续，不再派发请求。');
+        const rate = t.sent > 0 && Number.isSafeInteger(t.confirmed) ? Math.round(t.confirmed * 100 / t.sent) : null;
+        const groups = [
+            {'已绑定':c.bound_plus,'已加入':c.included,'可检查':c.eligible,'因暂停跳过':c.paused_without_grant,'受限':c.blocked,'未知':c.unknown},
+            {'今日已派发':t.sent,'确认启动':t.confirmed,'确认率（%）':rate,'待确认':t.pending,'来源未明':t.uncertain_active,'失败':t.failed,'发送前已启动':t.already_active},
+            {'在途':r.in_flight,'到期待处理':r.due,'最长等待（秒）':r.oldest_due_seconds}
+        ];
+        el('Facts').innerHTML = groups.map(group => '<div>' + Object.entries(group).map(([name,n]) =>
+            '<span>' + name + ' <strong>' + num(n) + '</strong></span>').join('') + '</div>').join('');
+        const skipped = Object.entries(t.skipped_by_reason || {});
+        el('Skipped').hidden = !skipped.length;
+        el('Reasons').textContent = skipped.map(([k,n]) => label(reasonText,k) + ' ' + num(n)).join(' · ');
+    }
+
+    async function read(ids) {
+        const query = ids.length ? '?account_ids=' + ids.map(Number).join(',') : '';
+        const response = await adminFetch('/api/plus-activation' + query, {signal:AbortSignal.timeout(10000)});
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (!data.success || !data.scope || !Number.isSafeInteger(data.settings?.revision) ||
+            !data.coverage || !data.today || !data.runtime || typeof data.settings.enabled !== 'boolean' ||
+            (snapshot?.scope === data.scope && data.settings.revision < snapshot.settings.revision)) throw new Error();
+        const rows = new Map((data.items || []).map(item => [String(item.account_id), item]));
+        if (ids.some(id => !rows.has(id))) throw new Error();
+        return {data, rows};
+    }
+
+    async function sync(page, force = false) {
+        batch.hidden = !historySelectedIDs.size;
+        batch.disabled = saving || historyActionsLocked();
+        batch.textContent = '管理自动激活（已选 ' + historySelectedIDs.size + '）';
+        if (saving || !historyTableVisible() || historyLoading) return;
+        if (historyLoadError) {
+            stale = true;
+            updatePanel();
+            paintRows();
+            return;
+        }
+        const key = pageKey(page);
+        if (!force && readKey === key) return;
+        readKey = key;
+        const seq = ++reading;
+        const current = new Map(historyAccounts.map(row => [row.id,row]));
+        records.forEach((entry,id) => {
+            if (!current.has(id) || entry.binding !== binding(current.get(id))) records.delete(id);
+        });
+        paintRows();
+        try {
+            const {data, rows} = await read(page.map(row => row.id));
+            if (seq !== reading || pageKey(pageRows()) !== key || adminSessionExpired) return;
+            if (snapshot?.scope !== data.scope || snapshot?.settings.revision !== data.settings.revision) records.clear();
+            snapshot = data;
+            stale = false;
+            page.forEach(row => records.set(row.id, {item:rows.get(row.id),binding:binding(row)}));
+        } catch {
+            if (seq !== reading || adminSessionExpired) return;
+            stale = true;
+        }
+        updatePanel();
+        paintRows();
+    }
+
+    function skip(item, action) {
+        if (!item?.binding_version) return label(reasonText, item?.reason || 'binding_changed');
+        if (action === 'include') return item.included ? '已加入' : '';
+        if (action === 'exclude') return item.manually_excluded ? '已手动排除' : '';
+        if (!item.included) return '未加入';
+        if (action === 'allow_paused') return item.allow_paused ? '已允许' : '';
+        if (action === 'revoke_paused' && !item.allow_paused) return '已设置暂停时不激活';
+        if (action === 'recheck' && (!preview.data.runtime.running || item.phase !== 'review')) return '当前无需或无法核对';
+        return '';
+    }
+
+    function showAction() {
+        if (!preview?.data) return;
+        const {ids, data, rows} = preview;
+        const action = ids.length ? picker.value : 'enable';
+        const lines = [], targets = [];
+        for (const id of ids) {
+            const item = rows.get(id), reason = action ? skip(item,action) : '';
+            lines.push('AUTH #' + id + ' · ' + (reason ? '跳过 · ' + reason : action ? '可提交' : phase(item)));
+            if (!reason && action) targets.push({account_id:Number(id),binding_version:item.binding_version});
+        }
+        const unavailable = data.runtime.blocked_reason && ['enable','include','allow_paused','recheck'].includes(action);
+        const blocked = unavailable || (action === 'enable' ? data.settings.enabled : !targets.length);
+        preview.action = action;
+        preview.targets = targets;
+        submit.disabled = !action || blocked || saving || historyActionsLocked();
+        submit.textContent = actions[action] || '确认';
+        el('Message').textContent = unavailable ? label(reasonText,data.runtime.blocked_reason) : (hints[action] || '请选择对以下账号执行的操作。') +
+            (ids.length && action ? '\n将提交 ' + targets.length + ' 个，跳过 ' + (ids.length - targets.length) + ' 个。' : '');
+        el('Preview').textContent = lines.join('\n');
+    }
+
+    async function open(ids, trigger) {
+        if (dialog.open || saving || historyActionsLocked()) return;
+        const target = {ids:[...ids]};
+        preview = target;
+        opener = trigger;
+        el('Title').textContent = ids.length ? '管理自动激活' : '开启 Plus 自动激活';
+        el('Scope').textContent = '正在核对配置…';
+        el('Choices').hidden = true;
+        el('Preview').textContent = '';
+        el('Message').textContent = '';
+        submit.disabled = true;
+        submit.textContent = '确认';
+        picker.value = '';
+        dialog.showModal();
+        const onPage = pageRows().filter(row => ids.includes(row.id)).length;
+        if (ids.length > 100) {
+            el('Scope').textContent = '已选 ' + ids.length + ' 个。每次最多 100 个，请缩小选择范围。';
+            return;
+        }
+        try {
+            const {data,rows} = await read(ids);
+            if (preview !== target || !dialog.open) return;
+            if (snapshot && snapshot.scope !== data.scope) throw new Error();
+            Object.assign(preview,{data,rows});
+            const c = data.coverage;
+            el('Choices').hidden = !ids.length;
+            el('Scope').textContent = ids.length ? '本页 ' + onPage + ' 个，其他页 ' + (ids.length-onPage) + ' 个' :
+                data.settings.enabled ? '当前已开启，请刷新账号表。' :
+                data.settings.model + ' · 已加入 ' + num(c.included) + ' · 可检查 ' + num(c.eligible) +
+                ' · 因暂停跳过 ' + num(c.paused_without_grant) + ' · 受限 ' + num(c.blocked) + ' · 未知 ' + num(c.unknown);
+            showAction();
+        } catch {
+            if (preview === target) el('Scope').textContent = '配置或绑定无法核对，请取消并刷新账号表。';
+        }
+    }
+
+    async function save(action, data, targets = []) {
+        if (saving || !data || adminSessionExpired) return;
+        const stop = action === 'stop', settings = stop || action === 'enable';
+        const payload = {scope:data.scope};
+        if (!stop) payload.expected_revision = data.settings.revision;
+        if (settings) payload.enabled = !stop;
+        else Object.assign(payload,{action, targets});
+        if (['include','enable','allow_paused'].includes(action)) payload.acknowledge_usage = true;
+        saving = true;
+        ++reading;
+        readKey = '';
+        batch.disabled = toggle.disabled = true;
+        const notice = el('Notice');
+        el('Failures').hidden = true;
+        notice.hidden = false;
+        notice.textContent = '正在提交…';
+        let uncertain = false;
+        try {
+            const response = await adminFetch('/api/plus-activation/' + (settings ? 'settings' : 'accounts'), {
+                method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload), signal:AbortSignal.timeout(12000)
+            });
+            if (response.status === 409) {
+                notice.textContent = '配置已变更，正在刷新。请重新核对并确认。';
+            } else if (response.status >= 400 && response.status < 500) {
+                notice.textContent = '操作被拒绝，请检查登录状态、权限和账号范围。';
+            } else {
+                const result = await response.json();
+                if (!response.ok || !result.success) throw new Error();
+                if (settings) {
+                    if (result.enabled !== !stop) throw new Error();
+                    notice.textContent = stop ? '自动激活已关闭。已在途的请求仍可能生效。' : '自动激活已开启。';
+                } else {
+                    notice.textContent = (action === 'recheck' ? '复核申请 · ' : '') + '已变更 ' + num(result.changed) +
+                        '，未变化 ' + num(result.unchanged) + '，跳过 ' + num(result.skipped);
+                    const skipped = result.results.filter(row => row.result === 'skipped');
+                    el('Failures').hidden = !skipped.length;
+                    el('FailureList').textContent = skipped.map(row => 'AUTH #' + num(row.account_id) + ' · ' + label(reasonText,row.reason)).join('；');
+                }
+            }
+        } catch {
+            uncertain = true;
+            notice.textContent = (stop ? '停止' : '提交') + '结果待核对。请检查最新记录，勿重复提交。';
+        } finally {
+            saving = false;
+            await sync(pageRows(),true);
+            if (stop && uncertain && snapshot?.scope === data.scope && !stale && !snapshot.settings.enabled)
+                notice.textContent = '重新读取已确认停止。已在途的请求仍可能生效。';
+        }
+    }
+
+    toggle.addEventListener('click', () => snapshot?.settings.enabled ? save('stop',snapshot) : open([],toggle));
+    batch.addEventListener('click', () => open([...historySelectedIDs],batch));
+    picker.addEventListener('change', showAction);
+    submit.addEventListener('click', () => {
+        if (!preview?.action || submit.disabled || !dialog.open || historyActionsLocked()) return;
+        const {action,data,targets} = preview;
+        dialog.close();
+        return save(action,data,targets);
+    });
+    el('Cancel').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => {
+        preview = null;
+        if (!adminSessionExpired) (opener?.isConnected ? opener : document.getElementById('activationSummary'))?.focus({preventScroll:true});
+    });
+    document.addEventListener('auth-tab-changed', () => { if (dialog.open) dialog.close(); });
+    document.getElementById('plusActivationPanel').addEventListener('toggle', event => {
+        if (event.target.open) void sync(pageRows(),true);
+    });
+    return {open, sync, paintRows, dialog};
+})();
+
 document.addEventListener('auth-tab-changed', event => {
     updateActionBar(historySelectedIDs.size);
     closeActionConfirmation();
@@ -417,7 +702,9 @@ function renderAccountPreflight() {
         ...report.duplicates.map(item => `第 ${item.line} 行：${escapeHTML(item.email)} 与前面账号重复`)].slice(0, 8);
     accountPreflight.innerHTML = `
         <div class="preflight-summary">可执行 <strong>${report.accounts.length}</strong> 个 · 格式错误 <strong>${report.errors.length}</strong> 个 · 重复 <strong>${report.duplicates.length}</strong> 个 · 忽略空行/注释 <strong>${report.ignored}</strong> 行</div>
-        ${issueItems.length ? `<ul>${issueItems.map(item => `<li>${item}</li>`).join('')}</ul>` : '<div class="preflight-ok">输入检查通过</div>'}`;
+        ${issueItems.length ? `<ul>${issueItems.map(item => `<li>${item}</li>`).join('')}</ul>` : '<div class="preflight-ok">输入检查通过</div>'}
+        ${!imageLoginSelected() && report.accounts.length === 1 && !report.accounts[0].email_code_url
+            ? '<div>需要邮箱验证时，验证码输入框会显示在登录进度中。</div>' : ''}`;
     accountPreflight.classList.toggle('preflight-warning', report.errors.length > 0 || report.duplicates.length > 0);
     return report;
 }
@@ -543,7 +830,9 @@ historyGrid.addEventListener('click', event => {
     if (!button || button.disabled) return;
     const id = button.dataset.historyId;
     if (!id) return;
-    if (button.dataset.historyAction === 'recovery-history') {
+    if (button.dataset.historyAction === 'manage-activation') {
+        plusActivation.open([id],button);
+    } else if (button.dataset.historyAction === 'recovery-history') {
         toggleHistoryRecoveryPopover(id, button);
     } else if (button.dataset.historyAction === 'relogin' || button.dataset.historyAction === 'relogin-deliver') {
         const expected = button.dataset.bindingOperation !== undefined ? { operation_id: button.dataset.bindingOperation,
@@ -618,6 +907,8 @@ historyDetail.addEventListener('click', event => {
     if (event.target.closest('[data-history-detail-close]')) closeHistoryDetails();
 });
 historyDetailBody.addEventListener('click', event => {
+    const activation = event.target.closest('[data-manage-activation]');
+    if (activation) return plusActivation.open([historyDetailID],activation);
     const button = event.target.closest('[data-history-credential-action]');
     if (button && !button.disabled) handleHistoryCredentialAction(button.dataset.historyCredentialField, button.dataset.historyCredentialAction, button);
     const edit = event.target.closest('[data-history-detail-edit]');
@@ -647,7 +938,7 @@ document.addEventListener('pointerdown', event => {
 window.addEventListener('resize', positionHistoryRecoveryPopover);
 document.getElementById('panel-history').addEventListener('scroll', positionHistoryRecoveryPopover);
 document.addEventListener('keydown', event => {
-    if (actionConfirmDialog.open || deliveryOptionsDialog.open || credentialsDialog.open) return;
+    if (actionConfirmDialog.open || deliveryOptionsDialog.open || credentialsDialog.open || plusActivation.dialog.open) return;
     if (!historyRecoveryPopover?.hidden && event.key === 'Escape') {
         event.preventDefault?.();
         closeHistoryRecoveryPopover(true);
@@ -692,7 +983,7 @@ function changeAccountSubview() {
     } else if (!accountPageInitialized) {
         accountPageInitialized = true;
         initializeAccountPage();
-    } else if (historyDeferred && !document.getElementById('panel-history').hidden) {
+    } else if (!document.getElementById('panel-history').hidden) {
         renderHistory();
     }
 }
@@ -3153,6 +3444,7 @@ function renderHistory() {
     const query = historySearchInput.value.trim().toLowerCase();
     const filtered = query || historyStatusFilter.value !== 'all' || historyPlanFilter.value !== 'all';
     syncHistoryPage(pageAccounts);
+    void plusActivation.sync(pageAccounts);
     const pending = historyDeferred && historyAccounts.some(row => !row.sync.done || row.sync.pending);
     const failed = historyDeferred ? historyAccounts.filter(row => row.sync.failed).length : 0;
     historyRefreshStatus.textContent = historyLoading ? (historyHasSnapshot ? '正在刷新账号…' : '正在加载账号…') : historyLoadError
@@ -3275,7 +3567,7 @@ function renderHistory() {
                 <div class="history-row-auth"><span class="history-row-label">AUTH 登录</span><span class="history-status ${statusClass}">${escapeHTML(historyStatusName(account.status))}</span>${expiryBadge}</div>
                 <div class="history-row-sub2"><span class="history-row-label">Sub2 调度</span>${renderSub2Status(account)}${pool.kind !== 'present' && !(account.sync && pool.kind === 'unknown') ? `<span class="history-account-number">${escapeHTML(pool.label)}</span>` : ''}</div>
                 <div class="history-row-source"><span class="history-row-label">状态来源</span>${renderAccountStatusSource(account)}</div>
-                <div class="history-row-quota"><span class="history-row-label">使用额度</span>${renderQuotaSummary(account)}${renderHistoryCost(account)}</div>
+                <div class="history-row-quota"><span class="history-row-label">使用额度</span>${renderQuotaSummary(account)}${renderHistoryCost(account)}<p class="history-task-status" data-activation-row="${escapeHTML(account.id)}" hidden></p></div>
                 <div class="history-row-workflow"><span class="history-row-label">交付 / 恢复</span><span class="history-workflow-state">${escapeHTML(workflow)}</span>
                     ${delivery?.id ? `<p class="history-task-status">${escapeHTML(deliveryTimingText(delivery))}</p>` : ''}
                     ${primaryProblem || recoveryHTML || automationHTML ? `<details class="history-diagnostics ${primaryProblem ? 'is-alert' : ''}" data-history-details="diagnostics-${escapeHTML(account.id)}"><summary><span>${escapeHTML(primaryProblem || '查看进度与记录')}</span></summary><div class="history-diagnostics-body">${diagnostics.map(line => `<p class="history-error">${line}</p>`).join('')}${automationHTML}${recoveryHTML}<p class="history-task-status">登录尝试 ${Number.isFinite(account.attemptCount) ? account.attemptCount : 0} 次 · 最近尝试 ${formatHistoryTime(account.lastAttemptAt || account.updatedAt)}</p></div></details>` : ''}
@@ -3290,6 +3582,7 @@ function renderHistory() {
                         <summary>更多</summary>
                         <div class="history-more-menu">
                             ${canReauthorizeAndDeliver && updateBinding ? recoveryButton : ''}
+                            ${account.planType.toLowerCase() === 'plus' ? `<button type="button" class="btn-secondary" data-history-action="manage-activation" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() ? 'disabled' : ''}>管理自动激活</button>` : ''}
                             ${copyRefreshButton}
                             ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'cleanup_quarantined' ? '可点“核对原绑定”查看并处理原关联。' : stopped.code === 'free_local' ? '可用 Free 账号按自动供应开关接入生图号池；排队、可生图或暂停状态请在“Free 号池”查看。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? (canImport ? '可使用当前 AUTH 登录结果首次交付。' : '') : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
                             ${stopped?.code === 'missing' ? '' : `<button class="btn-secondary" type="button" data-history-action="credentials" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || account.status === 'running' ? 'disabled' : ''}>更新资料</button>`}
@@ -3326,6 +3619,7 @@ function renderHistory() {
         const replacement = historyGrid.querySelector(`[data-history-action="${CSS.escape(focusAction)}"][data-history-id="${CSS.escape(focusID)}"]`);
         if (replacement && !replacement.disabled) replacement.focus({ preventScroll: true });
     }
+    plusActivation.paintRows();
     if (!historyLoadError && (!historyDeferred || historyTableVisible())) void loadHistoryCosts(pageAccounts);
 }
 
@@ -3644,8 +3938,10 @@ function renderHistoryDetail(account, attempts, recoveryFailures = [], recoveryF
             <div class="history-detail-stat">最近成功<br><strong>${escapeHTML(formatHistoryTime(account.last_success_at || account.lastSuccessAt))}</strong></div>
             <div class="history-detail-stat">最近尝试<br><strong>${escapeHTML(formatHistoryTime(account.last_attempt_at || account.lastAttemptAt || account.updated_at || account.updatedAt))}</strong></div>
         </div>
+        ${current.planType.toLowerCase() === 'plus' ? '<section class="activation-detail" data-activation-detail><strong>Plus 自动激活</strong><p></p><button type="button" class="btn-secondary" data-manage-activation>管理自动激活</button></section>' : ''}
         ${lifecycleHTML}${sub2Notes.length || delivery || recoverySummary ? `<div class="history-detail-attempts"><p class="hint">当前状态与处理进度</p>${sub2Notes.map(note => `<p class="history-task-status">${escapeHTML(note)}</p>`).join('')}${delivery ? `<p class="history-task-status">${escapeHTML(deliveryStatusText(delivery, current))}</p>` : ''}${recoverySummary}</div>` : ''}
         <div class="history-detail-attempts"><p class="hint">列表中的有效期来自 OAuth 访问令牌；访问令牌过期后，Refresh Token 是否可用不由此字段判断，通常仍可用于重新登录。最近 ${attempts.length} 次尝试</p>${attemptHTML}</div>${failureHTML}`;
+    plusActivation.paintRows();
 }
 
 async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions, expectedBinding } = {}) {
@@ -4163,6 +4459,7 @@ async function runAccounts(targetAccounts) {
         account.stage = '';
         account.stageStartedAt = null;
         account.timings = {};
+        account.manualEmailCodeOnly = targetAccounts.length === 1 && !account.email_code_url;
         account.deliveryReceipt = null;
         account.delivery = null;
     }
@@ -4299,7 +4596,7 @@ async function loginAccount(account, proxy, signal) {
                     password: account.password,
                     totp_secret: account.totp_secret,
                     email_code_url: account.email_code_url,
-                    ...(account.email_code_url ? { manual_email_code: true } : {}),
+                    ...(account.email_code_url || account.manualEmailCodeOnly ? { manual_email_code: true } : {}),
                     proxy,
                     auto_deliver: account.autoDeliver === true,
                     ...(account.plusBatch ? { plus_batch: account.plusBatch } : {}),
@@ -4354,7 +4651,11 @@ async function loginAccount(account, proxy, signal) {
             updateStats();
         } else if (event.type === 'manual_email_code') {
             account.manualEmailChallenge = event.challenge_id;
-            account.message = '自动取码超时，请填入本次登录收到的验证码';
+            if (account.stage !== 'email') account.stageStartedAt = Date.now();
+            account.stage = 'email';
+            account.message = account.email_code_url
+                ? '自动取码超时，请填入本次登录收到的验证码'
+                : '请填入本次登录收到的邮箱验证码';
             renderStatus();
         } else if (event.type === 'result') {
             finalData = event;

@@ -395,3 +395,104 @@ func TestSub2RecheckRecoveryReusesCheckpointAfterApplyFailure(t *testing.T) {
 		t.Fatalf("checkpoint recovery did not finish: %+v login=%d schedule=%v", finished, f.loginCalls, f.schedule)
 	}
 }
+
+func TestSub2RecheckSchedulingReleased(t *testing.T) {
+	f := newRecoveryFixture(t, true)
+	f.service.process(f.task)
+	f.service.autoRecovery.Store(true)
+	forceDueRecheck(t, f)
+	f.service.processNextRecheck()
+	f.rateLimitResetAt = time.Now().Add(12 * time.Hour).UTC().Format(time.RFC3339)
+	forceDueRecheck(t, f)
+	f.service.processNextRecheck()
+	check := currentRecheck(t, f)
+	if check.Round != 2 || check.LastError != store.SchedulingRecheckMessage || check.NextCheckAt == nil || time.Until(*check.NextCheckAt) < 11*time.Hour {
+		t.Fatalf("no scheduling hold: %+v", check)
+	}
+	age := func() {
+		if _, err := f.db.Exec("UPDATE account_recovery_rechecks SET updated_at=? WHERE task_id=?", time.Now().Add(-2*time.Minute).UnixMilli(), f.task.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age()
+	f.service.scanSub2Accounts()
+	if !currentRecheck(t, f).NextCheckAt.Equal(*check.NextCheckAt) {
+		t.Fatal("limit ignored")
+	}
+	f.rateLimitResetAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	f.schedule = false
+	f.service.scanSub2Accounts()
+	if !currentRecheck(t, f).NextCheckAt.Equal(*check.NextCheckAt) {
+		t.Fatal("pause ignored")
+	}
+	f.schedule = true
+	f.service.scanSub2Accounts()
+	moved := currentRecheck(t, f)
+	if moved.NextCheckAt == nil || moved.NextCheckAt.After(time.Now()) || moved.RetryCount != check.RetryCount || moved.Round != 2 {
+		t.Fatalf("not advanced: %+v", moved)
+	}
+	calls := f.testCalls
+	f.overloadUntil = time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
+	if !f.service.processNextRecheck() || f.testCalls != calls || currentRecheck(t, f).State != "pending" {
+		t.Fatal("probe despite a new restriction")
+	}
+	age()
+	f.overloadUntil = nil
+	f.service.scanSub2Accounts()
+	if !f.service.processNextRecheck() || currentRecheck(t, f).State != "passed" || f.loginCalls != 1 || f.applyCalls != 1 || f.testCalls != calls+1 {
+		t.Fatal("normal follow-up did not complete exactly once")
+	}
+}
+
+func TestSub2RecheckSchedulingGuards(t *testing.T) {
+	f := newRecoveryFixture(t, true)
+	f.service.process(f.task)
+	f.service.autoRecovery.Store(true)
+	now := time.Now()
+	if _, err := f.db.Exec("UPDATE account_recovery_rechecks SET next_check_at=?,updated_at=?,retry_count=2,last_error=? WHERE task_id=?", now.Add(8*time.Hour).UnixMilli(), now.Add(-time.Hour).UnixMilli(), store.SchedulingRecheckMessage, f.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	check := currentRecheck(t, f)
+	status := sub2AccountStatus{Imported: true, Sub2AccountID: 901, CheckedAt: now, readyRecheckID: f.task.ID}
+	for _, bad := range []string{"stale", "foreign", "old_marker", "disabled", "generation", "retry_after", "stale_write"} {
+		st := status
+		gen := f.service.monitorGeneration
+		switch bad {
+		case "stale":
+			st.Stale = true
+		case "foreign":
+			st.Sub2AccountID++
+		case "old_marker":
+			st.readyRecheckID--
+		case "disabled":
+			f.service.autoRecovery.Store(false)
+		case "generation":
+			gen++
+		case "retry_after":
+			if _, err := f.db.Exec("UPDATE account_recovery_rechecks SET last_error=? WHERE task_id=?", (&recoveryOperationError{Code: "rate_limited"}).Error(), f.task.ID); err != nil {
+				t.Fatal(err)
+			}
+		case "stale_write":
+			if moved, err := f.store.AdvanceSchedulingRecheck(t.Context(), "fixture", check, 901, now); err != nil || moved {
+				t.Fatal("changed error ignored", err)
+			}
+		}
+		if err := f.service.advanceSchedulingRechecks(t.Context(), map[int64]sub2AccountStatus{f.account.ID: st}, gen); err != nil {
+			t.Fatal(err)
+		}
+		f.service.autoRecovery.Store(true)
+		if !currentRecheck(t, f).NextCheckAt.Equal(*check.NextCheckAt) {
+			t.Fatal(bad)
+		}
+	}
+
+	if _, err := f.db.Exec("UPDATE account_recovery_rechecks SET last_error=? WHERE task_id=?", store.SchedulingRecheckMessage, f.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec("INSERT INTO account_recovery_tasks(account_id,sub2_account_id,destination_key,state,created_at,updated_at) VALUES(?,901,'fixture','completed',1,1)", f.account.ID); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := f.store.AdvanceSchedulingRecheck(t.Context(), "fixture", check, 901, now); err != nil || moved {
+		t.Fatal("superseded task moved", err)
+	}
+}

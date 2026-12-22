@@ -133,6 +133,18 @@ func handleHistory() http.HandlerFunc {
 				}
 			}
 		}
+		for _, a := range accounts {
+			if a.LastErrorCode == login.EmailCodeWaitTimeout {
+				task, ok := recoveries[a.ID]
+				if ok && task.ErrorCode == "login_required" && task.HTTPStatus == 0 && task.RetryAction == "manual" && task.FailureStage == store.RecoveryLoggingIn &&
+					task.SourceCredentialAttemptID == a.CredentialVersion && a.LastAttemptAt.Unix() >= task.CreatedAt.Unix() && !a.LastAttemptAt.After(task.UpdatedAt) {
+					// Legacy tasks only stored login_required. Project the matching
+					// attempt without rewriting its history or retry policy.
+					task.ManualAction = a.LastError
+					recoveries[a.ID] = task
+				}
+			}
+		}
 		deliveries, deliveryErr := listDeliveryStatuses(r.Context(), loginHistory, recoveryDestination)
 		if deliveryErr != nil {
 			respondJSONStatus(w, http.StatusServiceUnavailable, LoginResponse{Message: "读取交付状态失败，请稍后刷新", Code: "delivery_read_failed"})
@@ -277,6 +289,9 @@ func handleHistoryDelete() http.HandlerFunc {
 func normalizeHistoryLoginFailure(account *store.Account) {
 	info := login.NormalizeErrorInfo(login.LoginErrorInfo{Code: account.LastErrorCode, Message: account.LastError, HTTPStatus: account.LastHTTPStatus})
 	account.LastErrorCode, account.LastError = info.Code, info.Message
+	if info.Code == login.EmailCodeWaitTimeout {
+		account.LastError = login.SafeMailboxTimeoutMessage(info.Message)
+	}
 }
 
 func handleHistoryLogin(service *login.Service) http.HandlerFunc {
@@ -462,6 +477,10 @@ func verifyStoredOAuthSubject(ctx context.Context, history *store.Store, account
 }
 
 func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginRequest, run func(context.Context) (*login.LoginResult, error)) (*login.LoginResult, error) {
+	manualOnly := req.EmailCodeURL == "" && login.ManualEmailCodeBudget(ctx) > 0
+	if manualOnly {
+		ctx = login.WithSingleAttempt(ctx)
+	}
 	ctx = login.WithEmailCodeURL(ctx, req.EmailCodeURL)
 	if req.AutoDeliver && (loginHistory == nil || sub2Importer == nil || !sub2Importer.configured()) {
 		return nil, &recoveryOperationError{Code: "configuration", RequiresAction: true}
@@ -497,7 +516,7 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 	_, attempt, err := loginHistory.BeginAttempt(persistCtx, store.Credentials{
 		Email: req.Email, Password: req.Password, TOTPSecret: req.TotpSecret, EmailCodeURL: req.EmailCodeURL, Proxy: req.Proxy,
 		ExistingAccountID: accountID, ExpectedBinding: req.expectedBinding, SingleAttempt: login.IsSingleAttempt(ctx),
-		PlusBatch: batch,
+		PlusBatch: batch, ManualEmailCode: manualOnly,
 	})
 	if err != nil {
 		return nil, err
@@ -508,7 +527,7 @@ func runWithHistoryAccount(ctx context.Context, accountID int64, req LoginReques
 			sub2Importer.notifyDelivery()
 		}
 	}()
-	if !attempt.NewAccount {
+	if !attempt.NewAccount || manualOnly {
 		return finishHistoryLogin(ctx, attempt, req.AutoDeliver, options, run)
 	}
 	// New-account qualification is owned by this request, not by a historical

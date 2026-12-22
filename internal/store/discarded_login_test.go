@@ -33,7 +33,7 @@ func TestDiscardedAccountWithImportedBindingCannotBeCheckedOrLinked(t *testing.T
 	}
 }
 
-func TestMailboxChallengeWithSavedURLPreservesAccountAndRetry(t *testing.T) {
+func TestLegacyMailboxRetirementCanRetryWithManualCode(t *testing.T) {
 	s, _ := testStore(t)
 	ctx := context.Background()
 	credentials := Credentials{Email: "mailbox@example.test", Password: "fixture-password"}
@@ -46,10 +46,19 @@ func TestMailboxChallengeWithSavedURLPreservesAccountAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	first.Release()
-	if _, _, err := s.BeginAttempt(ctx, credentials); !errors.Is(err, ErrAccountDiscarded) {
-		t.Fatalf("retired account without mailbox URL: %v", err)
+	// Seed the retirement recorded by older releases.
+	if _, err := s.db.ExecContext(ctx, `UPDATE accounts SET status='discarded',sub2_policy='discarded' WHERE id=?;
+		UPDATE plus_costs SET ended_at=unixepoch(),reason='需要邮箱验证，已退役' WHERE account_id=?;
+		INSERT INTO account_lifecycle_events(account_id,email,source,status,reason,code,dedupe_key,observed_at)
+		VALUES(?,?,'login_discarded','discarded','需要邮箱验证','email_verification_required','legacy-mailbox',unixepoch())`,
+		a.ID, a.ID, a.ID, a.Email); err != nil {
+		t.Fatal(err)
 	}
-	credentials.EmailCodeURL = "https://api.icmail.pro/api/free/v4/getcode?id=mailbox@example.test"
+	if _, _, err := s.BeginAttempt(ctx, credentials); !errors.Is(err, ErrAccountDiscarded) {
+		t.Fatalf("retired account without a verification method: %v", err)
+	}
+	credentials.ManualEmailCode = true
+	credentials.SingleAttempt = true
 	reopened, second, err := s.BeginAttempt(ctx, credentials)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +77,7 @@ func TestMailboxChallengeWithSavedURLPreservesAccountAndRetry(t *testing.T) {
 	if err := s.convergeDiscardedAttempts(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.GetCredentialsByID(ctx, a.ID); err != nil || got.EmailCodeURL != credentials.EmailCodeURL {
+	if got, err := s.GetCredentialsByID(ctx, a.ID); err != nil || got.Password != credentials.Password {
 		t.Fatalf("mailbox credential was discarded: %v", err)
 	}
 	_, third, err := s.BeginAttempt(ctx, credentials)
@@ -96,7 +105,7 @@ func TestDiscardedLoginRevokesAccess(t *testing.T) {
 		{"password_rejected", "password", true},
 		{"credentials_rejected", "password", true},
 		{"invalid_username_or_password", "password", true},
-		{"email_verification_required", "email", true},
+		{"email_verification_required", "email", false},
 		{"invalid_credentials", "password", true},
 		{"invalid_credentials", "token", false},
 		{"invalid_credentials", "token_refresh", false},
@@ -109,6 +118,7 @@ func TestDiscardedLoginRevokesAccess(t *testing.T) {
 		{"totp_rejected", "mfa", true},
 		{"invalid_totp", "mfa", true},
 		{"verification_code_rejected", "mfa", true},
+		{"verification_code_rejected", "email", false},
 		{"invalid_otp", "mfa", true},
 		{"phone_verification_required", "phone", true},
 		{"phone_number_required", "phone", true},

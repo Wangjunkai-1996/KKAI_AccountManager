@@ -219,6 +219,23 @@ func TestMailboxChallengeAppearingDuringPageRead(t *testing.T) {
 	}
 }
 
+func TestMailboxChallengeManualEntryWithoutEndpointExpiresOnNavigation(t *testing.T) {
+	page := &verificationFixturePage{address: "https://auth.openai.com/email-verification", code: true}
+	calls := 0
+	ctx := WithManualEmailCode(context.Background(), func(ctx context.Context) (string, error) {
+		calls++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("manual code wait has no deadline")
+		}
+		page.address = "https://auth.openai.com/log-in"
+		return "012345", nil
+	})
+	_, err := waitOAuthCallbackContext(ctx, page, nil, nil, time.Second, "", "")
+	if calls != 1 || DescribeError(err).Code != "email_challenge_expired" {
+		t.Fatalf("manual challenge survived navigation: calls=%d error=%v", calls, err)
+	}
+}
+
 func TestMailboxChallengeWaitsForCurrentMessage(t *testing.T) {
 	const firstReceivedAt = 1797672990
 	var requests atomic.Int32
@@ -293,9 +310,16 @@ func TestMailboxChallengeBeforePasswordAndQueuedHTTP(t *testing.T) {
 	if canHandleMailboxChallenge(context.Background(), page, failure) {
 		t.Fatal("email challenge without a mailbox endpoint was accepted")
 	}
+	manualCtx := WithManualEmailCode(context.Background(), func(context.Context) (string, error) {
+		t.Fatal("manual entry must wait for the challenge form")
+		return "", nil
+	})
+	if !canHandleMailboxChallenge(manualCtx, page, failure) {
+		t.Fatal("manual entry without an endpoint did not continue to the email challenge")
+	}
 	page.address = "https://auth.openai.com/mfa-challenge/sms"
 	failure = accountRejectionOnPage(page)
-	if canHandleMailboxChallenge(ctx, page, failure) {
+	if canHandleMailboxChallenge(ctx, page, failure) || canHandleMailboxChallenge(manualCtx, page, failure) {
 		t.Fatal("phone challenge was accepted as a mailbox challenge")
 	}
 	page = verificationFixturePage{address: "https://auth.openai.com/log-in/password"}
@@ -401,5 +425,27 @@ func TestVerificationPagesBrowser(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMailboxTimeoutDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ result, hint string }{
+		{"old_message", "旧邮件"}, {"waiting_for_code", "未返回验证码"}, {"request_error", "连通性"}, {"http_404", "404"}, {"http_429", "429"}, {"invalid_response", "格式"}, {"missing_received_at", "收件时间"},
+	} {
+		msg := mailboxTimeoutMessages[tc.result]
+		if !strings.Contains(msg, tc.hint) || SafeMailboxTimeoutMessage(msg) != msg {
+			t.Errorf("missing diagnostic: %s", tc.result)
+		}
+	}
+	if strings.Contains(SafeMailboxTimeoutMessage("private@example.test 123456"), "private") {
+		t.Fatal("untrusted detail leaked")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "private@example.test 123456", 404) }))
+	defer srv.Close()
+	page := verificationFixturePage{address: "https://auth.openai.com/email-verification", code: true}
+	_, _, err := waitEmailVerificationCode(t.Context(), page, srv.URL, 1, time.Now().Add(350*time.Millisecond))
+	info := DescribeError(err)
+	if info.Code != EmailCodeWaitTimeout || info.Retryable || info.Message != mailboxTimeoutMessages["http_404"] || info.HTTPStatus != 0 || info.AccountStatus != "" {
+		t.Fatalf("wrong diagnostic: %+v", info)
 	}
 }

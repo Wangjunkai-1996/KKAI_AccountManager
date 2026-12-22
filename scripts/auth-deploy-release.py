@@ -107,6 +107,13 @@ def counts(path: Path):
                 AND next_at>unixepoch('now')*1000"""
         else:
             out["inspection_retirement_inflight"] = 0
+        activation_tables = db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+            AND name IN ('plus_activation_settings','plus_activation_targets','plus_activation_cycles','plus_activation_events')""").fetchone()[0]
+        if activation_tables == 4:
+            queries["plus_activation_enabled"] = "SELECT count(*) FROM plus_activation_settings WHERE enabled<>0"
+            queries["plus_activation_inflight"] = "SELECT count(*) FROM plus_activation_targets WHERE lease_until_ms>unixepoch('now')*1000"
+        else:
+            out["plus_activation_enabled"] = out["plus_activation_inflight"] = 0 if activation_tables == 0 else None
         plan_tables = db.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
             AND name IN ('plan_confirmation_batches','plan_confirmation_items')""").fetchone()[0]
         if plan_tables == 2:

@@ -566,20 +566,20 @@ type ImageRemoteAccount struct {
 
 type imageBinding struct {
 	ID, AccountID, SourceVersion, ControlRevision, ManagedRevision, AcceptedRevision, ActiveRevision, CredentialRevision, UpdatedAt int64
-	SourceInstance, TargetInstance, DesiredState, IntentReason, State, Reason, WebUserID, ObservationID, EnrollmentSource           string
+	SourceInstance, TargetInstance, DesiredState, IntentReason, State, Reason, WebUserID, ObservationID, EnrollmentSource, Supplier string
 	Permanent, TerminalBlocked                                                                                                      bool
 	ReviewStreak                                                                                                                    int
 	Remote                                                                                                                          ImageRemoteAccount
 }
 
-const imageBindingColumns = `id,auth_account_id,source_auth_version,control_revision,managed_revision,accepted_revision,active_revision,credential_revision,updated_at,source_instance,target_instance,desired_state,intent_reason,state,reason,web_user_id,observation_id,permanent,terminal_blocked,review_streak,remote_json,enrollment_source`
+const imageBindingColumns = `id,auth_account_id,source_auth_version,control_revision,managed_revision,accepted_revision,active_revision,credential_revision,updated_at,source_instance,target_instance,desired_state,intent_reason,state,reason,web_user_id,observation_id,permanent,terminal_blocked,review_streak,remote_json,enrollment_source,supplier`
 
 const imageBindingSelect = `SELECT ` + imageBindingColumns + ` FROM image_bindings`
 
 func (b *imageBinding) scanValues(remote *string) []any {
 	return []any{&b.ID, &b.AccountID, &b.SourceVersion, &b.ControlRevision, &b.ManagedRevision, &b.AcceptedRevision, &b.ActiveRevision,
 		&b.CredentialRevision, &b.UpdatedAt, &b.SourceInstance, &b.TargetInstance, &b.DesiredState, &b.IntentReason, &b.State, &b.Reason, &b.WebUserID,
-		&b.ObservationID, &b.Permanent, &b.TerminalBlocked, &b.ReviewStreak, remote, &b.EnrollmentSource}
+		&b.ObservationID, &b.Permanent, &b.TerminalBlocked, &b.ReviewStreak, remote, &b.EnrollmentSource, &b.Supplier}
 }
 
 func scanImageBinding(row scanner) (imageBinding, error) {
@@ -842,6 +842,7 @@ type ImageSupplyStatus struct {
 	Schedulable           bool                   `json:"schedulable"`
 	QuotaMode             string                 `json:"quota_mode,omitempty"`
 	EnrollmentSource      string                 `json:"enrollment_source"`
+	Supplier              string                 `json:"supplier,omitempty"`
 	Revision              int64                  `json:"revision"`
 	State                 string                 `json:"state"`
 	Reason                string                 `json:"reason"`
@@ -1081,7 +1082,7 @@ func imageSupplyRow(ctx context.Context, q imageQuerier, cfg imageConfig, aid in
 				row.ImageActions = append(row.ImageActions, "remove")
 			}
 		}
-		status := ImageSupplyStatus{EnrollmentSource: b.EnrollmentSource, ImageUsageSnapshot: b.Remote.ImageUsageSnapshot, Revision: b.ControlRevision, State: b.State, Reason: b.Reason,
+		status := ImageSupplyStatus{EnrollmentSource: b.EnrollmentSource, Supplier: b.Supplier, ImageUsageSnapshot: b.Remote.ImageUsageSnapshot, Revision: b.ControlRevision, State: b.State, Reason: b.Reason,
 			QuotaRemaining: b.Remote.QuotaRemaining, QuotaResetAt: b.Remote.QuotaResetAt, CheckedAt: b.Remote.CheckedAt,
 			DispatchBlockReason: b.dispatchBlockReason(cfg.Source, aid),
 			UpdatedAt:           time.UnixMilli(b.UpdatedAt).UTC(),

@@ -901,9 +901,11 @@ func TestImageDirectMigrationAndLegacyTasks(t *testing.T) {
 		"DROP TRIGGER legacy_login_credentials_revision",
 		"ALTER TABLE accounts DROP COLUMN login_credentials_revision",
 		"ALTER TABLE image_bindings DROP COLUMN enrollment_source",
+		"ALTER TABLE image_bindings DROP COLUMN supplier",
 		"ALTER TABLE image_tasks DROP COLUMN enrollment_source",
 		"ALTER TABLE image_tasks DROP COLUMN input_credential_revision",
 		"ALTER TABLE image_tasks DROP COLUMN breaker_trial",
+		"ALTER TABLE image_tasks DROP COLUMN login_supplier",
 		"ALTER TABLE image_tasks DROP COLUMN login_progress_json",
 		"ALTER TABLE account_credential_repairs DROP COLUMN continuation_target",
 		"ALTER TABLE account_credential_repairs DROP COLUMN image_task_id",
@@ -929,6 +931,10 @@ func TestImageDirectMigrationAndLegacyTasks(t *testing.T) {
 		var progressAbsent bool
 		if err = s.db.QueryRow("SELECT login_progress_json IS NULL FROM image_tasks WHERE operation_id IS NOT NULL").Scan(&progressAbsent); err != nil || !progressAbsent {
 			t.Fatalf("migration run %d legacy progress absent=%v err=%v", i, progressAbsent, err)
+		}
+		var supplier string
+		if err = s.db.QueryRow("SELECT login_supplier FROM image_tasks WHERE operation_id IS NOT NULL").Scan(&supplier); err != nil || supplier != "" {
+			t.Fatalf("migration run %d legacy supplier=%q err=%v", i, supplier, err)
 		}
 		if i == 0 {
 			s.Close()
@@ -976,6 +982,13 @@ func TestImageDirectOverviewAndReceiptHistory(t *testing.T) {
 	s, ctx, _ := directImageStore(t)
 	firstReq := directImageRequest(1)
 	first := admitDirectImage(t, s, ctx, firstReq)
+	if _, err := s.db.Exec("UPDATE image_bindings SET supplier='remail' WHERE auth_account_id=?", first.AccountID); err != nil {
+		t.Fatal(err)
+	}
+	replayedReceipt, replayed, err := s.SubmitImageLoginRequest(ctx, firstReq)
+	if err != nil || !replayed || replayedReceipt.Supplier != "remail" {
+		t.Fatalf("backfilled supplier changed legacy request replay: supplier=%q replayed=%t err=%v", replayedReceipt.Supplier, replayed, err)
+	}
 	remote := directImageInstall(t, s, ctx, first)
 	remote.State, remote.QuotaRemaining = "quota_wait", new(int)
 	if err := s.ReconcileImageAccount(ctx, "image", remote); err != nil {
@@ -999,6 +1012,9 @@ func TestImageDirectOverviewAndReceiptHistory(t *testing.T) {
 		t.Fatalf("whole-pool vs Free intersection: %+v %v", list.Overview, err)
 	}
 	old := directImageQuery(t, s, ctx, first.RequestKey)[0].Receipt
+	if old.Supplier != "remail" {
+		t.Fatalf("historical receipt supplier=%q", old.Supplier)
+	}
 	paused, _, err := s.ApplyImageSupplyAction(ctx, ImageSupplyAction{RequestKey: "direct-history-pause", AccountID: account.ID, Action: "pause", ExpectedRevision: old.ControlRevision, ExpectedSourceVersion: attempt.ID})
 	if err != nil {
 		t.Fatal(err)

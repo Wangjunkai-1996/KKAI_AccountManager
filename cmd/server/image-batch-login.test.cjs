@@ -125,6 +125,34 @@ const queryReply = (request, generate = () => null, fields = {}) => reply(200, {
     items: request.body.request_keys.map(key => { const value = generate(key); return {request_key: key, found: value !== null, receipt: value}; })});
 const input = (ui, emails = ['one']) => { ui.els.accountsInput.value = emails.map(email => `${email}@example.test---${secret}---${totp}`).join('\n'); };
 
+test('supplier applies to the batch and survives receipt restoration and export', {timeout: 2000}, async () => {
+    const byKey = new Map();
+    const handle = request => {
+        if (request.url !== endpoint) return queryReply(request, key => byKey.get(key));
+        const {request_key, email, supplier} = request.body;
+        assert.equal(supplier, '样例供应商');
+        const result = receipt(request_key, {email, supplier});
+        byKey.set(request_key, result);
+        return reply(202, {success: true, replayed: false, receipt: result});
+    };
+    const ui = launch(handle);
+    await ui.select('codex');
+    assert.equal(ui.els.imageBatchSupplierGroup.hidden, true);
+    await ui.select('image');
+    assert.equal(ui.els.imageBatchSupplierGroup.hidden, false);
+    ui.els.imageBatchSupplier.value = '  样例供应商  ';
+    input(ui, ['one', 'two']);
+    await ui.batch.start();
+    assert.equal(byKey.size, 2);
+    assert.equal(ui.els.imageBatchSupplierName.textContent, '样例供应商');
+
+    const restored = launch(handle, ui.storage);
+    await settle();
+    assert.equal(restored.els.imageBatchSupplierName.textContent, '样例供应商');
+    restored.batch.exportResults();
+    assert.deepEqual((await restored.data()).items.map(row => row.supplier), ['样例供应商', '样例供应商']);
+});
+
 test('polling updates an earlier account while a later submission is in flight', {timeout: 2000}, async () => {
     let firstRequest, blockedRequest;
     let offline = false, supportsProgress = true;

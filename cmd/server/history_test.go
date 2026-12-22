@@ -63,6 +63,28 @@ func TestRunWithHistoryPersistsSuccessAndFailure(t *testing.T) {
 	}
 }
 
+func TestRunWithHistoryManualEmailCompletesOnce(t *testing.T) {
+	history := newTestHistory(t)
+	ctx := login.WithManualEmailCode(context.Background(), func(context.Context) (string, error) {
+		t.Fatal("history should leave code entry to the browser")
+		return "", nil
+	})
+	req := LoginRequest{Email: "manual@example.test", Password: "fixture-password", ManualEmailCode: true}
+	result, err := runWithHistory(ctx, req, func(ctx context.Context) (*login.LoginResult, error) {
+		if !login.IsSingleAttempt(ctx) || login.ManualEmailCodeBudget(ctx) == 0 {
+			t.Fatal("the one-shot manual verification context was lost")
+		}
+		return &login.LoginResult{PlanType: "free", AccessToken: "access", RefreshToken: "refresh"}, nil
+	})
+	if err != nil || result == nil {
+		t.Fatalf("history did not save a successful manual login: %v", err)
+	}
+	account, err := history.GetAccountByID(ctx, result.AccountID)
+	if err != nil || account.Status != "active" || account.AttemptCount != 1 {
+		t.Fatalf("manual verification produced an unexpected attempt count or state: %v", err)
+	}
+}
+
 func TestRunWithHistoryRejectsSameEmailWhileActive(t *testing.T) {
 	newTestHistory(t)
 	req := LoginRequest{Email: "same@example.com", Password: "password-123", TotpSecret: "JBSWY3DPEHPK3PXP"}

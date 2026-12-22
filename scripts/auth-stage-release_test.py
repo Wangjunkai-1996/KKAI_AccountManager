@@ -41,6 +41,10 @@ with tempfile.TemporaryDirectory() as directory:
             CREATE TABLE account_lifecycle_events(id INTEGER PRIMARY KEY);
             CREATE TABLE recovery_settings(id INTEGER PRIMARY KEY,enabled INTEGER);
             INSERT INTO recovery_settings VALUES(1,1);
+            CREATE TABLE plus_activation_settings(enabled INTEGER);
+            INSERT INTO plus_activation_settings VALUES(1),(0);
+            CREATE TABLE plus_activation_cycles(intent_ms INTEGER);
+            INSERT INTO plus_activation_cycles VALUES(123);
             CREATE TABLE plan_confirmation_batches(id INTEGER PRIMARY KEY,state TEXT,finished_at INTEGER);
             INSERT INTO plan_confirmation_batches VALUES (1,'active',NULL),(2,'stopping',NULL),(3,'completed',123);
             CREATE TABLE plan_confirmation_items(id INTEGER PRIMARY KEY,disposition TEXT,state TEXT,reason_code TEXT,
@@ -68,9 +72,12 @@ with tempfile.TemporaryDirectory() as directory:
     assert report["counts"] == {"correct": 0, "locked": 0, "isolate_bindings": 0}
     assert "items" not in report and "changed" not in report
     with sqlite3.connect(source) as db:
+        assert db.execute("SELECT enabled FROM plus_activation_settings").fetchall() == [(1,), (0,)]
         assert db.execute("SELECT enabled FROM recovery_settings").fetchone() == (1,)
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_reclassification_runs'").fetchone()
     with sqlite3.connect(candidate) as db:
+        assert db.execute("SELECT enabled FROM plus_activation_settings").fetchall() == [(0,), (0,)]
+        assert db.execute("SELECT intent_ms FROM plus_activation_cycles").fetchall() == [(123,)]
         assert db.execute("SELECT enabled FROM recovery_settings").fetchone() == (0,)
         assert db.execute("SELECT state FROM plan_confirmation_batches ORDER BY id").fetchall() == [
             ("stopped",), ("stopped",), ("completed",)]
@@ -102,6 +109,8 @@ with sqlite3.connect(":memory:") as db:
     db.executescript("""
         CREATE TABLE recovery_settings(id INTEGER PRIMARY KEY, enabled INTEGER);
         INSERT INTO recovery_settings VALUES(1,1);
+        CREATE TABLE plus_activation_settings(enabled INTEGER);
+        INSERT INTO plus_activation_settings VALUES(1),(0);
         CREATE TABLE image_bindings(id INTEGER PRIMARY KEY);
         CREATE TABLE image_tasks(id INTEGER PRIMARY KEY,state TEXT,sent INTEGER,payload_cipher BLOB,next_retry_at INTEGER,updated_at INTEGER);
         INSERT INTO image_tasks VALUES (1,'queued',0,x'01',NULL,0),
@@ -112,6 +121,7 @@ with sqlite3.connect(":memory:") as db:
         INSERT INTO account_credential_repairs VALUES(1,'retry_wait','',0),(2,'completed','',0);
     """)
     stage.isolate_candidate_work(db, 1000)
+    assert db.execute("SELECT enabled FROM plus_activation_settings").fetchall() == [(0,), (0,)]
     assert db.execute("SELECT state,sent,payload_cipher,next_retry_at FROM image_tasks ORDER BY id").fetchall() == [
         ('canceled', 0, None, None), ('canceled', 0, None, None), ('canceled', 1, None, None),
         ('canceled', 1, None, None), ('canceled', 0, None, None), ('done', 1, None, None),
