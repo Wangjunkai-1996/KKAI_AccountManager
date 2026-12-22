@@ -99,7 +99,7 @@ func (s *sub2RecoveryService) restoreVM2(ctx context.Context, id int64, state st
 		return false
 	}
 	x, err := s.sub2.vm2Ready(ctx, a, b)
-	if err != nil || a.Status != "active" || x.state() != state || x.Inflight != 0 || !x.running() || x.blocked() {
+	if err != nil || a.Status != "active" || x.state() != state || x.Inflight != 0 || (!x.running() && !x.proxyHold()) || x.blocked() {
 		return false
 	}
 	v := s.sub2.vm2
@@ -133,12 +133,14 @@ func (v *vm2Pool) replacement(ctx context.Context, x vm2Slot) (vm2Proxy, bool) {
 	var best vm2Proxy
 	failed := false
 	for _, p := range data.Proxies {
-		if !v.proxyKnown(p) || !p.fresh() {
+		if !v.proxyKnown(p) {
 			continue
 		}
 		if p.ID == x.ProxyID {
-			failed = p.Status == "dead" && p.Failures >= 3
-		} else if p.Enabled && p.Status == "ok" && p.Failures == 0 && p.Bound < p.Limit && (best.ID == "" || p.Bound < best.Bound) {
+			// Disabled exits no longer receive probes. A matching VM hold and
+			// the pool's disabled/dead verdict are sufficient even with zero failures.
+			failed = p.Status == "dead" && (p.fresh() && p.Failures >= 3 || x.proxyHold() && !x.Proxy.Enabled && !p.Enabled)
+		} else if p.fresh() && p.Enabled && p.Status == "ok" && p.Failures == 0 && p.Bound < p.Limit && (best.ID == "" || p.Bound < best.Bound) {
 			best = p
 		}
 	}
@@ -196,7 +198,7 @@ func (s *sub2RecoveryService) failoverVM2(ctx context.Context, x vm2Slot, a stor
 	}
 	err = v.call(ctx, "proxies/"+candidate.ID+"/bind", map[string]string{"vm_id": x.ID}, nil)
 	after, readErr := s.sub2.vm2Detail(ctx, a, b)
-	confirmed := err == nil && readErr == nil && after.ProxyID == candidate.ID && after.routed()
+	confirmed := err == nil && readErr == nil && after.ProxyID == candidate.ID && after.routed() && after.running()
 	log.Printf("vm2 代理容灾 slot=%s proxy=%s confirmed=%t", x.ID, candidate.ID, confirmed)
 	return true
 }

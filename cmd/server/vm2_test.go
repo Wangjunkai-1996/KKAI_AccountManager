@@ -87,12 +87,28 @@ func (f *vmFixture) panel(w http.ResponseWriter, r *http.Request) {
 			p["consecutive_failures"] = 1
 		}
 	}
+	if strings.HasPrefix(mode, "hold") {
+		p["status"] = "dead"
+		p["enabled"] = false
+		p["last_probe_at"] = time.Now().Add(-time.Hour)
+	}
 	if f.bind.Load() > 0 {
 		p = q
 	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /vms", "GET /vms/vm-01":
 		x := map[string]any{"id": "vm-01", "name": "SUB2-101", "org_uuid": "fixture-0", "email": "fixture-0@example.test", "status": "running", "platform": "openai", "family": "codex", "plan_type": "plus", "credential_mode": "oauth", "proxy_id": p["id"], "proxy": p, "schedulable": true, "proxy_configured": true, "has_token": true, "has_refresh": true, "availability": map[string]any{"key": "ready", "accept": true, "usable": true}, "credential_lifecycle": map[string]any{"lifecycle_id": fmt.Sprint("grant", f.imports.Load())}}
+		if strings.HasPrefix(mode, "hold") && f.bind.Load() == 0 {
+			tag := "px-a"
+			if mode == "hold-other" {
+				tag = "px-z"
+			}
+			x["schedulable"] = false
+			x["schedule_manual"] = mode == "hold-manual"
+			x["schedule_off"] = mode == "hold-off"
+			x["schedule_disabled_reason"] = "proxy_cooldown"
+			x["schedule_hold"] = map[string]any{"reason": "proxy_cooldown", "detail": map[string]any{"tag": tag}}
+		}
 		switch mode {
 		case "wrong":
 			x["org_uuid"] = "foreign"
@@ -193,7 +209,7 @@ func TestVM2Guard(t *testing.T) {
 	}
 }
 func TestVM2Inspection(t *testing.T) {
-	for _, mode := range []string{"expired", "dead", "transient", "wrong", "pause", "quota", "revoked"} {
+	for _, mode := range []string{"expired", "hold", "hold-manual", "hold-off", "hold-other", "dead", "transient", "wrong", "pause", "quota", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newVMTest(t)
 			f.mode.Store(mode)
@@ -211,10 +227,10 @@ func TestVM2Inspection(t *testing.T) {
 			s.scanVM2(ctx, retries)
 			s.scanVM2(ctx, retries)
 			snap := s.sub2.vm2.snapshot()
-			if (f.refresh.Load() == 1) != (mode == "expired") || (f.bind.Load() == 1) != (mode == "dead") || f.refresh.Load()+f.bind.Load() > 1 {
+			if (f.refresh.Load() == 1) != (mode == "expired") || (f.bind.Load() == 1) != (mode == "dead" || mode == "hold") || f.refresh.Load()+f.bind.Load() > 1 {
 				t.Fatalf("refresh=%d bind=%d state=%v", f.refresh.Load(), f.bind.Load(), snap[f.id])
 			}
-			if (mode == "expired" || mode == "dead") && snap[f.id].VM2State != "ready" {
+			if (mode == "expired" || mode == "dead" || mode == "hold") && snap[f.id].VM2State != "ready" {
 				t.Fatal("missing readback")
 			}
 			raw, _ := json.Marshal(snap)

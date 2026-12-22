@@ -149,11 +149,17 @@ type vm2Slot struct {
 	Configured                                bool   `json:"proxy_configured"`
 	Proxy                                     vm2Proxy
 	Schedulable                               bool
-	Off                                       bool `json:"schedule_off"`
-	Inflight                                  int
-	HasToken                                  bool `json:"has_token"`
-	HasRefresh                                bool `json:"has_refresh"`
-	Lifecycle                                 struct {
+	Off                                       bool   `json:"schedule_off"`
+	Manual                                    bool   `json:"schedule_manual"`
+	DisabledReason                            string `json:"schedule_disabled_reason"`
+	Hold                                      struct {
+		Reason string
+		Detail struct{ Tag string }
+	} `json:"schedule_hold"`
+	Inflight   int
+	HasToken   bool `json:"has_token"`
+	HasRefresh bool `json:"has_refresh"`
+	Lifecycle  struct {
 		ID string `json:"lifecycle_id"`
 	} `json:"credential_lifecycle"`
 	Revoked      json.RawMessage `json:"revoked_at"`
@@ -220,8 +226,16 @@ func (x vm2Slot) blocked() bool {
 	return x.Availability.Reason == "oauth_revoked" || x.Health.Quarantined || k != "" && k != "valid" && k != "unknown" || len(x.Revoked) > 0 && string(x.Revoked) != "null" && string(x.Revoked) != "0"
 }
 
+// A disabled synchronized proxy sets a reversible hold, not an operator pause.
+// Only accept a hold naming the current exit, never one left by another binding.
+func (x vm2Slot) proxyHold() bool {
+	return x.Status == "running" && !x.Schedulable && !x.Off && !x.Manual && x.DisabledReason == "proxy_cooldown" && x.Hold.Reason == "proxy_cooldown" && x.Hold.Detail.Tag == x.ProxyID && x.ProxyID != "" && !x.routed()
+}
+
 func (x vm2Slot) state() string {
 	switch {
+	case x.proxyHold() && !x.blocked():
+		return "proxy"
 	case !x.running():
 		return "paused"
 	case x.blocked():
