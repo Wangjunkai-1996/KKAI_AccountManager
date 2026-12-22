@@ -720,6 +720,14 @@ ssh sys1 'curl -fsS http://127.0.0.1:18082/health'
 
 图服镜像另由 `kkai-image-tag-prune.timer` 每天 UTC 06:00 运行 `prune-image-tags.py --apply`。只处理 `kkai/chatgpt-web-image` 的日期标签，保留最近五版、七天内的版本、所有容器引用、Compose 和发布记录保护的镜像。当前服务不健康、回滚身份不匹配或无法获取发布锁时停止清理。只按标签删除，不强制删除，不清理父镜像或数据卷。旧版本的历史记录保留，超出窗口的镜像需要重新准备才可使用。
 
+**图服切换后的回滚记录验收**。新发布统一使用 `/srv/kkai/chatgpt-web-image/evidence/image-release-<发布编号>/switch` 作为正式切换的 `--evidence` 目录，预演单独存放。切换工具应生成 `preflight.json`、`published.json`、`rollback.json` 和 `result.json`。原始目录、配置和备份须随回滚版本保留。清理程序也能直接读取 `ops/image-release-*/switch`、`release-*/release` 和 `release-*`，无需复制凭据或手工建链接。旧 `release.json` 可保护历史镜像，不能单独通过新发布验收。
+
+每次正式切换完成且释放图服发布锁后，在本次发布的工作目录执行下列只读命令。用本次制品的 `image-tag`，不要从运行容器反推期望标签。命令退出 0 且返回 `verified=true` 方可将回滚记录标记为通过。锁忙则在释放后重试。其他失败保留现场，核对运行镜像、前版标签、两代镜像 ID 和切换记录，勿执行清理或自动回滚。此项独立于账本备份和延迟验收。
+
+```bash
+sudo -n /usr/bin/python3 -B /usr/local/libexec/openai-login/prune-image-tags.py --verify-release "$(cat image-tag)"
+```
+
 ```bash
 ssh sys1 'sudo -n python3 -B /usr/local/libexec/openai-login/auth-prune-releases.py'
 ssh sys1 'sudo -n python3 -B /usr/local/libexec/openai-login/prune-image-uploads.py'
