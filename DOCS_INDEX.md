@@ -1,5 +1,15 @@
 # KKAI_AUTH 文档索引
 
+## vm2 试点接管（2026-12-22）
+
+[接管验收](docs/evidence/20261222T084300Z-vm2/release-result.md) · [代理容灾修复](docs/evidence/20261222T091320Z-vm2-proxy/release-result.md) · [部署和回退说明](SYS1_DEPLOYMENT.md)
+
+## Plus 五小时额度自动激活（2026-12-20，已全量开启）
+
+现有和新增的有效绑定 Plus 主账号默认参与，暂停调度期间也允许激活。管理页可全局停止、排除指定账号或设置暂停时跳过。2026-12-21 恢复开关时纳入 459/459 个有效绑定。[调度恢复后的提前复查与邮箱超时诊断](docs/evidence/20261220T155721Z-recheck-mail/release-result.md) · [401 恢复、复查互斥与上线验证](docs/evidence/20261220T133359Z-plus-recovery/release-result.md) · [单账号鉴权分类](docs/evidence/20261220T130517Z-plus-quota/release-result.md) · [默认参与版](docs/evidence/20261220T124258Z-plus-default/release-result.md) · [上版 3 个账号灰度验收](docs/evidence/20261220T121633Z-plus-activation/release-result.md)
+
+由 AUTH 复用巡检节奏检查已到期账号，调用 Sub2 现有接口并确认倒计时。方案区分全池轮转和单账号触发，包含线上对照结果、业务出口 IP 复用、暂停授权、重复调用保护与分角色验收。 [落地方案与实测](docs/plus-window-activation-plan-20261220.md) · [各角色开发规格与验收入口](docs/plus-window-activation-development-20261220/README.md) · [实现、测试与代码审查](docs/plus-window-activation-development-20261220/implementation.md)
+
 ## 技术债两批优化方案（2026-12-15，已在本地实现）
 
 六项工作覆盖 SQLite 启动保护、账号检测摘要查询、列表发布检查、账号表刷新、详情加载和旧入口清理。 [两批优化实施方案](docs/tech-debt-optimization-plan-20261215.md) · [各角色开发规格与验收记录](docs/tech-debt-development-20261215/README.md)
