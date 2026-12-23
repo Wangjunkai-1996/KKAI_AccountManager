@@ -421,7 +421,7 @@ func handleLoginRequest(service *login.Service, stream bool) http.HandlerFunc {
 			if errors.Is(err, login.ErrUnsupportedEmailCodeURL) {
 				message := err.Error()
 				if stream {
-					message += "。如需手填验证码，请移除第 4 段地址，并单独提交这个账号"
+					message += "。如需手填验证码，请移除此账号的第 4 段地址后重试"
 				}
 				respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Message: message, Code: "email_code_url_unsupported"})
 				return

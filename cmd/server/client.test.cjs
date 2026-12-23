@@ -1229,6 +1229,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.deepEqual(requests.filter(item => item.url === '/api/login/stream').slice(loginRequestsBefore).map(item => JSON.parse(item.options.body).auto_deliver), [true, true], 'every account uses its frozen batch choice');
     assert.deepEqual(requests.filter(item => item.url === '/api/login/stream').slice(loginRequestsBefore).map(item => JSON.parse(item.options.body).delivery_options), [importSettings.defaults, importSettings.defaults], 'all accounts keep the original batch groups and scheduling parameters');
     assert.deepEqual(requests.filter(item => item.url === '/api/login/stream').slice(loginRequestsBefore).map(item => JSON.parse(item.options.body).proxy), ['', ''], 'login batches leave route selection to Sub2');
+    assert.deepEqual(requests.filter(item => item.url === '/api/login/stream').slice(loginRequestsBefore).map(item => JSON.parse(item.options.body).manual_email_code), [true, true], 'each account in a batch can request manual entry');
     await window.retryAccount(0);
     assert.equal(JSON.parse(requests.filter(item => item.url === '/api/login/stream').at(-1).options.body).auto_deliver, true, 'login retries retain the original delivery choice');
     assert.equal(JSON.parse(requests.filter(item => item.url === '/api/login/stream').at(-1).options.body).manual_email_code, true, 'a single retry without a mailbox URL allows manual entry');
@@ -1249,15 +1250,22 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     emailForm.elements = { namedItem: () => codeInput };
     emailForm.querySelector = selector => selector === 'button' ? codeButton : codeFeedback;
     emailForm.reset = () => { codeInput.value = ''; };
-    context.manualAccount = { id: 90, status: 'processing', email: 'manual@example.test', email_code_url: '', manualEmailCodeOnly: true };
+    context.manualAccount = { id: 90, status: 'processing', email: 'manual@example.test', email_code_url: '' };
+    context.peerAccount = { id: 91, email: 'peer@example.test' };
     const beforeManualFetch = context.fetch;
     let manualStream;
     context.fetch = async (url, options) => {
         if (url === '/api/login/stream') {
-            assert.equal(JSON.parse(options.body).manual_email_code, true);
-            assert.equal(JSON.parse(options.body).email_code_url, '');
+            const request = JSON.parse(options.body);
+            assert.equal(request.manual_email_code, true);
             return { ok: true, headers: new Map([['content-type', 'text/event-stream']]), body: new ReadableStream({
                 start(controller) {
+                    if (request.email === context.peerAccount.email) {
+                        controller.enqueue(new TextEncoder().encode('data: {"type":"result","success":true}\n\n'));
+                        controller.close();
+                        return;
+                    }
+                    assert.equal(request.email_code_url, '');
                     manualStream = controller;
                     controller.enqueue(new TextEncoder().encode('data: {"type":"manual_email_code","challenge_id":"fixture-id"}\n\n'));
                 }
@@ -1269,8 +1277,12 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
         }
         return beforeManualFetch(url, options);
     };
-    const awaitingCode = run('loginAccount(manualAccount, "", new AbortController().signal)');
+    const savedConcurrency = el('concurrency').value;
+    const resultCountBeforeManualBatch = run('results.length');
+    el('concurrency').value = '2';
+    const awaitingCode = run('processParallel([manualAccount, peerAccount], "", new AbortController().signal)');
     await flush();
+    assert.equal(context.peerAccount.status, 'success', 'the other account finishes while manual entry is pending');
     run('updateStatusRow(manualAccount, statusState)');
     assert.equal(emailForm.hidden, false, 'the live challenge reveals the row input');
     assert.equal(statusState.message.textContent, '请填入本次登录收到的邮箱验证码');
@@ -1281,7 +1293,11 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal(codeInput.value, '', 'submitted code is cleared');
     manualStream.enqueue(new TextEncoder().encode('data: {"type":"result","success":true}\n\n'));
     manualStream.close();
-    assert.equal((await awaitingCode).success, true, 'the existing request reaches its result');
+    await awaitingCode;
+    assert.equal(context.manualAccount.status, 'success', 'the existing request reaches its result');
+    run(`results.length = ${resultCountBeforeManualBatch}`);
+    el('concurrency').value = savedConcurrency;
+    context.manualAccount.status = 'processing';
     const unfinishedCode = run('loginAccount(manualAccount, "", new AbortController().signal)');
     const interruptedCode = assert.rejects(unfinishedCode, /实时进度连接意外中断/);
     await flush();
@@ -1570,6 +1586,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal(historyLogin.delivery_options, undefined, 'history revival uses its current Sub2 account route, not the next batch selection');
     assert.equal(historyLogin.proxy, undefined, 'history relogin uses the saved route when no new selection is provided');
     assert.equal(historyLogin.manual_attempt, true, 'an explicit history login permits one attempt');
+    assert.equal(historyLogin.manual_email_code, true, 'history relogin can request the manual email challenge');
     const originalBinding = { operation_id: 'original-op', sub2_account_id: 82, credential_version: 12 };
     const localState = run(`(() => {
         const a = historyAccounts.find(item => item.id === '9001');
@@ -1608,11 +1625,34 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.doesNotMatch(costRow('9001'), /data-history-action="relogin-deliver"/);
     run("historyChecks.get('9001').required_action='reauthorize'; historyLoadError='fixture refresh failed'; renderHistory()");
     assert.match(costRow('9001'), /data-history-action="relogin-deliver"[^>]*title="点击后核对原绑定"\s*>重新授权并交付 Sub2/);
+    run(`(() => {
+        const a = historyAccounts.find(item => item.id === '9001');
+        Object.assign(a, {lastErrorCode:'email_verification_required', lastHTTPStatus:0, lastError:'需要邮箱验证码'});
+        Object.assign(historyRecoveries.get(a.id), {error_code:'email_verification_required', http_status:0});
+        renderHistory();
+    })()`);
+    assert.match(costRow('9001'), /data-history-action="relogin-deliver"[^>]*data-binding-operation="original-op"[^>]*>重新授权并交付 Sub2/);
     const ticket = { id: 1140, account_id: 9001, credential_version: 13, intent_revision: 0, allow_create: false, state: 'queued' };
+    const historyCodeForm = el('historyEmailCodeForm');
+    const historyCodeInput = el('historyEmailCodeInput');
+    const historyCodeButton = new Element(), historyCodeFeedback = new Element();
+    historyCodeForm.hidden = true;
+    historyCodeForm.elements = { namedItem: () => historyCodeInput };
+    historyCodeForm.querySelector = selector => selector === 'button' ? historyCodeButton : historyCodeFeedback;
+    historyCodeForm.reset = () => { historyCodeInput.value = ''; };
+    let historyCodeStream;
     context.fetch = (url, options) => {
+        if (url === '/api/login/email-code') {
+            assert.deepEqual(JSON.parse(options.body), { challenge_id: 'fixture-history-code', code: '012345' });
+            return Promise.resolve({ ok: true, status: 204 });
+        }
         if (url !== '/api/history/login') return normalFetchBeforeRelogin(url, options);
         requests.push({ url, options });
-        return Promise.resolve(new Response(`data: ${JSON.stringify({type:'result', success:true, data:{delivery:ticket}})}\n\n`,
+        const stream = new ReadableStream({ start(controller) {
+            historyCodeStream = controller;
+            controller.enqueue(new TextEncoder().encode('data: {"type":"manual_email_code","challenge_id":"fixture-history-code"}\n\n'));
+        } });
+        return Promise.resolve(new Response(stream,
             { headers: { 'Content-Type': 'text/event-stream' } }));
     };
     const verified = gate();
@@ -1634,8 +1674,19 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await flush();
     assert.doesNotMatch(el('historyBatchStatus').textContent, /恢复成功/);
     const submit = JSON.parse(requests.filter(item => item.url === '/api/history/login').at(-1).options.body);
-    assert.deepEqual(submit, {account_id:9001,auto_deliver:true,manual_attempt:true,
+    assert.deepEqual(submit, {account_id:9001,auto_deliver:true,manual_attempt:true,manual_email_code:true,
         expected_binding_operation_id:'original-op', expected_remote_account_id:82, expected_credential_version:12});
+    assert.equal(historyCodeForm.hidden, false, 'the recovery challenge reveals the input');
+    assert.match(el('historyEmailCodeLabel').textContent, /first@example.test/);
+    assert.equal(document.activeElement, historyCodeInput);
+    historyCodeInput.value = '012345';
+    historyCodeForm.onsubmit({ preventDefault() {} });
+    await flush();
+    assert.equal(historyCodeForm.hidden, true, 'submission closes the input while verification runs');
+    assert.equal(historyCodeInput.value, '');
+    assert.doesNotMatch(el('historyBatchStatus').textContent, /恢复成功/);
+    historyCodeStream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({type:'result', success:true, data:{delivery:ticket}})}\n\n`));
+    historyCodeStream.close();
     verified.release();
     await reauthorize;
     assert.match(el('historyBatchStatus').textContent, /AUTH #9001 · Sub2 核验通过，恢复成功/);
@@ -2210,7 +2261,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
         if (url !== '/api/history/login') return normalHistoryFetch(url, options);
         requests.push({ url, options });
         assert.equal(run('processing && historyBatchRunning'), true, 'the entire reimport operation owns the UI lock');
-        assert.deepEqual(JSON.parse(options.body), { account_id: 9201, auto_deliver: false, manual_attempt: true, delivery_options: reimportOptions });
+        assert.deepEqual(JSON.parse(options.body), { account_id: 9201, auto_deliver: false, manual_attempt: true, manual_email_code: true, delivery_options: reimportOptions });
         if (reimportLoginGate) await reimportLoginGate.promise;
         if (!reimportLoginSucceeded) {
             rows[0].status = 'failed'; rows[0].last_error = '代理配置无效'; rows[0].last_error_code = 'invalid_configuration';
@@ -2283,7 +2334,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     rows[0].status = 'error'; delete rows[0].credential_version;
     await run('loadHistory()');
     await run("performHistoryRelogin('9201')");
-    assert.deepEqual(JSON.parse(requests.at(-1).options.body), { account_id: 9201, auto_deliver: false, manual_attempt: true }, 'missing association may only log in to AUTH without recreating Sub2');
+    assert.deepEqual(JSON.parse(requests.at(-1).options.body), { account_id: 9201, auto_deliver: false, manual_attempt: true, manual_email_code: true }, 'missing association may only log in to AUTH without recreating Sub2');
     await run("checkAndRecoverHistory('9203')");
     assert.deepEqual(JSON.parse(requests.findLast(item => item.url === '/api/account-recovery').options.body), { account_id: 9203, manual_attempt: true, expected_task_id: 6301, expected_retry_count: 2 }, 'canonical failures permit an explicit single resume fenced to the displayed task');
     recoveries = {}; deliveries = {}; checks[9203] = { eligible: true };

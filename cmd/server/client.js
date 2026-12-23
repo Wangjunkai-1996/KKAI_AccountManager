@@ -3262,7 +3262,8 @@ function canReloginAndDeliver(account) {
 function historyBindingForUpdate(account) {
     const stopped = automationStopped(account);
     const loginStateConflict = account.lastErrorCode === 'invalid_state' && account.lastHTTPStatus === 409;
-    if (!canReloginHistory(account) || (stopped && !(stopped.code === 'login' && loginStateConflict)) || account.sub2Policy !== 'eligible' ||
+    const manualEmailRetry = ['email_verification_required', 'email_code_wait_timeout', 'email_manual_entry_timeout', 'email_challenge_expired'].includes(account.lastErrorCode);
+    if (!canReloginHistory(account) || (stopped && !(stopped.code === 'login' && (loginStateConflict || manualEmailRetry))) || account.sub2Policy !== 'eligible' ||
         !Number.isSafeInteger(account.credentialVersion) || account.credentialVersion <= 0 ||
         !historySub2Configured || !historyImportsAvailable || historyPoolState(account).kind !== 'present') return null;
     const binding = historyImports.get(account.id), state = account.sub2Status;
@@ -3967,13 +3968,35 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
     historyBusyID = id;
     account.reloginMessage = '正在重新登录…';
     renderHistory();
+    const form = document.getElementById('historyEmailCodeForm');
+    const progress = { message: account.reloginMessage, stage: '' };
+    const renderProgress = () => {
+        const waiting = Boolean(progress.manualEmailChallenge);
+        if (form.hidden && waiting) {
+            document.getElementById('historyEmailCodeLabel').textContent = `请输入 ${account.email} 本次登录的邮箱验证码`;
+            form.hidden = false;
+            form.elements.namedItem('code').focus();
+        } else if (!form.hidden && !waiting) {
+            form.hidden = true;
+            form.reset();
+            form.querySelector('button').disabled = false;
+            form.querySelector('[role="status"]').textContent = '';
+        }
+        const row = historyAccounts.find(item => item.id === id);
+        if (row) row.reloginMessage = progress.message;
+        renderHistory();
+    };
+    form.onsubmit = event => {
+        event.preventDefault();
+        void submitManualEmailCode(progress, form, renderProgress);
+    };
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 210000);
+    const timeout = setTimeout(() => controller.abort(), 510000);
     try {
         const response = await adminFetch('/api/history/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-            body: JSON.stringify({ account_id: Number(id), auto_deliver: autoDeliver, manual_attempt: true,
+            body: JSON.stringify({ account_id: Number(id), auto_deliver: autoDeliver, manual_attempt: true, manual_email_code: true,
                 ...(expectedBinding ? { expected_binding_operation_id: expectedBinding.operation_id, expected_remote_account_id: expectedBinding.sub2_account_id,
                     expected_credential_version: expectedBinding.credential_version } : {}),
                 ...(deliveryOptions ? { delivery_options: deliveryOptions } : {}) }),
@@ -3984,12 +4007,7 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
             const payload = contentType.includes('json') ? await response.json().catch(() => ({})) : {};
             throw new Error(payload.message || `重新登录失败（HTTP ${response.status}）`);
         }
-        const finalData = await consumeLoginStream(response, {
-            stage: '',
-            stageStartedAt: null,
-            message: account.reloginMessage,
-            timings: {}
-        });
+        const finalData = await consumeLoginStream(response, progress, renderProgress);
         const latest = historyAccounts.find(item => item.id === id);
         if (!latest || terminalHistoryAccount(latest)) return { success: false, error: '账号已移除或已停止使用' };
         if (!finalData.success) {
@@ -4008,6 +4026,7 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
         return { success: false, error: account.reloginMessage };
     } finally {
         clearTimeout(timeout);
+        form.onsubmit = null;
         historyBusyID = '';
         renderHistory();
     }
@@ -4133,7 +4152,7 @@ async function batchReloginHistory() {
     const skipped = historySelectedIDs.size - ids.length;
     const proxyLabel = '优先使用各账号在 Sub2 的当前代理，不可达时尝试其备用节点；未交付账号沿用已有线路';
     const estimate = `默认最长约 ${ids.length * 3} 分钟`;
-    const summary = `将按顺序复活 ${ids.length} 个账号，登录结果仅保存到 AUTH。${proxyLabel}，${estimate}（按单账号 3 分钟上限）。${skipped > 0 ? `另有 ${skipped} 个选中账号当前不可复活，将跳过。` : ''}\n\n是否继续？`;
+    const summary = `将按顺序复活 ${ids.length} 个账号，登录结果仅保存到 AUTH。${proxyLabel}，${estimate}（按单账号 3 分钟估算）。如需手填邮箱验证码，当前账号最多等待 5 分钟。${skipped > 0 ? `另有 ${skipped} 个选中账号当前不可复活，将跳过。` : ''}\n\n是否继续？`;
     if (!await confirmAction({ title: '批量复活账号', message: summary, confirmLabel: '开始复活' }) || historyActionsLocked()) return;
 
     historyBatchRunning = true;
@@ -4466,7 +4485,6 @@ async function runAccounts(targetAccounts) {
         account.stage = '';
         account.stageStartedAt = null;
         account.timings = {};
-        account.manualEmailCodeOnly = targetAccounts.length === 1 && !account.email_code_url;
         account.deliveryReceipt = null;
         account.delivery = null;
     }
@@ -4603,7 +4621,7 @@ async function loginAccount(account, proxy, signal) {
                     password: account.password,
                     totp_secret: account.totp_secret,
                     email_code_url: account.email_code_url,
-                    ...(account.email_code_url || account.manualEmailCodeOnly ? { manual_email_code: true } : {}),
+                    manual_email_code: true,
                     proxy,
                     auto_deliver: account.autoDeliver === true,
                     ...(account.plusBatch ? { plus_batch: account.plusBatch } : {}),
@@ -4695,7 +4713,7 @@ async function loginAccount(account, proxy, signal) {
 // Consume the SSE response used by a history-account re-login. The normal
 // batch path keeps its richer progress bookkeeping; this helper only updates
 // the history row while preserving the same result/error payload.
-async function consumeLoginStream(response, account) {
+async function consumeLoginStream(response, account, renderProgress) {
     if (!response.body) throw new Error('实时进度连接不可用');
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -4713,9 +4731,11 @@ async function consumeLoginStream(response, account) {
         if (event.type === 'progress') {
             account.stage = event.stage || account.stage || '';
             account.message = event.message || '正在处理…';
-            const row = historyAccounts.find(item => item.id === historyBusyID);
-            if (row) row.reloginMessage = account.message;
-            renderHistory();
+            renderProgress();
+        } else if (event.type === 'manual_email_code') {
+            account.manualEmailChallenge = event.challenge_id;
+            account.message = '等待手填邮箱验证码';
+            renderProgress();
         } else if (event.type === 'result') {
             finalData = event;
         }
@@ -4731,6 +4751,10 @@ async function consumeLoginStream(response, account) {
             if (done) break;
         }
     } finally {
+        if (account.manualEmailChallenge) {
+            delete account.manualEmailChallenge;
+            renderProgress();
+        }
         await reader.cancel().catch(() => {});
         reader.releaseLock();
     }
@@ -4827,7 +4851,7 @@ function renderStatus() {
     accounts.forEach(account => updateStatusRow(account, statusRows.get(String(account.id))));
 }
 
-async function submitManualEmailCode(account, form) {
+async function submitManualEmailCode(account, form, render = renderStatus) {
     const challengeID = account.manualEmailChallenge;
     const input = form.elements.namedItem('code');
     const button = form.querySelector('button');
@@ -4850,14 +4874,14 @@ async function submitManualEmailCode(account, form) {
             if (response.status === 410) {
                 delete account.manualEmailChallenge;
                 account.message = data.message || '本次验证码提交已结束';
-                renderStatus();
+                render();
                 return;
             }
             throw new Error(data.message || '验证码提交失败');
         }
         delete account.manualEmailChallenge;
         account.message = '验证码已提交，正在验证';
-        renderStatus();
+        render();
     } catch (error) {
         if (account.manualEmailChallenge !== challengeID) return;
         feedback.textContent = error.message;

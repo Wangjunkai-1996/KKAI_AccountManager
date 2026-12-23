@@ -2695,6 +2695,13 @@
                 <span class="history-selection-status" id="accountTableSummary" role="status" aria-live="polite"></span>
             </div>
             <p class="history-batch-status" id="historyBatchStatus" role="status" aria-live="polite" hidden></p>
+            <form class="status-email-code" id="historyEmailCodeForm" hidden>
+                <label for="historyEmailCodeInput" id="historyEmailCodeLabel"></label>
+                <input id="historyEmailCodeInput" name="code" type="text" inputmode="numeric" autocomplete="off" spellcheck="false"
+                    maxlength="6" required pattern="[0-9]{6}" placeholder="6 位验证码">
+                <button class="btn-secondary" type="submit">确认</button>
+                <span class="status-message" role="status"></span>
+            </form>
             <div class="account-table-heading" aria-hidden="true"><span>选择</span><span>账号</span><span>AUTH</span><span>Sub2 调度</span><span>状态来源</span><span>使用额度</span><span>交付/恢复</span><span>最近成功</span><span>操作</span></div>
             <div class="history-grid" id="historyGrid">
                 <div class="empty-state"><p>正在加载账号…</p></div>

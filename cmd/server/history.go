@@ -47,6 +47,7 @@ func initLoginHistory(dbPath, keyPath string) error {
 type historyLoginRequest struct {
 	*store.HistoryBindingExpectation
 	ManualAttempt   bool                   `json:"manual_attempt"`
+	ManualEmailCode bool                   `json:"manual_email_code"`
 	DeliveryOptions *store.DeliveryOptions `json:"delivery_options,omitempty"`
 	AutoDeliver     bool                   `json:"auto_deliver"`
 	AccountID       int64                  `json:"account_id"`
@@ -416,6 +417,9 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 
 			logLogin := func(ctx context.Context) (*login.LoginResult, error) {
 				return service.LoginWithProxiesContext(ctx, loginReq.Email, loginReq.Password, loginReq.TotpSecret, loginReq.Proxy, loginReq.UpstreamProxy)
+			}
+			if req.ManualEmailCode {
+				r = r.WithContext(context.WithValue(r.Context(), manualEmailStreamKey{}, true))
 			}
 			serveLoginStream(w, r, func(ctx context.Context) (*login.LoginResult, error) {
 				if req.ManualAttempt {
