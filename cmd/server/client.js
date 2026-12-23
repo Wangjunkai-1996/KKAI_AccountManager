@@ -164,6 +164,8 @@ const historyDetailPanel = historyDetail.querySelector('[role="dialog"]') || his
 const historyDetailTitle = document.getElementById('historyDetailTitle');
 const historyDetailBody = document.getElementById('historyDetailBody');
 const historyDetailClose = document.getElementById('historyDetailClose');
+const historyDetailLoginProgress = document.getElementById('historyDetailLoginProgress');
+const historyDetailEmailCode = document.getElementById('historyDetailEmailCode');
 const historyRecoveryPopover = document.getElementById('historyRecoveryPopover');
 const historyRecoveryPopoverTitle = document.getElementById('historyRecoveryPopoverTitle');
 const historyRecoveryPopoverBody = document.getElementById('historyRecoveryPopoverBody');
@@ -173,6 +175,8 @@ const historySelectAll = document.getElementById('historySelectAll');
 const historyBatchReloginBtn = document.getElementById('historyBatchReloginBtn');
 const historySelectionStatus = document.getElementById('historySelectionStatus');
 const historyBatchStatus = document.getElementById('historyBatchStatus');
+const historyEmailCodeForm = document.getElementById('historyEmailCodeForm');
+const historyEmailCodeInput = document.getElementById('historyEmailCodeInput');
 const historyClearSelectionBtn = document.getElementById('historyClearSelectionBtn');
 const historyBatchDeleteBtn = document.getElementById('historyBatchDeleteBtn');
 const historyBatchImportBtn = document.getElementById('historyBatchImportBtn');
@@ -246,6 +250,7 @@ let historyLoading = false;
 let historyLoadPromise = null;
 let historyRefreshRequested = null;
 let historyBusyID = '';
+let historyReloginProgress = null;
 let historyPage = 1;
 let historyPageSize = 20;
 let historyBatchRunning = false;
@@ -832,6 +837,8 @@ historyGrid.addEventListener('click', event => {
     if (!id) return;
     if (button.dataset.historyAction === 'manage-activation') {
         plusActivation.open([id],button);
+    } else if (button.dataset.historyAction === 'email-code') {
+        if (historyBusyID === id && historyReloginProgress?.manualEmailChallenge) historyEmailCodeInput.focus();
     } else if (button.dataset.historyAction === 'recovery-history') {
         toggleHistoryRecoveryPopover(id, button);
     } else if (button.dataset.historyAction === 'relogin' || button.dataset.historyAction === 'relogin-deliver') {
@@ -903,6 +910,11 @@ historyGrid.addEventListener('change', event => {
     historyGrid.querySelector(`[data-history-select][data-history-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
 });
 historyDetailClose.addEventListener('click', closeHistoryDetails);
+historyDetailEmailCode.addEventListener('click', () => {
+    if (historyDetailID !== historyBusyID || !historyReloginProgress?.manualEmailChallenge) return;
+    closeHistoryDetails();
+    historyEmailCodeInput.focus();
+});
 historyDetail.addEventListener('click', event => {
     if (event.target.closest('[data-history-detail-close]')) closeHistoryDetails();
 });
@@ -3419,6 +3431,7 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
 
 function renderHistory() {
     syncOpenHistoryCost();
+    renderHistoryDetailLoginProgress();
     renderHistoryPlanFilter();
     renderHistoryAttention();
     const focused = document.activeElement;
@@ -3504,6 +3517,8 @@ function renderHistory() {
         const deleted = account.status === 'deleted';
         const deactivated = ['deactivated', 'deleted_or_deactivated'].includes(account.status);
         const busy = historyBusyID === account.id;
+        const relogin = busy ? historyReloginProgress : null;
+        const waitingForCode = Boolean(relogin?.manualEmailChallenge);
         const stopped = automationStopped(account);
         const displayName = historyAccountName(account);
         const selected = historySelectedIDs.has(account.id);
@@ -3576,16 +3591,17 @@ function renderHistory() {
                 <div class="history-row-sub2"><span class="history-row-label">Sub2 调度</span>${renderSub2Status(account)}${pool.kind !== 'present' && !(account.sync && pool.kind === 'unknown') ? `<span class="history-account-number">${escapeHTML(pool.label)}</span>` : ''}</div>
                 <div class="history-row-source"><span class="history-row-label">状态来源</span>${renderAccountStatusSource(account)}</div>
                 <div class="history-row-quota"><span class="history-row-label">使用额度</span>${renderQuotaSummary(account)}${renderHistoryCost(account)}<p class="history-task-status" data-activation-row="${escapeHTML(account.id)}" hidden></p></div>
-                <div class="history-row-workflow"><span class="history-row-label">交付 / 恢复</span><span class="history-workflow-state">${escapeHTML(workflow)}</span>
+                <div class="history-row-workflow"><span class="history-row-label">交付 / 恢复</span><span class="history-workflow-state">${escapeHTML(relogin?.message || workflow)}</span>
                     ${delivery?.id ? `<p class="history-task-status">${escapeHTML(deliveryTimingText(delivery))}</p>` : ''}
                     ${primaryProblem || recoveryHTML || automationHTML ? `<details class="history-diagnostics ${primaryProblem ? 'is-alert' : ''}" data-history-details="diagnostics-${escapeHTML(account.id)}"><summary><span>${escapeHTML(primaryProblem || '查看进度与记录')}</span></summary><div class="history-diagnostics-body">${diagnostics.map(line => `<p class="history-error">${line}</p>`).join('')}${automationHTML}${recoveryHTML}<p class="history-task-status">登录尝试 ${Number.isFinite(account.attemptCount) ? account.attemptCount : 0} 次 · 最近尝试 ${formatHistoryTime(account.lastAttemptAt || account.updatedAt)}</p></div></details>` : ''}
                     ${account.recoveryCount || account.recoveryAttemptCount ? `<button class="history-recovery-count" type="button" data-history-action="recovery-history" data-history-id="${escapeHTML(account.id)}" aria-expanded="false" aria-controls="historyRecoveryPopover" aria-haspopup="dialog" aria-label="${escapeHTML(historyAccountName(account))}，${escapeHTML(recoverySummary)}，查看复活记录" title="${account.recoveryAttemptCount} 次恢复尝试；悬停、聚焦或点击查看记录" ${historyLoadError ? 'disabled' : ''}>↻ ${escapeHTML(recoverySummary)}</button>` : ''}
                 </div>
                 <div class="history-row-time"><span class="history-row-label">最近成功</span>${formatHistoryTime(account.lastSuccessAt)}</div>
                 <div class="history-row-actions history-actions">
-                    ${canReauthorizeAndDeliver && updateBinding ? `<button class="btn-secondary history-primary-action" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyLoadError ? 'title="点击后核对原绑定"' : ''} ${historyActionsLocked({ allowStaleBinding: true }) || busy ? 'disabled' : ''}>重新授权并交付 Sub2</button>` : recoveryButton}
+                    ${waitingForCode ? `<button class="btn-secondary history-primary-action" type="button" data-history-action="email-code" data-history-id="${escapeHTML(account.id)}" aria-controls="historyEmailCodeForm">输入邮箱验证码</button>`
+                        : canReauthorizeAndDeliver && updateBinding ? `<button class="btn-secondary history-primary-action" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${bindingAttributes} ${historyLoadError ? 'title="点击后核对原绑定"' : ''} ${historyActionsLocked({ allowStaleBinding: true }) || busy ? 'disabled' : ''}>重新授权并交付 Sub2</button>` : recoveryButton}
                     ${!official && !discarded && importState === 'cleanup_quarantined' && historyImports.get(account.id)?.id ? `<button class="btn-secondary" type="button" data-history-action="reconcile" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !historySub2Configured || !historyImportsAvailable ? 'disabled' : ''}>核对原绑定</button>` : ''}
-                    <button class="btn-secondary" type="button" data-history-action="details" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>查看详情</button>
+                    <button class="btn-secondary" type="button" data-history-action="details" data-history-id="${escapeHTML(account.id)}" ${(historyActionsLocked() || busy) && !relogin ? 'disabled' : ''}>查看详情</button>
                     ${official || discarded ? '' : `<details class="history-more" data-history-details="actions-${escapeHTML(account.id)}">
                         <summary>更多</summary>
                         <div class="history-more-menu">
@@ -3594,7 +3610,7 @@ function renderHistory() {
                             ${copyRefreshButton}
                             ${stopped ? `<div class="history-more-status" role="status">${escapeHTML(stopped.label)}。${recentLoginFailure ? `${escapeHTML(recentLoginFailure)}${errorCode}${errorHTTPStatus}。` : ''}${official ? '官方终态账号不再提供登录或人工核对。' : stopped.code === 'cleanup_quarantined' ? '可点“核对原绑定”查看并处理原关联。' : stopped.code === 'free_local' ? '可用 Free 账号按自动供应开关接入生图号池；排队、可生图或暂停状态请在“Free 号池”查看。' : stopped.code === 'missing' ? '可仅重新登录 AUTH；也可明确选择“重新登录并导入 Sub2”重建。' : stopped.code === 'unmatched' ? (canImport ? '可使用当前 AUTH 登录结果首次交付。' : '') : '可更新资料后手动重试；每次点击仅尝试一次，失败仍暂停。'}</div>` : ''}
                             ${stopped?.code === 'missing' ? '' : `<button class="btn-secondary" type="button" data-history-action="credentials" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || account.status === 'running' ? 'disabled' : ''}>更新资料</button>`}
-                            ${canReloginHistory(account) || busy ? `<button class="btn-secondary" type="button" data-history-action="relogin" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !canReloginHistory(account) ? 'disabled' : ''}>${busy ? '<span class="spinner"></span> 登录中' : '仅重新登录 AUTH'}</button>` : ''}
+                            ${!waitingForCode && (canReloginHistory(account) || busy) ? `<button class="btn-secondary" type="button" data-history-action="relogin" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy || !canReloginHistory(account) ? 'disabled' : ''}>${busy ? '<span class="spinner"></span> 登录中' : '仅重新登录 AUTH'}</button>` : ''}
                             ${canReauthorizeAndDeliver && !updateBinding ? `<button class="btn-secondary" type="button" data-history-action="relogin-deliver" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并交付</button>` : ''}
                             ${canReimportRemoteMissing(account) ? `<button class="btn-secondary" type="button" data-history-action="reimport" data-history-id="${escapeHTML(account.id)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>重新登录并导入 Sub2</button>` : ''}
                             ${canRetryDelivery ? `<button class="btn-secondary" type="button" data-history-action="delivery-retry" data-history-id="${escapeHTML(account.id)}" data-delivery-id="${delivery.id}" data-intent-revision="${delivery.intent_revision}" data-credential-version="${deliveryVersion(delivery)}" ${historyActionsLocked() || busy ? 'disabled' : ''}>重试交付 #${delivery.id}</button>` : ''}
@@ -3711,6 +3727,18 @@ function historyDetailIsVisible(node) {
     return true;
 }
 
+function renderHistoryDetailLoginProgress() {
+    if (historyDetail.hidden) return;
+    const progress = historyDetailID === historyBusyID ? historyReloginProgress : null;
+    const account = historyAccounts.find(item => item.id === historyDetailID);
+    const stage = stageNames[progress?.stage];
+    const message = progress?.message || account?.reloginMessage || '';
+    const text = stage ? `${stage} · ${message}` : message;
+    if (historyDetailLoginProgress.textContent !== text) historyDetailLoginProgress.textContent = text;
+    historyDetailLoginProgress.hidden = !text;
+    historyDetailEmailCode.hidden = !progress?.manualEmailChallenge;
+}
+
 function historyDetailCanRestoreFocus(trigger) {
     if (!trigger || trigger.disabled || !historyDetailIsVisible(trigger) || trigger.isConnected === false) return false;
     const id = String(trigger.dataset?.historyId || '');
@@ -3748,6 +3776,7 @@ async function openHistoryDetails(id, trigger = null) {
     historyDetail.hidden = false;
     historyDetailPanel.focus?.({ preventScroll: true });
     historyDetailTitle.textContent = historyAccountName(account);
+    renderHistoryDetailLoginProgress();
     historyDetailBody.innerHTML = '<div class="empty-state"><p>正在加载详情…</p></div>';
     const controller = new AbortController();
     let timedOut = false;
@@ -3966,26 +3995,25 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
     historyRefreshTokens.delete(String(id));
     account.refreshToken = '';
     historyBusyID = id;
-    account.reloginMessage = '正在重新登录…';
-    renderHistory();
-    const form = document.getElementById('historyEmailCodeForm');
-    const progress = { message: account.reloginMessage, stage: '' };
+    const progress = { message: '正在重新登录…', stage: '' };
+    historyReloginProgress = progress;
+    const form = historyEmailCodeForm;
     const renderProgress = () => {
         const waiting = Boolean(progress.manualEmailChallenge);
-        if (form.hidden && waiting) {
+        const showInput = form.hidden && waiting;
+        if (showInput) {
             document.getElementById('historyEmailCodeLabel').textContent = `请输入 ${account.email} 本次登录的邮箱验证码`;
             form.hidden = false;
-            form.elements.namedItem('code').focus();
         } else if (!form.hidden && !waiting) {
             form.hidden = true;
             form.reset();
             form.querySelector('button').disabled = false;
             form.querySelector('[role="status"]').textContent = '';
         }
-        const row = historyAccounts.find(item => item.id === id);
-        if (row) row.reloginMessage = progress.message;
         renderHistory();
+        if (showInput && historyDetail.hidden) historyEmailCodeInput.focus();
     };
+    renderHistory();
     form.onsubmit = event => {
         event.preventDefault();
         void submitManualEmailCode(progress, form, renderProgress);
@@ -4027,6 +4055,7 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
     } finally {
         clearTimeout(timeout);
         form.onsubmit = null;
+        historyReloginProgress = null;
         historyBusyID = '';
         renderHistory();
     }
@@ -4712,7 +4741,7 @@ async function loginAccount(account, proxy, signal) {
 
 // Consume the SSE response used by a history-account re-login. The normal
 // batch path keeps its richer progress bookkeeping; this helper only updates
-// the history row while preserving the same result/error payload.
+// the history row and details while preserving the same result/error payload.
 async function consumeLoginStream(response, account, renderProgress) {
     if (!response.body) throw new Error('实时进度连接不可用');
     const reader = response.body.getReader();
@@ -4734,6 +4763,7 @@ async function consumeLoginStream(response, account, renderProgress) {
             renderProgress();
         } else if (event.type === 'manual_email_code') {
             account.manualEmailChallenge = event.challenge_id;
+            account.stage = 'email';
             account.message = '等待手填邮箱验证码';
             renderProgress();
         } else if (event.type === 'result') {
