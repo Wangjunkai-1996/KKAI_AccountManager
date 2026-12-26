@@ -1,0 +1,142 @@
+{
+  "admin_guard": {
+    "/": 303,
+    "/api/history": 401,
+    "/api/login/stream": 401,
+    "/login": 200
+  },
+  "binary_sha256": "f347af85e7e23b631969c15a13e748da57bbba6a062344a3be47987822a9a0ae",
+  "candidate_database_integrity": "ok",
+  "candidate_pid": 265230,
+  "candidate_runtime": {
+    "output_file": "/opt/openai-login/releases/20261226T055446Z-batch-relogin/CANDIDATE_RUNTIME.txt",
+    "release": "/opt/openai-login/releases/20261226T055446Z-batch-relogin",
+    "returncode": 0,
+    "smoke": "/opt/openai-login/releases/20261226T055446Z-batch-relogin/kkai-auth-login-smoke"
+  },
+  "health": {
+    "max_concurrent": 1,
+    "status": "ok",
+    "sub2_configured": false,
+    "time": "2026-12-26T05:56:20Z"
+  },
+  "ready": {
+    "database_ready": true,
+    "status": "ready",
+    "sub2_configured": false
+  },
+  "recovery_settings": {
+    "auto_check_batch_id": "",
+    "auto_recovery_enabled": false,
+    "blocked_reason": "Sub2 \u6062\u590d\u670d\u52a1\u672a\u914d\u7f6e",
+    "enabled": false,
+    "inspection": {
+      "alerts": [
+        "\u5de1\u68c0\u672a\u914d\u7f6e"
+      ],
+      "attempt_seq": 0,
+      "complete": false,
+      "complete_seq": 0,
+      "counts": null,
+      "destination": "",
+      "last_complete_at": null,
+      "scope": {
+        "category": "",
+        "mode": "observe",
+        "remote_id": 0
+      },
+      "unresolved_writes": null
+    },
+    "interval_seconds": 60,
+    "last_effective_at": null,
+    "last_effective_seq": 0,
+    "last_error": "",
+    "last_scan": null,
+    "last_scan_at": null,
+    "monitor_instance": "GAPIBOWPICBKWPUN6BHSB7ITR2",
+    "next_scan_at": null,
+    "recheck_overdue_seconds": null,
+    "running": false,
+    "scan_seq": 0,
+    "scanning": false,
+    "success": true,
+    "summary": ""
+  },
+  "release_id": "20261226T055446Z-batch-relogin",
+  "rollback_compatibility": {
+    "behavior": {
+      "binary_sha256": "6dc3b11c6c94f351319f4c58206b3cdcf1cb2c6c94da07e266f49bcccc952d84",
+      "direct_credential_http": [
+        500,
+        500,
+        500
+      ],
+      "mode": "image_disabled_direct_accounts_read_only",
+      "ordinary_credential_http": 200,
+      "ordinary_credential_revision": 1,
+      "protected_counts": {
+        "account_credential_repairs": 0,
+        "accounts": 985,
+        "image_bindings": 986,
+        "image_tasks": 3385,
+        "login_attempts": 14
+      },
+      "protected_sha256": "f1b141f6b00ee6956b6988c25b127142ae558f33962b72aef53cb4afeda20be0",
+      "protected_state_unchanged": true
+    },
+    "health": {
+      "max_concurrent": 1,
+      "status": "ok",
+      "sub2_configured": false,
+      "time": "2026-12-26T05:56:51Z"
+    },
+    "process": {
+      "image_integration_disabled": true,
+      "pid": 271040,
+      "sub2_integration_disabled": true
+    },
+    "ready": {
+      "database_ready": true,
+      "status": "ready",
+      "sub2_configured": false
+    },
+    "upgrade_after_explicit_release": {
+      "database_ready": true,
+      "status": "ready",
+      "sub2_configured": false
+    }
+  },
+  "rollback_release": "/opt/openai-login/releases/20261224T085923Z-login-receipts",
+  "rollback_runtime": {
+    "output_file": "/opt/openai-login/releases/20261226T055446Z-batch-relogin/ROLLBACK_RUNTIME.txt",
+    "release": "/opt/openai-login/releases/20261224T085923Z-login-receipts",
+    "returncode": 0,
+    "smoke": "/opt/openai-login/releases/20261224T085923Z-login-receipts/kkai-auth-login-smoke"
+  },
+  "static_sha256": {
+    "/": {
+      "sha256": "9f7088ca5a5b6f3f1265daf6aa1d1a9268902a736440355ee14a384a7e1832f1",
+      "status": 200
+    },
+    "/api/client.js": {
+      "sha256": "5a38e4ce95cf8aed9c8314815127b3732d658dd1799ca846e9a28fe23169eed5",
+      "status": 200
+    },
+    "/api/image-batch-login.js": {
+      "sha256": "038b06e551cac613aefe8e35ad3237c69ec2c9c6907ad20cfa10b32a66caf541",
+      "status": 200
+    }
+  },
+  "workspace_migration": {
+    "backup_sha256": "7551d61f4bb6c7090bf7a42f2583532274d1477897437e3e8c361b6df0258578",
+    "counts": {
+      "correct": 19,
+      "isolate_bindings": 0,
+      "locked": 316
+    },
+    "migration_id": "workspace-reclassification-v1",
+    "mode": "already_applied",
+    "preview_sha256": "95f31c51062be755d0e5a67c65c5d8600c433694835daa0e92e0619eb3982e26",
+    "script_sha256": "357091c073300d57c12725acf9f0bd78863bfd3a9318c72996a502370cef27ac"
+  }
+}
