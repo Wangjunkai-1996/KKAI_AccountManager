@@ -217,7 +217,7 @@ def runtime_smoke(release: Path, pid: int, output: Path):
 def static_hashes(routes):
     result = {}
     for route in sorted({"/", "/api/client.js"} | set(routes)):
-        if route not in ("/", "/api/client.js", "/api/image-batch-login.js"):
+        if route not in ("/", "/api/client.js", "/api/image-batch-login.js", "/api/relogin-batches.js"):
             raise RuntimeError("unexpected staged static route")
         with open_local("http://127.0.0.1:18082" + route, timeout=10) as r:
             body = r.read()

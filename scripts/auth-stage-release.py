@@ -376,6 +376,11 @@ def stage(args):
         if status != 200:
             raise RuntimeError(f"candidate recovery settings HTTP {status}")
         require_idle_candidate_monitor(settings)
+        status, batch_state = get_json("/api/relogin-batches", 28082)
+        if status != 200 or batch_state.get("worker_running") is not False or any(
+                count for batch in batch_state.get("batches", []) for state, count in batch.get("counts", {}).items()
+                if state in ("queued", "running", "delivering", "review")):
+            raise RuntimeError("candidate original-account batches must be disabled and inert")
         pid, env = process_for_release(release)
         candidate_runtime = runtime_check(release, release / "kkai-auth-login-smoke", env, release / "CANDIDATE_RUNTIME.txt")
         # Verify the rollback release with the same service identity/display while the
@@ -422,7 +427,7 @@ def stage(args):
             stop_group(upgrade_proc); upgrade_handle.close()
 
         static = {}
-        for route in ("/", "/api/client.js", "/api/image-batch-login.js"):
+        for route in ("/", "/api/client.js", "/api/image-batch-login.js", "/api/relogin-batches.js"):
             with open_local(f"http://127.0.0.1:28082{route}", timeout=10) as response:
                 static[route] = {"status": response.status, "sha256": hashlib.sha256(response.read()).hexdigest()}
         evidence = {"release_id": release_id, "rollback_release": str(current), "binary_sha256": digest(release / "openai-login-web"),
@@ -431,7 +436,7 @@ def stage(args):
                     "rollback_compatibility": {"ready": old_ready, "health": old_health,
                         "process": rollback_process, "behavior": rollback_behavior,
                         "upgrade_after_explicit_release": upgrade_ready}, "static_sha256": static,
-                    "candidate_pid": pid}
+                    "candidate_pid": pid, "batch_worker_disabled": True}
         (release / "CANDIDATE_ACCEPTANCE.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chown(release / "CANDIDATE_ACCEPTANCE.json", 0, 0); os.chmod(release / "CANDIDATE_ACCEPTANCE.json", 0o644)
         print(json.dumps(evidence, ensure_ascii=False, sort_keys=True))
