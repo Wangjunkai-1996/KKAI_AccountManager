@@ -1,0 +1,20 @@
+{
+  "deployment_started_at": "2026-12-26T08:48:41Z",
+  "reviewed_at": "2026-12-26T08:55:11.079446+00:00",
+  "original_error_counts": {
+    "panic": 0,
+    "fatal": 0,
+    "database_locked": 0,
+    "storage_failure": 0,
+    "listen_failure": 0,
+    "browser_runtime_permission": 0,
+    "login_failed": 28,
+    "oauth_401": 0,
+    "oauth_403": 0,
+    "oauth_5xx": 0
+  },
+  "email_required_log_lines": 28,
+  "canceled_log_lines": 0,
+  "other_login_failure_lines": 0,
+  "note": "User batch testing overlapped acceptance. Expected email challenges and user cancellation reviewed separately; no real login started by release verification."
+}

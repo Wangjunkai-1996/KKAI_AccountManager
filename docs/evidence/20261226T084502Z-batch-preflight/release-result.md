@@ -1,10 +1,28 @@
-# 批量重登前置检查修复 · 延迟验收待续
+# 批量重登前置检查修复 · 发布验收
 
-修复版 `20261226T084502Z-batch-preflight` 已于 2026-12-26 08:48:41 UTC 开始切换，实际进程已确认运行此版本。候选、浏览器运行环境、旧版数据库兼容和即时验收通过。
+发布 `20261226T084502Z-batch-preflight` 已完成。2026-12-26 08:48:41 UTC 开始切换，08:58:32 UTC（北京时间 16:58:32）最终验收通过。目标 `sys1` / `ovh-sys1-prod`，入口 https://auth.kkrich.ltd 。
 
-**尚不能标记发布完成**：延迟检查期间有用户批量登录在途，错误窗口记录 `email_verification_required`。截至本次只读日志核对，18 条登录失败日志均属于此类，其他服务错误为零；发布脚本严格的 `login_failed=0` 门禁阻止继续。没有自动回滚，原 Plus 自动派发暂时保持暂停。已请求用户暂停批次，收到确认后持发布锁复核空闲、保留原窗口分类证据，以新观察窗口续做延迟检查和独立盘点，通过后恢复原设置。
+## 结果
 
-续验脚本已准备并上传但尚未执行：`/tmp/20261226T084502Z-batch-preflight/finish-acceptance.py`。需先核对用户暂停确认、实际版本/进程、在途计数与原开关记录；不得重复切换或重放迁移。原始初次发布日志保存于同目录 `deploy.log`（本地），正式 release 已有 `ACCEPTANCE.json` 和 `ACTIVATION_BEFORE.json`。完整最终验收数据尚未生成。
+- 候选、新旧版浏览器环境、旧版数据库兼容、即时验收、延迟检查及独立盘点全部通过。实际进程运行修复版，`active/running`、`NRestarts=0`。
+- 第 36817 代独立核对 427 个远端账号、140 个业务异常，集合与巡检一致；这不是账号全部恢复的证明。
+- 有效路由、公开认证边界、4 个 HTTP 代理选项、10 个分组选项及原绑定状态回读通过。
+- 原自动派发恢复为 `enabled=true`。数据库备份 `/var/lib/openai-login/backups/accounts-before-20261226T084502Z-batch-preflight.db` 完整性 `ok`，DB/key 权限 `0600`，备份 key 与正式 key 一致；前版及浏览器运行环境保留。
+- 运行二进制 SHA-256：`2a0ebb8b0d6b9658fa65fd72a243e9bb2ed13f6d646f077da0085b4572c4cdbb`。
+
+## 用户测试与续验窗口
+
+首次延迟检查期间有用户批量登录在途，严格错误窗口被邮箱验证码业务结果触发而退出。完整原窗口复核保留 28 条 `email_verification_required` 日志，其他登录失败 0 条，服务错误为零；日志条数不等于独立账号数。
+
+用户明确确认已暂停/关闭批次后，核对所有在途计数为零。持同一发布锁核对实际版本、二进制、候选和原设置，不重启、不重复切换、不重放迁移。从 2026-12-26T08:55:11.079648+00:00 开始新的观察窗口，十类错误均为零，完整巡检及独立盘点通过，之后恢复原自动派发。所有初次日志及续验记录保留。
+
+续验命令（通过）：
+
+```sh
+ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 sys1 'sudo -n env OPENAI_LOGIN_ADMIN_CONFIG=/var/lib/openai-login/data/admin.json python3 -B /tmp/20261226T084502Z-batch-preflight/finish-acceptance.py'
+```
+
+[最终验收数据](FINAL_ACCEPTANCE.json) · [业务失败分类](BUSINESS_LOGIN_REVIEW.json) · [候选验收](CANDIDATE_ACCEPTANCE.json)。原始日志、源码指纹、源码补丁及执行工具保存在对应服务器 release 目录。
 
 ## 修正内容
 
