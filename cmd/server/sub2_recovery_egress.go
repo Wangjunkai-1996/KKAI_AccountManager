@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,10 +53,17 @@ func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account 
 	var selected sub2EgressRoute
 	for _, route := range routes {
 		if (primary > 0 && route.ID == primary) || (legacy > 0 && route.ProxyID != nil && *route.ProxyID == legacy) {
-			if selected.ID != 0 || route.Kind != "proxy" {
+			if selected.ID != 0 || (route.Kind != "proxy" && route.Kind != "direct") {
 				return "", unavailable
 			}
 			selected = route
+		}
+	}
+	var expectedIP netip.Addr
+	if selected.Kind == "direct" {
+		expectedIP, err = netip.ParseAddr(strings.TrimSpace(selected.PublicIP))
+		if err != nil || !expectedIP.Is4() || !expectedIP.IsGlobalUnicast() || expectedIP.IsPrivate() {
+			return "", unavailable
 		}
 	}
 	route, err := s.resolveEgressRoute(ctx, selected)
@@ -68,6 +76,12 @@ func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account 
 	}
 	if err != nil || !result.Reachable || result.HTTPStatus == http.StatusProxyAuthRequired {
 		return "", unavailable
+	}
+	if selected.Kind == "direct" {
+		observed, parseErr := netip.ParseAddr(result.PublicIP)
+		if parseErr != nil || result.Mode != "direct" || observed != expectedIP {
+			return "", unavailable
+		}
 	}
 	return route.ProxyURL, nil
 }

@@ -18,20 +18,29 @@ var errProxyConnectAuth = errors.New("proxy authentication required")
 // credentials or response bodies.
 type ProxyCheckResult struct {
 	Reachable  bool   `json:"reachable"`
+	PublicIP   string `json:"public_ip,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
 	Message    string `json:"message"`
 	ElapsedMS  int64  `json:"elapsed_ms"`
 	Mode       string `json:"mode"`
 }
 
-// CheckProxy tests the configured/request proxy with one bounded HTTP request.
+// CheckProxy tests connectivity and, for direct routes, observes public IPv4.
 // An empty proxy uses the service configuration and otherwise checks direct.
 func (s *Service) CheckProxy(ctx context.Context, proxy string) (ProxyCheckResult, error) {
 	config, err := s.loginConfig(proxy, "")
 	if err != nil {
 		return ProxyCheckResult{}, err
 	}
-	return checkProxyURL(ctx, proxyCheckURL, config.Proxy, config.UpstreamProxy)
+	started := time.Now()
+	result, err := checkProxyURL(ctx, proxyCheckURL, config.Proxy, config.UpstreamProxy)
+	if err == nil && result.Reachable && result.Mode == "direct" {
+		// Bound Sub2 direct routes must prove the same public IPv4 identity.
+		// Keep basic connectivity independent of IP-observer availability.
+		result.PublicIP, _ = directPublicIPv4(ctx, "https://api.ipify.org")
+	}
+	result.ElapsedMS = time.Since(started).Milliseconds()
+	return result, err
 }
 
 func checkProxyURL(parent context.Context, target, proxy, upstream string) (ProxyCheckResult, error) {

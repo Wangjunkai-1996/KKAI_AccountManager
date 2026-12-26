@@ -411,3 +411,33 @@ func TestRecoveryLoginUsesCurrentSub2EgressAndKeepsRemoteEgressUnchanged(t *test
 		})
 	}
 }
+
+func TestBoundAccountDirectRequiresMatchingPublicIP(t *testing.T) {
+	for _, tc := range []struct {
+		name, expected, observed, mode string
+		reachable, ok                  bool
+	}{
+		{"same IP", "51.81.109.154", "51.81.109.154", "direct", true, true},
+		{"different host", "51.81.109.154", "51.81.109.155", "direct", true, false},
+		{"observer unavailable", "51.81.109.154", "", "direct", true, false},
+		{"missing identity", "", "51.81.109.154", "direct", true, false},
+		{"IPv6 route", "2001:db8::1", "51.81.109.154", "direct", true, false},
+		{"private route", "10.0.0.1", "10.0.0.1", "direct", true, false},
+		{"proxy substituted", "51.81.109.154", "51.81.109.154", "proxy", true, false},
+		{"unreachable", "51.81.109.154", "51.81.109.154", "direct", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecoveryEgressFixture(t)
+			f.routes[1]["kind"], f.routes[1]["proxy_id"], f.routes[1]["public_ip"] = "direct", nil, tc.expected
+			got, err := f.service.boundAccountLoginProxy(context.Background(), f.account, f.binding, func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
+				if proxy != "direct" {
+					t.Error("changed bound exit")
+				}
+				return login.ProxyCheckResult{Reachable: tc.reachable, Mode: tc.mode, PublicIP: tc.observed}, nil
+			})
+			if (err == nil) != tc.ok || tc.ok && got != "direct" || !tc.ok && got != "" {
+				t.Fatalf("proxy=%q err=%v", got, err)
+			}
+		})
+	}
+}

@@ -102,3 +102,54 @@ func TestLoginDeliveryValidationSeparatesOriginalFromCreate(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryBoundDirectHTTPReachesLogin(t *testing.T) {
+	f := newRecoveryFixture(t, true)
+	ctx := context.Background()
+	if _, err := f.store.UpdateAccountRecoveryTask(ctx, f.task.ID, store.RecoveryCanceled, "fixture setup"); err != nil {
+		t.Fatal(err)
+	}
+	oldHistory, oldImporter := loginHistory, sub2Importer
+	loginHistory, sub2Importer = f.store, f.service.sub2
+	t.Cleanup(func() { loginHistory, sub2Importer = oldHistory, oldImporter })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/admin/egress-routes/assignable":
+			writeRecoveryEnvelope(w, map[string]any{"items": []any{map[string]any{"id": 9, "kind": "direct", "state": "active", "eligible": true, "public_ip": "51.81.109.154"}}})
+		case "/admin/accounts/901":
+			rec := httptest.NewRecorder()
+			f.handle(rec, r)
+			var data struct{ Data map[string]any }
+			if err := json.Unmarshal(rec.Body.Bytes(), &data); err != nil {
+				t.Error(err)
+				return
+			}
+			data.Data["egress_mode"] = "pool"
+			data.Data["proxy_id"] = nil
+			data.Data["egress_pool"] = map[string]any{"route_ids": []int{9}, "primary_route_id": 9}
+			writeRecoveryEnvelope(w, data.Data)
+		default:
+			f.handle(w, r)
+		}
+	}))
+	defer server.Close()
+	sub2Importer.baseURL, sub2Importer.client = server.URL, server.Client()
+	calls := 0
+	handler := historyLoginHandler(func(ctx context.Context, email, password, totp, proxy, upstream string) (*login.LoginResult, error) {
+		calls++
+		if proxy != "direct" || upstream != "" {
+			t.Error("original direct exit changed")
+		}
+		return nil, context.Canceled // No external OAuth traffic in this regression.
+	}, func(ctx context.Context, proxy string) (login.ProxyCheckResult, error) {
+		if proxy != "direct" {
+			t.Error("proxy substituted before login")
+		}
+		return login.ProxyCheckResult{Reachable: true, HTTPStatus: 403, Mode: "direct", PublicIP: "51.81.109.154"}, nil
+	})
+	body := fmt.Sprintf(`{"account_id":%d,"auto_deliver":true,"manual_email_code":true,"expected_binding_operation_id":"operation","expected_remote_account_id":901,"expected_credential_version":%d}`, f.account.ID, f.account.CredentialVersion)
+	response := callCheckAPI(handler, http.MethodPost, "/api/history/login", body)
+	if calls != 1 || response.Code != 200 || strings.Contains(response.Body.String(), "egress_unavailable") {
+		t.Fatalf("direct login blocked: calls=%d HTTP %d %s", calls, response.Code, response.Body.String())
+	}
+}
