@@ -59,3 +59,16 @@ go test ./cmd/server ./internal/store -run '^Test(BoundDeliveryGroup|HistorySele
 ```
 
 上述定向检查通过，覆盖邮箱策略只作用于派生上下文、原上下文仍可手填；分组意图持久化、下次登录不沿用、不可用于创建新账号、只在探测后改组，以及分组失效、写入未确认、回读不符、身份变化、凭据探测失败时保持暂停。完整套件未运行。
+
+## 批量入口拦截修正（2026-12-26）
+
+生产截图暴露两个测试缺口：页面先用过期远端快照排除账号，导致最新绑定检查永远没有机会执行；HTTP 入口将固定原账号的交付选项按新建账号校验，误拒绝分组选择。现在先冻结本地原绑定，再逐账号读取最新状态后决定是否登录；固定原绑定的登录使用更新参数校验，普通新建仍保留原限制。
+
+“跳过”仅统计本次登录返回的邮箱验证码要求。无原绑定、在途任务或绑定核对失败显示“未执行”及原因，保留原账号身份、人工暂停和并发保护。旧邮箱验证记录不等于本次遇到验证码。
+
+新增 HTTP 入口回归模拟外部 OAuth/代理，但走实际请求解析、校验、SSE、存储和原账号交付队列；验证旧邮箱挑战不会阻止新登录，所选分组持久化、`allow_create=false`、原远端 ID 不变。前端测试补入过期缓存，浏览器模拟四种结果继续通过。
+
+```sh
+go test ./cmd/server -run '^Test(HistoryBatchHTTPGroupReachesLogin|LoginDeliveryValidationSeparatesOriginalFromCreate|HistoryLoginReauthorizationUsesOriginalBinding|HistorySelectedEgressManualCodeDelivery|HistoryEgressRequestRequiresBinding)$' -count=1 -timeout 45s
+go test -race ./cmd/server -run '^Test(HistoryBatchHTTPGroupReachesLogin|LoginDeliveryValidationSeparatesOriginalFromCreate|HistorySelectedEgressManualCodeDelivery|HistoryEgressRequestRequiresBinding)$' -count=1 -timeout 60s
+```

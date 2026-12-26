@@ -808,7 +808,12 @@ func validateLoginRequest(req *LoginRequest) error {
 		return fmt.Errorf("IPv4 直连不能同时填写前置代理")
 	}
 	if req.AutoDeliver && req.DeliveryOptions != nil {
-		if err := req.DeliveryOptions.ValidateForImport(); err != nil {
+		validate := req.DeliveryOptions.ValidateForImport
+		if req.expectedBinding != nil {
+			// An original-account update must not use new-account requirements.
+			validate = req.DeliveryOptions.Validate
+		}
+		if err := validate(); err != nil {
 			return fmt.Errorf("Sub2 交付参数无效: %w", err)
 		}
 	}

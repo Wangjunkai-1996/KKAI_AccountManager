@@ -25,7 +25,7 @@ const assert = require('node:assert/strict');
                 res.writeHead(200, {'Content-Type':'application/javascript'});
                 return res.end(url.pathname === '/api/client.js' ? fs.readFileSync(path.join(__dirname,'client.js')) : '');
             }
-            if (url.pathname === '/api/history') return json(res,{success:true,data:rows,imports,sub2_statuses:statuses,
+            if (url.pathname === '/api/history') return json(res,{success:true,data:rows,imports,sub2_statuses:Object.fromEntries(Object.entries(statuses).map(([id,status])=>[id,{...status,stale:true}])),
                 deliveries,sub2_configured:true,imports_available:true});
             if (url.pathname === '/api/sub2/import-settings') return json(res,{defaults:{priority:1,concurrency:3,group_ids:[]},
                 groups_available:true,groups:[{id:7,name:'目标分组'}],egress_available:true,egress_routes:[{id:8,name:'测试出口',kind:'proxy',protocol:'http',eligible:true,public_ip:'192.0.2.8'}]});

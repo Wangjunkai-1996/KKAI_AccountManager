@@ -105,10 +105,10 @@ def failed_release(counts, fail_start=False, fail_migration=False):
 commands, active = failed_release([{'image_tasks_running': 0}, {'image_tasks_running': 1}])
 assert commands == [] and active == 'old', (commands, active)
 commands, active = failed_release([{'image_tasks_running': 0}, {'image_tasks_running': 0}, {'image_tasks_running': 1}])
-assert commands == [['systemctl', 'stop', deploy.SERVICE], ['systemctl', 'start', deploy.SERVICE]], commands
+assert commands == [['systemctl', 'stop', 'openai-login-gateway.socket', 'openai-login-gateway.service'], ['systemctl', 'stop', deploy.SERVICE], ['systemctl', 'start', deploy.SERVICE], ['systemctl', 'start', 'openai-login-gateway.socket']], commands
 assert active == 'old', active
 commands, active = failed_release([{'login': 0, 'image_writes_unresolved': 2}] * 3, fail_start=True)
-assert commands == [['systemctl', 'stop', deploy.SERVICE], ['systemctl', 'start', deploy.SERVICE]], commands
+assert commands == [['systemctl', 'stop', 'openai-login-gateway.socket', 'openai-login-gateway.service'], ['systemctl', 'stop', deploy.SERVICE], ['systemctl', 'start', deploy.SERVICE]], commands
 assert active == 'new', active
 print('PASS: unknown/busy counters block; fresh work prevents stop; pre-switch failure restarts; no automatic rollback')
 
@@ -124,6 +124,10 @@ with tempfile.TemporaryDirectory() as directory:
         conn.execute("CREATE TABLE sub2_imports(state TEXT)")
         conn.execute("INSERT INTO sub2_imports VALUES('cleanup_pending')")
     assert deploy.counts(db)['sub2_imports_active'] == 0
+    assert deploy.counts(db)['login_requests_running'] == 0
+    with sqlite3.connect(db) as conn:
+        conn.executescript("CREATE TABLE login_requests(state TEXT); INSERT INTO login_requests VALUES('running'),('failed');")
+    assert deploy.counts(db)['login_requests_running'] == 1
     assert deploy.counts(db)['plan_confirmation_items_active'] == 0
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE plan_confirmation_items(state TEXT)")
@@ -409,3 +413,53 @@ with tempfile.TemporaryDirectory() as directory:
         report = deploy.counts(path)
         assert report["plus_activation_enabled"] == report["plus_activation_inflight"] == 0
 print("PASS: activation must be disabled and drained, pending intents are retained")
+
+def page_progress(round_seq, page, total=10):
+    attempt = round_seq + page - 1
+    return dict(attempt_seq=attempt, round_seq=round_seq, completed_pages=page,
+                total_pages=total, completed_rows=page * 100, total_rows=total * 100, last_progress_at=stamp)
+
+
+def poll_pages(mode):
+    now = 0
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+    def read(timeout):
+        page = min(10, int(now // 60) + 1)
+        if mode == "stalled":
+            page = 1
+        progress = page_progress(1, page)
+        if mode == "restarting":
+            progress = page_progress(int(now // 60) + 1, 1)
+        complete = mode == "complete" and page == 10
+        info = dict(inspection, attempt_seq=progress["attempt_seq"], progress=progress)
+        if complete:
+            info.update(complete=True, complete_seq=progress["attempt_seq"],
+                        counts=dict(total=1000, errors=0, classified=0, unverified=0))
+        return dict(first, inspection=info)
+    with patch.object(deploy.time, "monotonic", side_effect=lambda: now), \
+            patch.object(deploy.time, "sleep", side_effect=sleep), patch.object(deploy, "read_monitor_settings", side_effect=read):
+        try:
+            deploy.wait_monitor_progress(baseline)
+        except RuntimeError:
+            assert mode != "complete"
+        else:
+            assert mode == "complete"
+    return now
+
+
+assert poll_pages("complete") == 540
+assert poll_pages("stalled") == 135
+assert poll_pages("restarting") == 900
+for invalid in (dict(page_progress(1, 1), attempt_seq=2),
+                dict(page_progress(1, 1), completed_pages=11),
+                dict(page_progress(1, 1), completed_rows=-1),
+                dict(page_progress(1, 1), last_progress_at=None)):
+    try:
+        deploy.inspection_progress(dict(inspection, attempt_seq=1, progress=invalid))
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("invalid page progress accepted")
+print("PASS: long progressing inventory, stalled pages, repeated restarts, hard limit and invalid progress")

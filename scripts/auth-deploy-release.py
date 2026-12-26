@@ -91,6 +91,10 @@ def counts(path: Path):
     out = {}
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
         db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='login_requests'").fetchone():
+            queries["login_requests_running"] = "SELECT count(*) FROM login_requests WHERE state='running'"
+        else:
+            out["login_requests_running"] = 0
         inspection_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sub2_inspection_findings'").fetchone()
         if inspection_exists:
             # An earlier generation may still own an unresolved write.
@@ -486,25 +490,63 @@ def monitor_advanced(settings, baseline):
             current["complete"] and current["complete_seq"] > old["attempt_seq"])
 
 
+def inspection_progress(info):
+    progress = info.get("progress")
+    if progress is None:
+        return None
+    fields = ("attempt_seq", "round_seq", "completed_pages", "total_pages", "completed_rows", "total_rows")
+    if (not isinstance(progress, dict) or any(type(progress.get(key)) is not int for key in fields)
+            or progress["attempt_seq"] != info["attempt_seq"]
+            or not 0 < progress["round_seq"] <= progress["attempt_seq"]
+            or not 0 <= progress["completed_pages"] <= progress["total_pages"]
+            or not 0 <= progress["completed_rows"] <= progress["total_rows"]
+            or (progress["total_rows"] > 0 and (progress["completed_pages"] == 0 or progress["completed_rows"] == 0))):
+        raise RuntimeError("invalid inspection page progress")
+    try:
+        raw = re.sub(r"\.(\d{1,9})(?=Z|[+-])", lambda m: "." + m[1][:6].ljust(6, "0"), progress["last_progress_at"])
+        stamp = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            raise ValueError()
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise RuntimeError("invalid inspection progress timestamp") from None
+    return progress
+
+
 def wait_monitor_progress(baseline):
     started = time.monotonic()
     deadline = started + 135
+    # Stop stalled scans after 135 seconds; even repeated pagination restarts
+    # cannot extend the release gate beyond 15 minutes.
+    absolute_deadline = started + 900
     last_attempt = baseline["inspection"]["attempt_seq"]
-    while (remaining := deadline - time.monotonic()) > 0:
+    last_progress = inspection_progress(baseline["inspection"])
+    while (remaining := min(deadline, absolute_deadline) - time.monotonic()) > 0:
         settings = read_monitor_settings(timeout=min(8, remaining))
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= min(deadline, absolute_deadline):
             break
-        if monitor_advanced(settings, baseline):
-            return
-        # The live monitor reads one inventory page per minute. Allow ongoing
-        # scans to finish, but never accept an incomplete inventory.
+        advanced = monitor_advanced(settings, baseline)
         inspection = settings["inspection"]
-        if (not inspection["complete"] and inspection["attempt_seq"] > last_attempt
+        progress = inspection_progress(inspection)
+        if advanced:
+            return
+        if progress is not None:
+            if (progress["attempt_seq"] > last_attempt and
+                    (last_progress is None or progress["round_seq"] > last_progress["round_seq"] or
+                     (progress["round_seq"] == last_progress["round_seq"] and
+                      progress["completed_pages"] > last_progress["completed_pages"] and
+                      progress["completed_rows"] > last_progress["completed_rows"]))):
+                deadline = min(absolute_deadline, time.monotonic() + 135)
+                last_progress = progress
+                print(f'Inspection progress: {progress["completed_rows"]}/{progress["total_rows"]} accounts, '
+                      f'{progress["completed_pages"]}/{progress["total_pages"]} pages; '
+                      f'last advanced {progress["last_progress_at"]}', flush=True)
+        elif (last_progress is None and not inspection["complete"] and inspection["attempt_seq"] > last_attempt
                 and settings["last_effective_seq"] == settings["scan_seq"] > baseline["scan_seq"]):
-            last_attempt = inspection["attempt_seq"]
+            # Compatibility for a previously deployed binary without progress.
             deadline = min(started + 270, time.monotonic() + 135)
-        time.sleep(max(0, min(5, deadline - time.monotonic())))
-    raise RuntimeError("no new effective recovery scan within the delayed acceptance window")
+        last_attempt = max(last_attempt, inspection["attempt_seq"])
+        time.sleep(max(0, min(5, min(deadline, absolute_deadline) - time.monotonic())))
+    raise RuntimeError("inspection stalled or exceeded the release acceptance time limit")
 
 
 def require_image_rollback_rehearsal(acceptance, old):
@@ -571,11 +613,17 @@ def deploy(args):
     started = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     switched = False
     stopped = False
+    gateway_paused = False
+    service_ready = True
     migration = None
     try:
         before_stop = counts(DB); assert_idle(before_stop)
+        # Socket traffic can otherwise start the old binary during the backup.
+        gateway_paused = True
+        call(["systemctl", "stop", "openai-login-gateway.socket", "openai-login-gateway.service"], timeout=30)
         call(["systemctl", "stop", SERVICE], timeout=45); wait_service(False, 45)
         stopped = True
+        service_ready = False
         after_stop = counts(DB); assert_idle(after_stop)
         backup = Path("/var/lib/openai-login/backups") / f"accounts-before-{args.release_id}.db"
         backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -604,6 +652,9 @@ def deploy(args):
         if Path(os.path.realpath(link)) != release: raise RuntimeError("current symlink changed unexpectedly")
         if health.get("sub2_configured") is not True: raise RuntimeError(f"production Sub2 configuration disappeared: {health}")
         pid = service_pid(release)
+        service_ready = True
+        call(["systemctl", "start", "openai-login-gateway.socket"], timeout=30)
+        gateway_paused = False
         smoke = runtime_smoke(release, pid, release / "PRODUCTION_RUNTIME.txt")
         expected = acceptance.get("static_sha256", {})
         static = static_hashes(expected)
@@ -650,9 +701,14 @@ def deploy(args):
             try:
                 call(["systemctl", "start", SERVICE], timeout=45)
                 wait_service(True, 60); wait_http(90)
+                service_ready = True
             except BaseException as restart_error:
                 print(f"service restart after pre-switch failure failed: {restart_error}", flush=True)
         raise
+    finally:
+        # Never let socket activation restart a service held for diagnosis.
+        if gateway_paused and service_ready:
+            call(["systemctl", "start", "openai-login-gateway.socket"], timeout=30)
 
 
 if __name__ == "__main__":

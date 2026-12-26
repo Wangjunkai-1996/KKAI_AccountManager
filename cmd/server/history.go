@@ -303,6 +303,12 @@ func normalizeHistoryLoginFailure(account *store.Account) {
 }
 
 func handleHistoryLogin(service *login.Service) http.HandlerFunc {
+	return historyLoginHandler(service.LoginWithProxiesContext, service.CheckProxy)
+}
+
+// Keep the external login and proxy boundary injectable while exercising the
+// same HTTP validation, stream, persistence and delivery path in local tests.
+func historyLoginHandler(loginWithProxies func(context.Context, string, string, string, string, string) (*login.LoginResult, error), checkProxy func(context.Context, string) (login.ProxyCheckResult, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -438,9 +444,9 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 						respondJSONStatus(w, 409, LoginResponse{Message: "此账号的出口由 VM2 管理，请在对应服务修改"})
 						return
 					}
-					loginReq.Proxy, err = sub2Importer.selectedHistoryProxy(r.Context(), *req.BindEgressRouteID, service.CheckProxy)
+					loginReq.Proxy, err = sub2Importer.selectedHistoryProxy(r.Context(), *req.BindEgressRouteID, checkProxy)
 				} else {
-					loginReq.Proxy, err = sub2Importer.accountLoginProxy(r.Context(), account, loginReq.DeliveryOptions, loginReq.Proxy, service.CheckProxy)
+					loginReq.Proxy, err = sub2Importer.accountLoginProxy(r.Context(), account, loginReq.DeliveryOptions, loginReq.Proxy, checkProxy)
 				}
 				if err != nil {
 					failure := classifyRecoveryError(err)
@@ -461,11 +467,11 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 					ctx = login.WithoutEmailVerification(ctx)
 				}
 				if req.BindEgressRouteID != nil {
-					if err := sub2Importer.changeHistoryEgress(ctx, account, req.HistoryBindingExpectation, *req.BindEgressRouteID, *req.ExpectedEgressRevision, loginReq.Proxy, service.CheckProxy); err != nil {
+					if err := sub2Importer.changeHistoryEgress(ctx, account, req.HistoryBindingExpectation, *req.BindEgressRouteID, *req.ExpectedEgressRevision, loginReq.Proxy, checkProxy); err != nil {
 						return nil, err
 					}
 				}
-				return service.LoginWithProxiesContext(ctx, loginReq.Email, loginReq.Password, loginReq.TotpSecret, loginReq.Proxy, loginReq.UpstreamProxy)
+				return loginWithProxies(ctx, loginReq.Email, loginReq.Password, loginReq.TotpSecret, loginReq.Proxy, loginReq.UpstreamProxy)
 			}
 			if req.ManualEmailCode && !req.SkipEmailVerification {
 				r = r.WithContext(context.WithValue(r.Context(), manualEmailStreamKey{}, true))
