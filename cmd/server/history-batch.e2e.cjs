@@ -1,125 +1,75 @@
-// Offline browser contract check. No real accounts or external network access.
+// Offline browser contract for the persistent batch page. No real accounts.
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
-const http = require('node:http');
-const fs = require('node:fs');
-const path = require('node:path');
-const assert = require('node:assert/strict');
-
-(async () => {
-    let rows, imports, statuses, deliveries, calls, pending, failFirst, codePosts;
-    const json = (res, data, status = 200) => {
-        res.writeHead(status, {'Content-Type':'application/json'});
-        res.end(JSON.stringify(data));
-    };
-    const server = http.createServer(async (req, res) => {
-        try {
-            const url = new URL(req.url, 'http://localhost');
-            let text = '';
-            for await (const chunk of req) text += chunk;
-            const body = text ? JSON.parse(text) : {};
-            if (url.pathname === '/') {
-                res.writeHead(200, {'Content-Type':'text/html'});
-                return res.end(fs.readFileSync(path.join(__dirname, 'index.html')));
-            }
-            if (url.pathname.endsWith('.js')) {
-                res.writeHead(200, {'Content-Type':'application/javascript'});
-                return res.end(url.pathname === '/api/client.js' ? fs.readFileSync(path.join(__dirname,'client.js')) : '');
-            }
-            if (url.pathname === '/api/history') return json(res,{success:true,data:rows,imports,sub2_statuses:Object.fromEntries(Object.entries(statuses).map(([id,status])=>[id,{...status,stale:true}])),
-                deliveries,sub2_configured:true,imports_available:true});
-            if (url.pathname === '/api/sub2/import-settings') return json(res,{defaults:{priority:1,concurrency:3,group_ids:[]},
-                groups_available:true,groups:[{id:7,name:'目标分组'}],egress_available:true,egress_routes:[{id:8,name:'测试出口',kind:'proxy',protocol:'http',eligible:true,public_ip:'192.0.2.8'}]});
-            if (url.pathname === '/api/history/status') return json(res,{success:true,imports,sub2_statuses:statuses,
-                versions:Object.fromEntries(rows.map(row=>[row.id,row.credential_version]))});
-            if (url.pathname === '/api/history/login') {
-                const id=body.account_id;
-                assert.equal(req.method,'POST');
-                assert.equal(body.bind_egress_route_id,8);
-                assert.equal(body.expected_egress_revision,7);
-                assert.equal(body.expected_remote_account_id,id+1000);
-                assert.equal(body.expected_binding_operation_id,'original-'+id);
-                assert.equal(body.expected_credential_version,4);
-                assert.equal(body.manual_email_code,false);
-                assert.equal(body.skip_email_verification,true);
-                assert.equal(body.bind_group_id,7);
-                assert.equal(body.auto_deliver,true);
-                assert.equal(pending.size,0,'only one manual challenge can be active');
-                calls.push(id);
-                const challenge='code-'+id;
-                statuses[id].primary_route_id=8;
-                statuses[id].egress_revision=8;
-                res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});
-                const emit=event=>res.write('data: '+JSON.stringify(event)+'\n\n');
-                if (id===1 && failFirst==='disconnect') {res.end(); return;}
-                if (id===1 && failFirst) {
-                    emit({type:'result',success:false,error:{code:failFirst==='email'?'email_verification_required':'password_rejected',stage:'email',message:'fixture failure'}});
-                } else {
-                    const row=rows.find(r=>r.id===id);
-                    Object.assign(row,{status:'active',credential_version:5,requires_action:false,last_error_code:''});
-                    Object.assign(statuses[id],{status:'active',schedulable:true,effective_schedulable:true,
-                        scheduling_verified:true,error_message:'',group_ids:[7],checked_at:new Date().toISOString()});
-                    const ticket={id:200+id,account_id:id,credential_version:5,intent_revision:0,allow_create:false,state:'completed'};
-                    deliveries[id]=ticket;
-                    emit({type:'result',success:true,data:{delivery:ticket}});
-                }
-                res.end();
-                return;
-            }
-            if (url.pathname === '/api/login/email-code') {
-                codePosts++;
-                throw new Error('attention batch must not submit email codes');
-            }
-            assert.equal(req.method,'GET','unexpected mutation '+url.pathname);
-            return json(res,{success:true,auto_recovery_enabled:false,sub2_configured:true,max_concurrent:5});
-        } catch (error) {
-            server.failure=error;
-            json(res,{message:'fixture error'},500);
-        }
-    });
-    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-    const origin='http://127.0.0.1:'+server.address().port;
-    const browser = await chromium.launch(process.env.PLAYWRIGHT_EXECUTABLE_PATH ? {executablePath:process.env.PLAYWRIGHT_EXECUTABLE_PATH} : {});
-    try {
-        for (failFirst of [false,'email','failure','disconnect']) {
-            rows=[1,2].map(id=>({id,email:'batch'+id+'@example.test',status:'failed',sub2_policy:'eligible',
-                last_error_code:id===1?'email_verification_required':'egress_unavailable',requires_action:true,retryable:false,credential_version:4}));
-            imports=rows.map(({id})=>({account_id:id,sub2_account_id:id+1000,operation_id:'original-'+id,state:'imported',create_acknowledged:true}));
-            statuses=Object.fromEntries(rows.map(({id})=>[id,{imported:true,exists:true,association_status:'imported',sub2_account_id:id+1000,
-                status:'error',error_message:'Token revoked',schedulable:false,effective_schedulable:false,egress_revision:7,
-                primary_route_id:3,group_ids:[9],checked_at:new Date().toISOString()}]));
-            deliveries={}; calls=[]; codePosts=0; pending=new Map();
-            const page=await browser.newPage({viewport:{width:390,height:844}});
-            const errors=[];
-            page.on('pageerror',e=>errors.push(e.message));
-            page.setDefaultTimeout(7000);
-            await page.route('**/*',r=>r.request().url().startsWith(origin) ? r.continue() : r.abort());
-            await page.goto(origin+'/#panel-history');
-            await page.locator('#historyAttentionSummary').click();
-            await page.locator('#attentionAll').check();
-            await page.locator('#attentionReview').click();
-            await page.locator('#retryEgressRoute').selectOption('8');
-            await page.locator('#retrySub2Group').selectOption('7');
-            if (!failFirst) await page.screenshot({path:'/tmp/kkai-batch-group-mobile.png'});
-            await page.locator('#actionConfirmAccept').click();
-            const summary = failFirst === 'disconnect' ? '恢复成功 1，失败 0，待核对 1'
-                : failFirst === 'email' ? '恢复成功 1，失败 0，待核对 0，跳过 1'
-                : failFirst ? '恢复成功 1，失败 1' : '恢复成功 2，失败 0';
-            await page.locator('#attentionReport').filter({hasText:summary}).waitFor();
-            assert.equal(await page.locator('#historyEmailCodeForm').isHidden(),true);
-            assert.equal(await page.locator('#historyEmailCodeInput').inputValue(),'');
-            assert.deepEqual(imports.map(b=>b.sub2_account_id),[1001,1002]);
-            assert.deepEqual(calls,[1,2]);
-            assert.equal(codePosts,0);
-            assert.deepEqual(statuses[1].group_ids,failFirst?[9]:[7]);
-            assert.deepEqual(statuses[2].group_ids,[7]);
-            assert.deepEqual(errors,[]);
-            if(server.failure) throw server.failure;
-            await page.close();
-        }
-        console.log('Batch flow passed: select IP/group, skip email without waiting, original IDs, verified success, partial failure and interrupted stream.');
-    } finally {
-        for (const work of pending?.values() || []) work.res.end();
-        await browser.close();
-        await new Promise(resolve=>server.close(resolve));
-    }
-})().catch(error=>{console.error(error);process.exitCode=1});
+const http=require('node:http'),fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict');
+(async()=>{
+ const accounts=[1,2,3].map(id=>({id,email:`batch${id}@example.test`,status:'failed',sub2_policy:'eligible',last_error_code:'email_verification_required',requires_action:true,credential_version:4}));
+ const imports=accounts.map(a=>({account_id:a.id,sub2_account_id:a.id+1000,state:'imported',create_acknowledged:true,operation_id:'original-'+a.id}));
+ const statuses=Object.fromEntries(accounts.map(a=>[a.id,{exists:true,imported:true,sub2_account_id:a.id+1000,status:'error',schedulable:false,effective_schedulable:false,error_message:'Token revoked',checked_at:new Date().toISOString()}]));
+ let batch=null,posts=0,forbiddenLogins=0,sequence=0;
+ const counts=()=>{const c={};batch.items.forEach(i=>c[i.state]=(c[i.state]||0)+1);return c;};
+ const snapshot=()=>batch?{...batch,counts:counts()}:null;
+ const worker=setInterval(()=>{
+  if(!batch||batch.state!=='running')return;
+  const item=batch.items.find(i=>i.state==='queued');if(!item){batch.state='completed';return;}
+  item.state=item.account_id===1?'email_skipped':item.account_id===2?'success':'review';item.stage=item.state;item.observed_ip='104.223.77.152';item.expected_ip='104.223.77.152';item.bound_route_id=198;
+  item.attempt_id=100+item.account_id;item.delivery_id=item.account_id===1?0:200+item.account_id;item.group_ids=item.account_id===1?[9]:[7];
+  item.message=item.state==='success'?'原 Sub2 账号恢复可用；出口及分组核验通过':item.state==='email_skipped'?'本次登录遇到邮箱验证码，已跳过；可单独填写':'原交付仍待核对，不重复登录';
+  item.events.push({at:Date.now(),stage:item.state,message:item.message});sequence++;
+ },1000);
+ const server=http.createServer(async(req,res)=>{
+  try{
+   const url=new URL(req.url,'http://localhost');let raw='';for await(const c of req)raw+=c;const body=raw?JSON.parse(raw):{};
+   const send=(data,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(data));};
+   if(url.pathname==='/'){res.writeHead(200,{'Content-Type':'text/html'});res.end(fs.readFileSync(path.join(__dirname,'index.html')));return;}
+   if(url.pathname.endsWith('.js')){res.writeHead(200,{'Content-Type':'application/javascript'});const file=url.pathname.slice(5);res.end(['client.js','relogin-batches.js'].includes(file)?fs.readFileSync(path.join(__dirname,file)):'');return;}
+   if(url.pathname==='/api/history')return send({success:true,data:accounts,imports,sub2_statuses:statuses,sub2_configured:true,imports_available:true,checks_available:true});
+   if(url.pathname==='/api/history/status')return send({success:true,imports,sub2_statuses:statuses,versions:{1:4,2:4,3:4}});
+   if(url.pathname==='/api/sub2/import-settings')return send({success:true,defaults:{priority:1,concurrency:3,group_ids:[]},groups_available:true,groups:[{id:7,name:'指定分组'},{id:9,name:'原分组'}],egress_available:true,egress_routes:[{id:198,name:'racknerd-104-ipv4',public_ip:'104.223.77.152',kind:'proxy',protocol:'http',eligible:true}]});
+   if(url.pathname==='/api/history/login'){forbiddenLogins++;return send({message:'browser must not dispatch OAuth'},500);}
+   if(url.pathname==='/api/relogin-batches'){
+    if(req.method==='GET')return send({success:true,batches:batch?[{...snapshot(),items:undefined}]:[],worker_running:true});
+    posts++;assert.deepEqual(body.account_ids,[1,2,3]);assert.equal(body.route_id,198);assert.equal(body.group_id,7);
+    if(!batch)batch={id:1,request_key:body.request_key,parent_id:0,route_id:body.route_id,group_id:body.group_id,state:'paused',created_at:Date.now(),message:'',items:accounts.map(a=>({id:a.id,batch_id:1,account_id:a.id,email:a.email,state:'queued',stage:'queued',message:'等待后台处理',binding:{expected_remote_account_id:a.id+1000},events:[]}))};
+    return send({success:true,batch:snapshot()},201);
+   }
+   if(url.pathname==='/api/relogin-batches/1')return send({success:true,batch:snapshot()});
+   if(url.pathname==='/api/relogin-batches/1/resume'){batch.state='running';return send({success:true,batch:snapshot()});}
+   if(url.pathname==='/api/relogin-batches/1/pause'){batch.state='paused';return send({success:true,batch:snapshot()});}
+   if(url.pathname==='/health')return send({max_concurrent:1,sub2_configured:true});
+   if(url.pathname==='/api/account-recovery/settings')return send({auto_recovery_enabled:false,running:false});
+   return send({success:true,batches:[],data:[]});
+  }catch(e){server.failure=e;res.writeHead(500);res.end('{}');}
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin='http://127.0.0.1:'+server.address().port;
+ const browser=await chromium.launch(process.env.PLAYWRIGHT_EXECUTABLE_PATH?{executablePath:process.env.PLAYWRIGHT_EXECUTABLE_PATH}:{});
+ const errors=[];const context=await browser.newContext({viewport:{width:1440,height:1000}});
+ await context.route('**/*',r=>r.request().url().startsWith(origin)?r.continue():r.abort());
+ context.on('page',p=>{p.setDefaultTimeout(10000);p.on('pageerror',e=>errors.push(e.message));});
+ try{
+  let page=await context.newPage();await page.goto(origin+'/#panel-history');
+  await page.locator('#historyAttentionSummary').click();await page.locator('#attentionReview').click();
+  await page.locator('#batchSelectAll').check();await page.locator('#batchRoute').selectOption('198');await page.locator('#batchGroup').selectOption('7');
+  assert.match(await page.locator('#batchSelection').textContent(),/已选 3/);
+  await page.screenshot({path:'/tmp/auth-batch-draft-desktop.png',fullPage:true});
+  await page.locator('#batchStart').click();await page.locator('#batchTitle').filter({hasText:'批次 #1'}).waitFor();
+  assert.equal(posts,1);assert.equal(forbiddenLogins,0);
+  await page.locator('#batchResume').click();await page.locator('#batchPause').click();await page.locator('#batchState').filter({hasText:'已暂停'}).waitFor();assert.equal(batch.state,'paused');
+  await page.locator('#batchResume').click();await page.close();
+  // Worker advances while there is no open page or ongoing browser request.
+  await new Promise(resolve=>setTimeout(resolve,4500));assert.equal(sequence,3);
+  page=await context.newPage();await page.goto(origin+'/#panel-batches?batch=1');
+  await page.locator('#batchCounts').filter({hasText:'成功 1 · 验证跳过 1'}).waitFor();
+  assert.equal(await page.locator('#batchItems [data-item]').count(),3);
+  await page.locator('[data-expand="2"]').click();await page.locator('[data-expand="2"]').focus();
+  await page.locator('#batchResultFilter').selectOption('success');await page.locator('[data-expand="2"]').focus();
+  await new Promise(resolve=>setTimeout(resolve,3400));assert.equal(await page.locator('[data-expand="2"]').evaluate(el=>el===document.activeElement),true);
+  assert.equal(await page.locator('#batchResultFilter').inputValue(),'success');assert.equal(await page.locator('[data-expanded="2"]').isVisible(),true);
+  await page.locator('#batchResultFilter').selectOption('all');await page.screenshot({path:'/tmp/auth-batch-results-desktop.png',fullPage:true});
+  await page.setViewportSize({width:390,height:844});await page.locator('#batchHistoryDisclosure').evaluate(el=>el.open=false);await page.screenshot({path:'/tmp/auth-batch-results-mobile.png',fullPage:true});
+  await page.locator('[data-item="2"]').scrollIntoViewIfNeeded();await page.screenshot({path:'/tmp/auth-batch-rows-mobile.png',fullPage:true});
+  const overflow=await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth+1);assert.equal(overflow,false,'page must not overflow horizontally');
+  await page.locator('[data-expand="1"]').click();await page.locator('[data-account="1"]').click();assert.equal(await page.locator('#panel-history').isVisible(),true);
+  assert.equal(forbiddenLogins,0);assert.deepEqual(errors,[]);if(server.failure)throw server.failure;
+  console.log('PASS: independent page, IP/group, background progress after page close, durable deep link, pause/resume, distinct results, focus/filter stability, mobile, manual-code account entry.');
+ }finally{clearInterval(worker);await browser.close();await new Promise(resolve=>server.close(resolve));}
+})().catch(e=>{console.error(e);process.exitCode=1});

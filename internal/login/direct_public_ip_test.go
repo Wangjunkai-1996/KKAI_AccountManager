@@ -37,3 +37,32 @@ func TestDirectPublicIPv4(t *testing.T) {
 		})
 	}
 }
+
+func TestObservePublicIPv4UsesExactProxy(t *testing.T) {
+	calls := 0
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Host != "observer.invalid" {
+			t.Errorf("unexpected target %s", r.URL.Host)
+		}
+		_, _ = w.Write([]byte("104.223.77.152"))
+	}))
+	got, err := observePublicIPv4(context.Background(), "http://observer.invalid", proxy.URL)
+	if err != nil || got != "104.223.77.152" || calls != 1 {
+		t.Fatal(got, err, calls)
+	}
+	proxy.Close()
+	if got, err = observePublicIPv4(context.Background(), "http://observer.invalid", proxy.URL); err == nil || got != "" {
+		t.Fatal("failed proxy fell back", got, err)
+	}
+}
+
+func TestObservePublicIPv4DirectSentinel(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("51.81.109.154")) }))
+	defer server.Close()
+	got, err := observePublicIPv4(context.Background(), server.URL, "direct")
+	if err != nil || got != "51.81.109.154" {
+		t.Fatal(got, err)
+	}
+}

@@ -43,6 +43,9 @@ var freeImageSupplyJS string
 //go:embed image-batch-login.js
 var imageBatchLoginJS string
 
+//go:embed relogin-batches.js
+var reloginBatchesJS string
+
 //go:embed image-supply-quota.js
 var imageSupplyQuotaJS string
 
@@ -121,17 +124,19 @@ var (
 )
 
 type LoginRequest struct {
-	expectedBinding *store.HistoryBindingExpectation
-	PlusBatch       *store.PlusBatchInput  `json:"plus_batch,omitempty"`
-	DeliveryOptions *store.DeliveryOptions `json:"delivery_options,omitempty"`
-	AutoDeliver     bool                   `json:"auto_deliver"`
-	Email           string                 `json:"email"`
-	Password        string                 `json:"password"`
-	TotpSecret      string                 `json:"totp_secret"`
-	EmailCodeURL    string                 `json:"email_code_url"`
-	ManualEmailCode bool                   `json:"manual_email_code,omitempty"`
-	Proxy           string                 `json:"proxy"`
-	UpstreamProxy   string                 `json:"upstream_proxy"`
+	reloginBatchItemID    int64
+	expectedLoginRevision int64
+	expectedBinding       *store.HistoryBindingExpectation
+	PlusBatch             *store.PlusBatchInput  `json:"plus_batch,omitempty"`
+	DeliveryOptions       *store.DeliveryOptions `json:"delivery_options,omitempty"`
+	AutoDeliver           bool                   `json:"auto_deliver"`
+	Email                 string                 `json:"email"`
+	Password              string                 `json:"password"`
+	TotpSecret            string                 `json:"totp_secret"`
+	EmailCodeURL          string                 `json:"email_code_url"`
+	ManualEmailCode       bool                   `json:"manual_email_code,omitempty"`
+	Proxy                 string                 `json:"proxy"`
+	UpstreamProxy         string                 `json:"upstream_proxy"`
 }
 
 type LoginResponse struct {
@@ -224,6 +229,9 @@ func runServer() error {
 	deliveryService = newAccountDeliveryService(loginHistory, sub2Importer, recoveryService)
 	deliveryService.Start()
 	defer deliveryService.Stop()
+	batchService := newReloginBatchService(service)
+	batchService.Start()
+	defer batchService.Stop()
 	accountChecker.Start()
 	defer accountChecker.Stop()
 
@@ -271,6 +279,13 @@ func runServer() error {
 	mux.HandleFunc("/api/login/stream", corsMiddleware(handleLoginStream(service)))
 	mux.HandleFunc("/api/login/email-code", handleManualEmailCode)
 	mux.HandleFunc("/api/proxy-check", corsMiddleware(handleProxyCheck(service)))
+	mux.HandleFunc("/api/relogin-batches.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.WriteString(w, reloginBatchesJS)
+	})
+	mux.HandleFunc("/api/relogin-batches", corsMiddleware(batchService.handle))
+	mux.HandleFunc("/api/relogin-batches/", corsMiddleware(batchService.handle))
 	mux.HandleFunc("/api/history/login", corsMiddleware(handleHistoryLogin(service)))
 	mux.HandleFunc("/api/history/usage", corsMiddleware(sub2Importer.handleRecentAccountCosts))
 	mux.HandleFunc("/api/history/status", corsMiddleware(sub2Importer.handleHistoryStatuses))
@@ -321,6 +336,7 @@ func runServer() error {
 		log.Printf("收到 %s，开始优雅停机", sig)
 		cancelRequests()
 		// Stop new background dispatch while HTTP handlers finish their checkpoints.
+		batchService.stop()
 		deliveryService.cancel()
 		sub2Importer.cancel()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

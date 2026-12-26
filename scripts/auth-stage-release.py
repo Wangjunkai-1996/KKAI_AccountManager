@@ -174,6 +174,7 @@ def launch(release: Path, db: Path, key: Path, port: int, log: Path):
         "OPENAI_LOGIN_ADMIN_CONFIG": os.environ["OPENAI_LOGIN_ADMIN_CONFIG"],
         "OPENAI_LOGIN_KEY": str(key), "PLAYWRIGHT_NODEJS_PATH": str(release / "node"),
         "PLAYWRIGHT_DRIVER_PATH": str(release / "driver"), "OPENAI_LOGIN_PROXY": "",
+        "OPENAI_LOGIN_BATCH_DISABLED": "1",
         "SUB2API_BASE_URL": "", "SUB2API_ADMIN_API_KEY": "", "AUTH_INSTANCE_ID": "default",
     }
     if os.environ.get("OPENAI_LOGIN_CHROME_PATH"):
@@ -278,6 +279,8 @@ def isolate_candidate_work(db, now):
 
     db.execute("""INSERT INTO recovery_settings(id,enabled) VALUES(1,0)
                   ON CONFLICT(id) DO UPDATE SET enabled=0""")
+    stop("relogin_batches", "state='canceled',message='candidate_stage'", "state IN ('running','pausing','paused','canceling')")
+    stop("relogin_batch_items", "state='canceled'", "state IN ('queued','running','delivering','review')")
     stop_candidate_plan_confirmations(db, now)
     stop("plus_activation_settings", "enabled=0", "enabled<>0")
     stop("login_attempts", "status='interrupted',finished_at=?", "status='running'", (now // 1000,))

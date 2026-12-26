@@ -32,7 +32,9 @@ var (
 // Credentials are the sensitive values needed to log in again. They are never
 // returned by ListAccounts or serialized by the history endpoint.
 type Credentials struct {
-	PlusBatch *PlusBatchInput `json:"-"`
+	ReloginBatchItemID    int64           `json:"-"`
+	ExpectedLoginRevision int64           `json:"-"`
+	PlusBatch             *PlusBatchInput `json:"-"`
 	// Keep the original purchase's unused-account evidence through the
 	// first plan recheck. Never infer this from an ordinary later attempt.
 	firstPlanRecheck bool
@@ -277,6 +279,10 @@ func Open(dbPath, keyPath string) (*Store, error) {
 	if err = s.migratePlusActivation(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("initialize Plus activation: %w", err)
+	}
+	if err = s.migrateReloginBatches(); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if err = s.migratePlusCosts(); err != nil {
 		db.Close()
@@ -785,6 +791,17 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 		release()
 		return Account{}, Attempt{}, ErrAccountNotFound
 	}
+	if credentials.ExpectedLoginRevision > 0 {
+		var revision int64
+		if err = tx.QueryRowContext(ctx, `SELECT login_credentials_revision FROM accounts WHERE id=?`, credentials.ExistingAccountID).Scan(&revision); err != nil {
+			release()
+			return Account{}, Attempt{}, err
+		}
+		if revision != credentials.ExpectedLoginRevision {
+			release()
+			return Account{}, Attempt{}, ErrHistoryBindingChanged
+		}
+	}
 	now := time.Now().Unix()
 	if err = s.saveLoginCredentialsTx(ctx, tx, credentials); err != nil {
 		release()
@@ -799,6 +816,17 @@ func (s *Store) beginAttemptLocked(ctx context.Context, credentials Credentials,
 	if err != nil {
 		release()
 		return Account{}, Attempt{}, err
+	}
+	if itemID := credentials.ReloginBatchItemID; itemID > 0 {
+		result, e := tx.ExecContext(ctx, `UPDATE relogin_batch_items SET data=json_set(data,'$.attempt_id',?) WHERE id=? AND account_id=? AND state='running' AND COALESCE(json_extract(data,'$.attempt_id'),0)=0`, attemptID, itemID, accountID)
+		if e != nil {
+			release()
+			return Account{}, Attempt{}, e
+		}
+		if n, e := result.RowsAffected(); e != nil || n != 1 {
+			release()
+			return Account{}, Attempt{}, ErrBatchConflict
+		}
 	}
 	fresh := errors.Is(existingErr, sql.ErrNoRows) || reopened || credentials.firstPlanRecheck
 	if credentials.PlusBatch != nil || fresh {

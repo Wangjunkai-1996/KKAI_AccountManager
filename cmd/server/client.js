@@ -71,7 +71,7 @@ function viewingFreeAccounts() {
         });
     });
     function followHash() {
-        const panel = tabPanels.find(panel => `#${panel.id}` === location.hash);
+        const panel = tabPanels.find(panel => `#${panel.id}` === location.hash.split("?")[0]);
         select(viewingFreeAccounts() || location.hash === '#accountChecksPanel' ? 'history' : panel?.dataset.tab || 'login', { updateHash: false });
         document.getElementById('historyMain').hidden = viewingFreeAccounts();
         document.getElementById('freePanel').hidden = !viewingFreeAccounts();
@@ -798,7 +798,7 @@ historyAttentionList.addEventListener('change', event => {
     updateAttentionSelection();
 });
 attentionVerify.addEventListener('click', verifyAttentionSelection);
-attentionReview.addEventListener('click', () => batchReloginHistory(true));
+attentionReview.addEventListener('click', () => window.ReloginBatches?.draft([...attentionSelected.keys()]));
 historyAttentionList?.addEventListener('click', event => {
     const groupAction = event.target.closest('[data-attention-group-action]');
     if (groupAction && !groupAction.disabled) {
@@ -3062,7 +3062,8 @@ function renderHistoryAttention() {
     attentionAll.checked = total > 0 && total === notices.length;
     attentionAll.indeterminate = total > 0 && !attentionAll.checked;
     attentionSelection.textContent = `已选 ${total} / ${notices.length}`;
-    attentionClear.disabled = attentionReview.disabled = locked || !total;
+    attentionClear.disabled = locked || !total;
+    attentionReview.disabled = locked;
     attentionVerify.disabled = locked || !total || !historySub2Configured || !historyImportsAvailable;
     document.getElementById('attentionSelectedOption').hidden = !total && historyStatusFilter.value !== 'attention_selected';
     const focused = document.activeElement?.dataset;
@@ -4410,77 +4411,20 @@ async function reimportRemoteMissingHistory(id) {
 }
 
 async function batchReloginHistory(restoreSub2 = false) {
+    if (restoreSub2) return window.ReloginBatches?.draft([...attentionSelected.keys()]);
     if (historyActionsLocked()) return;
-    if (restoreSub2 && attentionChecking) return;
-    const selected = restoreSub2 ? [...attentionSelected.keys()] : [...historySelectedIDs];
-    const targets = selected.map(id => {
+    const selected = [...historySelectedIDs];
+    const targets = selected.filter(id => {
         const account = historyAccounts.find(item => item.id === id);
-        // Freeze the local binding first. Cached remote status can be stale;
-        // the per-account fresh read below decides whether login may proceed.
-        const binding = account && restoreSub2 && historyImports.get(id);
-        let blocked = '';
-        if (restoreSub2) {
-            if (!account || attentionSelected.get(id) !== attentionKey(account)) blocked = '所选账号或凭据版本已变化，请重新选择';
-            else if (!canReloginHistory(account) || historyAccountMatches(account, 'working')) blocked = '账号正在处理或已退役，请查看账号状态';
-            else if (binding?.state !== 'imported' || binding.create_acknowledged !== true || !binding.operation_id ||
-                !Number.isSafeInteger(binding.sub2_account_id) || binding.sub2_account_id <= 0) blocked = '没有已确认的原 Sub2 绑定，无法执行原账号恢复';
-            else if (!Number.isSafeInteger(account.credentialVersion) || account.credentialVersion <= 0) blocked = '缺少原账号凭据版本，请查看账号状态';
-        }
-        const eligible = restoreSub2 ? !blocked : account && canBatchRelogin(account);
-        return { id, name: account ? historyAccountName(account) : id, eligible, blocked,
-            expectedBinding: eligible && binding ? { operation_id: binding.operation_id, sub2_account_id: binding.sub2_account_id,
-                credential_version: account.credentialVersion } : null };
+        return account && canBatchRelogin(account);
     });
-    const ids = targets.filter(item => item.eligible).map(item => item.id);
-    if (!selected.length) return;
-    const skipped = selected.length - ids.length;
-    const action = restoreSub2 ? '批量重试登录并恢复 Sub2' : '批量重登 AUTH';
-    const summary = restoreSub2
-        ? `将顺序重试 ${ids.length} 个账号，登录成功后更新各自的原 Sub2 账号并核验可用性。可选择 IP 和 Sub2 分组；遇到邮箱验证码直接跳过并继续下一账号，不等待自动取码或手填。另有 ${skipped} 个账号无法执行原账号恢复，结果中会列明原因。请保持本页打开。`
-        : `将按顺序重登 ${ids.length} 个账号，登录结果仅保存到 AUTH。已绑定账号仅使用 Sub2 当前主代理，无法确认或连接时停止；未交付账号沿用已有线路。如需手填邮箱验证码，当前账号最多等待 5 分钟。另有 ${skipped} 个选中账号当前不可重登，将跳过。`;
-    if (!ids.length) {
-        attentionReport.hidden = false;
-        attentionReport.textContent = '所选账号当前无法批量重试。\n' + targets.map(item => item.name + ' · 未执行：' + item.blocked).join('\n');
-        return;
-    }
-    if (restoreSub2) {
-        attentionChecking = true;
-        renderHistoryAttention();
-        try {
-            if (!await loadDeliverySettings(false)) {
-                attentionReport.hidden = false;
-                attentionReport.textContent = '出口目录读取失败，请重试。';
-                return;
-            }
-        } finally {
-            attentionChecking = false;
-            renderHistoryAttention();
-        }
-    }
-    if (!await confirmAction({ title: action, message: summary, confirmLabel: '开始重登', egressChoices: restoreSub2 }) || historyActionsLocked()) return;
-    const bindEgressRouteID = restoreSub2 ? Number(document.getElementById('retryEgressRoute').value) : 0;
-    const bindGroupID = restoreSub2 ? Number(document.getElementById('retrySub2Group').value) : 0;
-    if (bindGroupID && (!Number.isSafeInteger(bindGroupID) || deliverySettings?.groups_available === false ||
-        !deliverySettings?.groups?.some(group => group.id === bindGroupID))) {
-        attentionReport.hidden = false;
-        attentionReport.textContent = '所选 Sub2 分组已不可用，请重新选择。';
-        return;
-    }
-    if (bindEgressRouteID && (!Number.isSafeInteger(bindEgressRouteID) || deliveryEgressSelectionInvalid([bindEgressRouteID]))) {
-        attentionReport.hidden = false;
-        attentionReport.textContent = '所选出口已不可用，请重新选择。';
-        return;
-    }
-    const details = targets.filter(item => !item.eligible).map(item => item.name + (restoreSub2 ? ' · 未执行：' + item.blocked : ' · 已跳过，当前状态不可重登'));
-    if (restoreSub2) {
-        historyAttention.open = false;
-        attentionReport.hidden = false;
-        attentionReport.textContent = '批量重试已开始，遇到邮箱验证码会直接跳过并继续。';
-        historyBatchStatus.scrollIntoView?.({block:'center'});
-    }
+    if (!targets.length) return;
+    const skipped = selected.length - targets.length;
+    if (!await confirmAction({title:'批量重登 AUTH',confirmLabel:'开始重登',message:
+        `将按顺序重登 ${targets.length} 个账号，登录结果仅保存到 AUTH。已绑定账号使用 Sub2 当前主出口。如需手填邮箱验证码，当前账号最多等待 5 分钟。另有 ${skipped} 个账号不可重登，将跳过。请保持本页打开。`}) || historyActionsLocked()) return;
     historyBatchRunning = true;
     historyBatchSummary = '';
-    historyBatchStats = { action, total: selected.length, done: skipped, success: 0, failed: 0, pending: 0, skipped: restoreSub2 ? 0 : skipped, blocked: restoreSub2 ? skipped : 0 };
+    historyBatchStats = {action:'批量重登 AUTH',total:selected.length,done:skipped,success:0,failed:0,pending:0,skipped,blocked:0};
     processing = true;
     startBtn.disabled = true;
     startBtn.innerHTML = '<span class="spinner"></span><span>批量重登中</span>';
@@ -4490,61 +4434,22 @@ async function batchReloginHistory(restoreSub2 = false) {
     document.body.classList.add('processing');
     renderHistory();
     try {
-        for (const target of targets.filter(item => item.eligible)) {
-            const {id, expectedBinding} = target;
-            let label = '';
-            try {
-                let account = historyAccounts.find(item => item.id === id);
-                if (adminSessionExpired || historyLoadError) {
-                    label = '未执行：会话或历史状态不可用';
-                    historyBatchStats[restoreSub2 ? 'blocked' : 'skipped']++;
-                } else if (restoreSub2) {
-                    const [state] = await verifyOriginalBindings([{id, binding:expectedBinding, version:expectedBinding.credential_version}]);
-                    account = historyAccounts.find(item => item.id === id);
-                    const binding = account && historyBindingForUpdate(account);
-                    if (state === '待核对' || !binding || !canReloginAndDeliver(account) || historyAccountMatches(account, 'working') ||
-                        (bindEgressRouteID && (!Number.isSafeInteger(account.sub2Status.egressRevision) || account.sub2Status.egressRevision < 0 || account.sub2Status.vm2Slot)) ||
-                        account.credentialVersion !== expectedBinding.credential_version ||
-                        binding.operation_id !== expectedBinding.operation_id || binding.sub2_account_id !== expectedBinding.sub2_account_id) {
-                        label = state === '待核对' ? '未执行：未能核实当前原 Sub2 绑定，请刷新重试' : '未执行：当前账号仍有处理任务、人工暂停或绑定变化，请查看账号状态';
-                        historyBatchStats.blocked++;
-                    }
-                } else if (!account || !canBatchRelogin(account)) {
-                    label = '已跳过，账号状态变化';
-                    historyBatchStats.skipped++;
-                }
-                if (!label) {
-                    const result = await performHistoryRelogin(id, { autoDeliver: restoreSub2, expectedBinding: expectedBinding || undefined,
-                        bindEgressRouteID, expectedEgressRevision: account.sub2Status.egressRevision,
-                        skipEmailVerification:restoreSub2, bindGroupID });
-                    if (!result.success) {
-                        historyBatchStats[result.skipped ? 'skipped' : result.pending ? 'pending' : 'failed']++;
-                        label = result.error || '登录失败';
-                    } else if (restoreSub2) {
-                        const outcome = await finishBoundRelogin(id, expectedBinding, result.delivery, bindEgressRouteID, bindGroupID);
-                        historyBatchStats[outcome.state]++;
-                        label = outcome.message;
-                        if (outcome.state === 'success') attentionSelected.delete(id);
-                    } else {
-                        historyBatchStats.success++;
-                        historySelectedIDs.delete(id);
-                        label = 'AUTH 登录成功';
-                    }
-                }
-            } catch (_) {
-                historyBatchStats.pending++;
-                label = '结果待核对，请刷新后查看，未重复提交';
+        for (const id of targets) {
+            const account=historyAccounts.find(item=>item.id===id);
+            if (adminSessionExpired || historyLoadError || !account || !canBatchRelogin(account)) {
+                historyBatchStats.skipped++;
+            } else {
+                try {
+                    const result=await performHistoryRelogin(id);
+                    historyBatchStats[result.success?'success':result.pending?'pending':'failed']++;
+                    if(result.success)historySelectedIDs.delete(id);
+                } catch (_) {historyBatchStats.pending++;}
             }
             historyBatchStats.done++;
-            details.push(target.name + ' · ' + label);
-            if (restoreSub2) attentionReport.textContent = details.join('；');
             renderHistory();
         }
-        const stats = historyBatchStats;
-        historyBatchSummary = restoreSub2
-            ? `批量重试结束，原 Sub2 恢复成功 ${stats.success}，失败 ${stats.failed}，待核对 ${stats.pending}，跳过 ${stats.skipped}，未执行 ${stats.blocked}。`
-            : `AUTH 批量重登完成，本次未发起 Sub2 交付。成功 ${stats.success}，失败 ${stats.failed}${stats.pending ? `，待核对 ${stats.pending}` : ''}${stats.skipped ? `，跳过 ${stats.skipped}` : ''}${stats.blocked ? `，未执行 ${stats.blocked}` : ''}`;
-        if (restoreSub2) attentionReport.textContent = historyBatchSummary + '\n' + details.join('\n');
+        const stats=historyBatchStats;
+        historyBatchSummary=`AUTH 批量重登完成，本次未发起 Sub2 交付。成功 ${stats.success}，失败 ${stats.failed}${stats.pending?`，待核对 ${stats.pending}`:''}${stats.skipped?`，跳过 ${stats.skipped}`:''}`;
         await loadHistory();
     } finally {
         processing = false;

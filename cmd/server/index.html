@@ -2365,6 +2365,34 @@
             #freePanel .qs-unit { width: 22px; height: 30px; }
             #freePanel .qs-mark { width: 17px; }
         }
+        #tab-batches.active{color:#a5bfff}
+        #panel-batches .btn-secondary:hover:not(:disabled){color:#c4d6ff;background:#273b5b;border-color:#8aa9ff}
+        #panel-batches .btn-primary{padding:11px 18px;min-height:44px;border:0;border-radius:8px;font:inherit;font-weight:600;background:#365cc7;box-shadow:none;cursor:pointer}
+        #panel-batches .btn-primary:hover:not(:disabled){background:#416cdb;transform:none;box-shadow:none}
+        #panel-batches .btn-danger{padding:8px 14px;min-height:40px;border:1px solid #ac716b;border-radius:8px;font:inherit;color:#ffc5bf;background:transparent;cursor:pointer}
+        #panel-batches button:disabled{cursor:not-allowed;opacity:.55}
+        .batch-heading,.batch-inline,.batch-submit{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+        .batch-heading{justify-content:space-between;margin:8px 0 18px}
+        .batch-heading h2{margin:0;font-size:1.45rem}.batch-heading p{margin:6px 0;color:var(--text-secondary,#bac5c3)}
+        .batch-notice{min-height:1.5em;margin:0 0 16px;color:var(--text-secondary,#bac5c3);font-size:.9rem}
+        .batch-notice[data-error="true"]{color:#ffbaaa}
+        .batch-workspace{display:grid;grid-template-columns:230px minmax(0,1fr);gap:24px;align-items:start}
+        .batch-history{border:1px solid var(--border-color,#394442);border-radius:12px;padding:16px;max-height:75vh;overflow:auto}
+        .batch-history summary{cursor:pointer;font-weight:600;margin-bottom:12px}.batch-history h3,.batch-main h3{font-size:1.05rem;margin:0}.batch-history ol{list-style:none;padding:0;margin:14px 0 0;display:grid;gap:6px}
+        .batch-history button[data-batch-id]{text-align:left;width:100%;padding:12px;border:1px solid transparent;border-radius:8px;background:transparent;color:inherit;cursor:pointer;line-height:1.6}
+        .batch-history button[data-batch-id]:hover{background:#293431}.batch-history button[aria-current="true"]{background:#293d36;border-color:#609882}
+        .batch-history small{display:block;color:#bac5c3}.batch-main{min-width:0}.batch-main p{line-height:1.65;max-width:75ch;overflow-wrap:anywhere}
+        .batch-config{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:20px 0 10px}.batch-config label,.batch-filters label{display:grid;gap:7px;font-size:.9rem;min-width:0}
+        .batch-config select,.batch-filters select,.batch-filters input{width:100%;min-width:0;padding:10px;border:1px solid #53615c;border-radius:6px;color:inherit;background:#202827;font:inherit}
+        .batch-policy{font-size:.88rem;color:#bdc9c4}.batch-filters{display:flex;gap:12px;flex-wrap:wrap;align-items:end;margin:22px 0 14px}.batch-filters label:first-child{flex:1;min-width:170px}.batch-filters label{min-width:130px}
+        .batch-table-scroll{overflow:auto;margin-top:14px}.batch-candidates{max-height:420px}.batch-table{width:100%;border-collapse:collapse;font-size:.9rem;table-layout:fixed}.batch-table th{text-align:left;color:#b8c8c1;background:#25302c;font-weight:600;padding:12px 10px}.batch-table td{padding:14px 10px;border-bottom:1px solid #38453f;vertical-align:top;overflow-wrap:anywhere}.batch-table th:first-child{width:54px}.batch-table td small{display:block;color:#b8c8c1;line-height:1.7}.batch-table input[type="checkbox"]{width:18px;height:18px;accent-color:#84c8a7}.batch-table button{white-space:nowrap}
+        .batch-results th:nth-child(2){width:28%}.batch-results th:nth-child(3){width:32%}.batch-results th:last-child{width:72px}
+        .batch-submit{justify-content:space-between;margin-top:20px;padding:16px 0;border-top:1px solid #46574e}.batch-submit span{font-size:.9rem;color:#bdc9c4}
+        .batch-progress{position:sticky;top:0;z-index:2;background:#1c2421;padding:18px;border:1px solid #44584d;border-radius:12px}.batch-progress progress{width:100%;height:7px;accent-color:#91d7b1}.batch-progress p{margin:8px 0 0;font-size:.88rem;color:#c1cfc7}.batch-actions{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+        .batch-state,.batch-item-state{font-weight:600;font-size:.9rem}.batch-item-state[data-state="success"]{color:#a6e6bc}.batch-item-state[data-state="failed"],.batch-item-state[data-state="review"]{color:#ffc3a0}.batch-item-state[data-state="email_skipped"]{color:#e7d28d}
+        .batch-expanded td{background:#222e28}.batch-expanded dl{display:grid;grid-template-columns:120px 1fr;gap:8px;max-width:75ch}.batch-expanded dd{margin:0;overflow-wrap:anywhere}.batch-expanded ol{padding-left:24px;line-height:1.8}.batch-expanded time{font-variant-numeric:tabular-nums;color:#b7cabe;margin-right:10px}.batch-main,.batch-history{font-variant-numeric:tabular-nums;scrollbar-color:#61796c #1c2421}.batch-main :focus-visible,.batch-history :focus-visible{outline:2px solid #a6e6bc;outline-offset:3px}.batch-main ::selection{background:#47634f;color:#fff}.batch-main input{caret-color:#a6e6bc}.batch-main input::placeholder{color:#b6c3bd}.batch-main a{text-underline-offset:3px}
+        @media(max-width:1000px){.batch-workspace{grid-template-columns:1fr}.batch-history{max-height:180px}.batch-history ol{display:flex;overflow:auto}.batch-history li{min-width:200px}.batch-progress{position:static}}
+        @media(max-width:600px){.batch-results,.batch-results thead,.batch-results tbody{display:block}.batch-results tr{display:grid;grid-template-columns:26px minmax(0,1fr) minmax(0,1.05fr) 50px}.batch-results th,.batch-results td{width:auto!important;min-width:0}.batch-results tr.batch-expanded{display:block}.batch-results .batch-expanded td{display:block}.batch-results [data-message]{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.batch-config{grid-template-columns:1fr}.batch-results th:nth-child(4),.batch-results td:nth-child(4){display:none}.batch-results th:nth-child(2){width:34%}.batch-results th:nth-child(3){width:auto}.batch-results th:first-child{width:36px}.batch-table th,.batch-table td{padding:10px 6px}.batch-results th:last-child{width:55px}.batch-results button{padding:8px 5px}.batch-expanded dl{grid-template-columns:1fr}.batch-expanded dt{color:#b7cabe}.batch-heading{align-items:flex-start}.batch-actions{margin:6px 0 0}.batch-table{font-size:.82rem}}
     </style>
 </head>
 <body>
@@ -2380,6 +2408,7 @@
             <div class="tab-buttons" role="tablist" aria-label="功能模块">
                 <button id="tab-login" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-login" tabindex="0" data-tab="login">批量登录</button>
                 <button id="tab-history" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-history" tabindex="-1" data-tab="history">账号表<span class="tab-badge" id="tabBadgeHistory"></span></button>
+                <button id="tab-batches" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-batches" tabindex="-1" data-tab="batches">批量处理</button>
                 <button id="tab-checks" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-checks" tabindex="-1" data-tab="checks" hidden>账号检测<span class="tab-badge tab-badge--warn" id="tabBadgeChecks"></span></button>
             </div>
         </nav>
@@ -2670,21 +2699,22 @@
             </details>
             <details class="history-attention" id="historyAttention" hidden>
                 <summary id="historyAttentionSummary">需要处理</summary>
+                <p>在独立页面选择账号、IP 和分组，查看后台进度与逐项结果。</p>
                 <div class="attention-tools" role="group" aria-label="待处理账号批量操作">
-                    <select id="attentionFilter" aria-label="按处理原因筛选">
+                    <select id="attentionFilter" hidden aria-label="按处理原因筛选">
                         <option value="all">全部原因</option>
                         <option value="verification">待验证</option>
                         <option value="authorization">需重新授权</option>
                         <option value="network">网络与出口</option>
                         <option value="other">其他</option>
                     </select>
-                    <label><input type="checkbox" id="attentionAll">全选筛选结果</label>
-                    <span id="attentionSelection" role="status"></span>
-                    <button type="button" class="btn-secondary" id="attentionClear" disabled>清空选择</button>
-                    <button type="button" class="btn-secondary" id="attentionVerify" title="刷新原账号的绑定出口与调度状态，不发起登录" disabled>批量核对 Sub2</button>
-                    <button type="button" class="btn-secondary" id="attentionReview" title="顺序重试登录并更新原 Sub2 账号，遇到邮箱验证码直接跳过" disabled>批量重试登录</button>
+                    <label hidden><input type="checkbox" id="attentionAll" hidden>全选筛选结果</label>
+                    <span id="attentionSelection" hidden role="status"></span>
+                    <button type="button" class="btn-secondary" id="attentionClear" hidden disabled>清空选择</button>
+                    <button type="button" class="btn-secondary" id="attentionVerify" hidden title="刷新原账号的绑定出口与调度状态，不发起登录" disabled>批量核对 Sub2</button>
+                    <button type="button" class="btn-secondary" id="attentionReview" title="打开独立批量处理页面">去批量处理</button>
                 </div>
-                <ul class="history-attention-list" id="historyAttentionList"></ul>
+                <ul class="history-attention-list" id="historyAttentionList" hidden></ul>
             </details>
             <p id="attentionReport" role="status" hidden></p>
             <div class="account-table-controls">
@@ -2949,6 +2979,31 @@
         </div>
 
         <!-- ── 账号检测 ── -->
+        <div id="panel-batches" class="tab-panel" data-tab="batches" role="tabpanel" aria-labelledby="tab-batches" tabindex="0" hidden>
+          <div class="batch-heading"><div><h2>批量处理</h2><p>后台重登，恢复原 Sub2 账号。关闭页面也会继续执行。</p></div><button type="button" class="btn-primary" id="batchNew">新建批次</button></div>
+          <p id="batchNotice" role="status" class="batch-notice">正在读取批次记录…</p>
+          <div class="batch-workspace">
+            <aside class="batch-history" aria-label="最近 100 条批次记录"><details id="batchHistoryDisclosure" open><summary>批次记录</summary><div class="batch-inline"><button type="button" class="btn-secondary" id="batchRefresh">刷新</button></div><p id="batchHistoryEmpty">还没有批次。选择账号后开始处理。</p><ol id="batchHistoryList"></ol></details></aside>
+            <section class="batch-main" aria-label="批次工作区">
+              <form id="batchDraft" hidden>
+                <h3>新建批量重试</h3><p>只更新已确认绑定的原 Sub2 账号，不创建替代账号。</p>
+                <div class="batch-config"><label>登录及长期绑定 IP<select id="batchRoute"><option value="0">保留各账号当前绑定 IP</option></select></label><label>Sub2 分组<select id="batchGroup"><option value="0">保留各账号当前分组</option></select></label></div>
+                <p class="batch-policy">更换 IP 在登录前生效，登录失败也保留新绑定。所选分组在凭据验证通过后替换原分组。只有本次登录遇到邮箱验证码才跳过，普通单账号登录仍可手动填写。</p>
+                <div class="batch-filters"><label>搜索账号<input type="search" id="batchSearch" placeholder="名称、邮箱或 AUTH ID"></label><label>账号范围<select id="batchSource"><option value="attention">需处理账号</option><option value="all">全部未退役账号</option></select></label><label>处理原因<select id="batchReason"><option value="all">全部原因</option><option value="verification">待验证</option><option value="authorization">需重新授权</option><option value="network">网络与出口</option><option value="other">其他</option></select></label></div>
+                <div class="batch-inline"><label><input type="checkbox" id="batchSelectAll">全选筛选结果</label><span id="batchSelection" role="status"></span><button type="button" class="btn-secondary" id="batchClear">清空选择</button></div>
+                <div class="batch-table-scroll batch-candidates"><table class="batch-table"><thead><tr><th scope="col">选择</th><th scope="col">账号</th><th scope="col">原 Sub2 / 处理原因</th></tr></thead><tbody id="batchCandidates"></tbody></table></div>
+                <div class="batch-submit"><span id="batchDraftHint">选择账号，确认 IP 和分组后开始。</span><button class="btn-primary" id="batchStart" type="submit" disabled>开始后台处理</button></div>
+              </form>
+              <section id="batchDetail" hidden aria-labelledby="batchTitle">
+                <div class="batch-progress"><div class="batch-inline"><h3 id="batchTitle"></h3><span id="batchState" class="batch-state"></span><div class="batch-actions"><button type="button" class="btn-secondary" id="batchPause">暂停</button><button type="button" class="btn-secondary" id="batchResume">继续</button><button type="button" class="btn-danger" id="batchCancel">取消批次</button></div></div><p id="batchPolicy"></p><progress id="batchProgress" max="1" value="0" aria-label="批次完成进度"></progress><p id="batchCounts" aria-live="polite"></p><p id="batchMessage"></p></div>
+                <div class="batch-filters"><label>筛选结果<select id="batchResultFilter"><option value="all">全部结果</option><option value="working">进行中</option><option value="success">恢复成功</option><option value="email_skipped">邮箱验证跳过</option><option value="failed">失败</option><option value="blocked">未执行</option><option value="review">待核对</option><option value="canceled">已取消</option></select></label><button type="button" class="btn-secondary" id="batchRetry" disabled>重试所选失败项</button><span id="batchResultSelection"></span></div>
+                <p id="batchNoResults" hidden>没有符合此筛选的账号。</p>
+                <div class="batch-table-scroll"><table class="batch-table batch-results"><thead><tr><th scope="col">选择</th><th scope="col">账号</th><th scope="col">状态 / 结果</th><th scope="col">出口 / 分组</th><th scope="col">详情</th></tr></thead><tbody id="batchItems"></tbody></table></div>
+              </section>
+              <p id="batchWelcome">从左侧打开已有批次，或新建一批需要恢复的账号。</p>
+            </section>
+          </div>
+        </div>
         <div id="panel-checks" class="tab-panel" data-tab="checks" role="tabpanel" aria-labelledby="tab-checks" tabindex="0" hidden>
             <div class="tab-check-inner">
                 <section class="card check-panel" id="accountChecksPanel" aria-labelledby="checkTitle">
@@ -3122,6 +3177,7 @@
         </form>
     </dialog>
     <script src="/api/client.js"></script>
+    <script src="/api/relogin-batches.js"></script>
     <script src="/api/plus-cost.js"></script>
     <script src="/api/account-checks.js"></script>
     <script src="/api/image-supply-quota.js"></script>

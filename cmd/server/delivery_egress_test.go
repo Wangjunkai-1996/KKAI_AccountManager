@@ -170,7 +170,7 @@ func TestResolveEgressRoutesRejectsUnusableWithoutLeakingSecrets(t *testing.T) {
 		proxy   map[string]any
 		wantGET bool
 	}{
-		{name: "direct route", route: map[string]any{"id": 1, "kind": "direct", "state": "active", "eligible": true}},
+		{name: "inactive direct route", route: map[string]any{"id": 1, "kind": "direct", "state": "inactive", "eligible": true}},
 		{name: "inactive route", route: map[string]any{"id": 1, "kind": "proxy", "protocol": "http", "state": "inactive", "eligible": false, "proxy_id": 7}},
 		{name: "unsupported protocol", route: map[string]any{"id": 1, "kind": "proxy", "protocol": "socks5", "state": "active", "eligible": true, "proxy_id": 7}},
 		{name: "inactive proxy", route: map[string]any{"id": 1, "kind": "proxy", "protocol": "http", "state": "active", "eligible": true, "proxy_id": 7}, proxy: map[string]any{"protocol": "http", "host": "proxy.example", "port": 8080, "username": "user", "password": "secret", "status": "inactive"}, wantGET: true},
@@ -304,5 +304,13 @@ func TestHistoryDeliveryOptionsAvailableBeforeRelogin(t *testing.T) {
 	loaded, err := importer.historyDeliveryOptions(context.Background(), accountID)
 	if err != nil || loaded == nil || !reflect.DeepEqual(loaded.EgressRouteIDs, options.EgressRouteIDs) {
 		t.Fatalf("history relogin lost its delivery route: %+v, %v", loaded, err)
+	}
+}
+
+func TestResolveDirectEgress(t *testing.T) {
+	s := &sub2ImportService{}
+	route, err := s.resolveEgressRoute(context.Background(), sub2EgressRoute{ID: 1, Kind: "direct", State: "active", Eligible: true})
+	if err != nil || route.ProxyURL != "direct" || route.RouteKey != "direct:default" || route.RouteID != 1 {
+		t.Fatalf("direct route=%+v err=%v", route, err)
 	}
 }

@@ -85,6 +85,9 @@ func (s *sub2ImportService) resolveEgressRoutes(ctx context.Context, ids []int64
 }
 
 func (s *sub2ImportService) resolveEgressRoute(ctx context.Context, route sub2EgressRoute) (resolvedEgressRoute, error) {
+	if route.ID > 0 && route.Eligible && route.State == "active" && route.Kind == "direct" && route.ProxyID == nil {
+		return resolvedEgressRoute{RouteID: route.ID, ProxyURL: "direct", RouteKey: "direct:default"}, nil
+	}
 	var resolved resolvedEgressRoute
 	if route.ID <= 0 || !route.Eligible || route.State != "active" || route.Kind != "proxy" || route.ProxyID == nil || *route.ProxyID <= 0 || !strings.EqualFold(route.Protocol, "http") {
 		return resolved, &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}

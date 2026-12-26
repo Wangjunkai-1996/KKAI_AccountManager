@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -13,9 +14,30 @@ import (
 // Use the same explicit IPv4 path as direct login, ignoring ambient proxies.
 // The endpoint is fixed by the caller; it never comes from account input.
 func directPublicIPv4(parent context.Context, endpoint string) (string, error) {
+	return observePublicIPv4(parent, endpoint, "")
+}
+
+// ObservePublicIPv4 probes the exact login proxy, without fallback or ambient proxies.
+func ObservePublicIPv4(ctx context.Context, proxy string) (string, error) {
+	return observePublicIPv4(ctx, "https://api.ipify.org", proxy)
+}
+func observePublicIPv4(parent context.Context, endpoint, proxy string) (string, error) {
+	if strings.EqualFold(strings.TrimSpace(proxy), "direct") {
+		proxy = ""
+	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	transport := &http.Transport{Proxy: nil, DialContext: dialDirectIPv4}
+	if proxy != "" {
+		if err := ValidateHTTPProxy(proxy); err != nil {
+			return "", err
+		}
+		u, err := url.Parse(proxy)
+		if err != nil {
+			return "", err
+		}
+		transport.Proxy = http.ProxyURL(u)
+	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
