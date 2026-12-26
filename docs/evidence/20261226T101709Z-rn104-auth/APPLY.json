@@ -1,0 +1,10 @@
+{
+  "applied": true,
+  "changed_gateway": "rn104",
+  "before_sha256": "40f5df01ae9b5ff978006c6044fdc091d8ab06fe047fcad20c054dec67cf52b1",
+  "after_sha256": "0b5827a35f99eb0343088b7edf27ef06ecf1636aef505e2c22cb2c9c0c4e3669",
+  "other_gateways_unchanged": true,
+  "auth_not_restarted": true,
+  "idle_connections_reconnected": 4,
+  "backup": "/tmp/20261226T101709Z-rn104-auth/rn104-before.cfg"
+}

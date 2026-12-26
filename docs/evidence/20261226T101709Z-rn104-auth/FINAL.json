@@ -1,0 +1,107 @@
+{
+  "verified_at": "2026-12-26T10:23:46.437015+00:00",
+  "gateway_config_persisted": true,
+  "gateway_started_at": "2026-12-26T10:22:35.567374423Z",
+  "gateway_sha256": "0b5827a35f99eb0343088b7edf27ef06ecf1636aef505e2c22cb2c9c0c4e3669",
+  "auth_service": {
+    "NRestarts": "0",
+    "ActiveState": "active",
+    "SubState": "running"
+  },
+  "attempts": [
+    {
+      "id": 6360,
+      "account_id": 4184,
+      "status": "failed",
+      "error_code": "email_verification_required",
+      "single_attempt": 1,
+      "started_at": 1798280577,
+      "finished_at": 1798280587
+    },
+    {
+      "id": 6361,
+      "account_id": 3653,
+      "status": "failed",
+      "error_code": "email_verification_required",
+      "single_attempt": 1,
+      "started_at": 1798280592,
+      "finished_at": 1798280602
+    }
+  ],
+  "service_and_egress_errors": {
+    "panic": 0,
+    "fatal error:": 0,
+    "database is locked": 0,
+    "browser_runtime_permission": 0,
+    "egress_unavailable": 0,
+    "egress_change_unconfirmed": 0
+  },
+  "batch": [
+    {
+      "auth_account_id": 4184,
+      "original_sub2_account_id": 18361,
+      "started_at": "2026-12-26T10:22:57.069884+00:00",
+      "selected_route_id": 198,
+      "login_success": false,
+      "error_code": "email_verification_required",
+      "email_verification_skipped": true,
+      "binding_id_preserved": true,
+      "bound_route_id": 198,
+      "binding_revision": 9,
+      "groups_preserved": true,
+      "login_exit_ip": "104.223.77.152",
+      "bound_route_ip": "104.223.77.152",
+      "same_ip": true,
+      "effective_schedulable": false
+    },
+    {
+      "auth_account_id": 3653,
+      "original_sub2_account_id": 17826,
+      "started_at": "2026-12-26T10:23:11.066889+00:00",
+      "selected_route_id": 198,
+      "login_success": false,
+      "error_code": "email_verification_required",
+      "email_verification_skipped": true,
+      "binding_id_preserved": true,
+      "bound_route_id": 198,
+      "binding_revision": 9,
+      "groups_preserved": true,
+      "login_exit_ip": "104.223.77.152",
+      "bound_route_ip": "104.223.77.152",
+      "same_ip": true,
+      "effective_schedulable": false
+    }
+  ],
+  "network": {
+    "route_id": 198,
+    "route_name": "racknerd-104-ipv4",
+    "proxy_id": 88,
+    "expected_public_ip": "104.223.77.152",
+    "auth_proxy_check": {
+      "reachable": true,
+      "http_status": 200,
+      "message": "网络可达，认证站返回 HTTP 200 OK",
+      "elapsed_ms": 460,
+      "mode": "proxy"
+    },
+    "auth_browser_user": "openai-login",
+    "browser_public_ip": "104.223.77.152",
+    "sub2_network_public_ips": {
+      "kkai-sub2api-green": "104.223.77.152",
+      "kkai-sub2api-blue": "104.223.77.152"
+    },
+    "same_ip": true,
+    "real_oauth": false
+  },
+  "browser_proxy": {
+    "rn104_browser_processes": [
+      {
+        "pid": 1627912,
+        "proxy_host": "172.30.1.1",
+        "proxy_port": 32103
+      }
+    ]
+  },
+  "original_sub2_restored": false,
+  "reason": "email_verification_skipped_as_requested"
+}

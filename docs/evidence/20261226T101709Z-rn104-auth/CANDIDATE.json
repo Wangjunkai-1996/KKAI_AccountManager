@@ -1,0 +1,15 @@
+{
+  "candidate": "passed",
+  "gateway": "rn104",
+  "public_ip": "104.223.77.152",
+  "auth_http_status": 200,
+  "connect_status": 200,
+  "private_and_non443_denied": {
+    "https://127.0.0.1": 403,
+    "https://10.0.0.1": 403,
+    "https://172.30.1.1": 403,
+    "https://example.com:80": 403
+  },
+  "source_config_sha256": "0b5827a35f99eb0343088b7edf27ef06ecf1636aef505e2c22cb2c9c0c4e3669",
+  "real_login": false
+}

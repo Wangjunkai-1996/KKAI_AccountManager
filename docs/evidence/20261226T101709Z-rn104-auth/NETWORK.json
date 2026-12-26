@@ -1,0 +1,21 @@
+{
+  "route_id": 198,
+  "route_name": "racknerd-104-ipv4",
+  "proxy_id": 88,
+  "expected_public_ip": "104.223.77.152",
+  "auth_proxy_check": {
+    "reachable": true,
+    "http_status": 200,
+    "message": "网络可达，认证站返回 HTTP 200 OK",
+    "elapsed_ms": 460,
+    "mode": "proxy"
+  },
+  "auth_browser_user": "openai-login",
+  "browser_public_ip": "104.223.77.152",
+  "sub2_network_public_ips": {
+    "kkai-sub2api-green": "104.223.77.152",
+    "kkai-sub2api-blue": "104.223.77.152"
+  },
+  "same_ip": true,
+  "real_oauth": false
+}

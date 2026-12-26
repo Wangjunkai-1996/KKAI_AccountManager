@@ -1,0 +1,36 @@
+[
+  {
+    "auth_account_id": 4184,
+    "original_sub2_account_id": 18361,
+    "started_at": "2026-12-26T10:22:57.069884+00:00",
+    "selected_route_id": 198,
+    "login_success": false,
+    "error_code": "email_verification_required",
+    "email_verification_skipped": true,
+    "binding_id_preserved": true,
+    "bound_route_id": 198,
+    "binding_revision": 9,
+    "groups_preserved": true,
+    "login_exit_ip": "104.223.77.152",
+    "bound_route_ip": "104.223.77.152",
+    "same_ip": true,
+    "effective_schedulable": false
+  },
+  {
+    "auth_account_id": 3653,
+    "original_sub2_account_id": 17826,
+    "started_at": "2026-12-26T10:23:11.066889+00:00",
+    "selected_route_id": 198,
+    "login_success": false,
+    "error_code": "email_verification_required",
+    "email_verification_skipped": true,
+    "binding_id_preserved": true,
+    "bound_route_id": 198,
+    "binding_revision": 9,
+    "groups_preserved": true,
+    "login_exit_ip": "104.223.77.152",
+    "bound_route_ip": "104.223.77.152",
+    "same_ip": true,
+    "effective_schedulable": false
+  }
+]
