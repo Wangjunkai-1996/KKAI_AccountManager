@@ -91,10 +91,6 @@ def counts(path: Path):
     out = {}
     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
         db.execute("BEGIN")
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='login_requests'").fetchone():
-            queries["login_requests_running"] = "SELECT count(*) FROM login_requests WHERE state='running'"
-        else:
-            out["login_requests_running"] = 0
         inspection_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sub2_inspection_findings'").fetchone()
         if inspection_exists:
             # An earlier generation may still own an unresolved write.
@@ -490,63 +486,25 @@ def monitor_advanced(settings, baseline):
             current["complete"] and current["complete_seq"] > old["attempt_seq"])
 
 
-def inspection_progress(info):
-    progress = info.get("progress")
-    if progress is None:
-        return None
-    fields = ("attempt_seq", "round_seq", "completed_pages", "total_pages", "completed_rows", "total_rows")
-    if (not isinstance(progress, dict) or any(type(progress.get(key)) is not int for key in fields)
-            or progress["attempt_seq"] != info["attempt_seq"]
-            or not 0 < progress["round_seq"] <= progress["attempt_seq"]
-            or not 0 <= progress["completed_pages"] <= progress["total_pages"]
-            or not 0 <= progress["completed_rows"] <= progress["total_rows"]
-            or (progress["total_rows"] > 0 and (progress["completed_pages"] == 0 or progress["completed_rows"] == 0))):
-        raise RuntimeError("invalid inspection page progress")
-    try:
-        raw = re.sub(r"\.(\d{1,9})(?=Z|[+-])", lambda m: "." + m[1][:6].ljust(6, "0"), progress["last_progress_at"])
-        stamp = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            raise ValueError()
-    except (KeyError, TypeError, AttributeError, ValueError):
-        raise RuntimeError("invalid inspection progress timestamp") from None
-    return progress
-
-
 def wait_monitor_progress(baseline):
     started = time.monotonic()
     deadline = started + 135
-    # Stop stalled scans after 135 seconds; even repeated pagination restarts
-    # cannot extend the release gate beyond 15 minutes.
-    absolute_deadline = started + 900
     last_attempt = baseline["inspection"]["attempt_seq"]
-    last_progress = inspection_progress(baseline["inspection"])
-    while (remaining := min(deadline, absolute_deadline) - time.monotonic()) > 0:
+    while (remaining := deadline - time.monotonic()) > 0:
         settings = read_monitor_settings(timeout=min(8, remaining))
-        if time.monotonic() >= min(deadline, absolute_deadline):
+        if time.monotonic() >= deadline:
             break
-        advanced = monitor_advanced(settings, baseline)
-        inspection = settings["inspection"]
-        progress = inspection_progress(inspection)
-        if advanced:
+        if monitor_advanced(settings, baseline):
             return
-        if progress is not None:
-            if (progress["attempt_seq"] > last_attempt and
-                    (last_progress is None or progress["round_seq"] > last_progress["round_seq"] or
-                     (progress["round_seq"] == last_progress["round_seq"] and
-                      progress["completed_pages"] > last_progress["completed_pages"] and
-                      progress["completed_rows"] > last_progress["completed_rows"]))):
-                deadline = min(absolute_deadline, time.monotonic() + 135)
-                last_progress = progress
-                print(f'Inspection progress: {progress["completed_rows"]}/{progress["total_rows"]} accounts, '
-                      f'{progress["completed_pages"]}/{progress["total_pages"]} pages; '
-                      f'last advanced {progress["last_progress_at"]}', flush=True)
-        elif (last_progress is None and not inspection["complete"] and inspection["attempt_seq"] > last_attempt
+        # The live monitor reads one inventory page per minute. Allow ongoing
+        # scans to finish, but never accept an incomplete inventory.
+        inspection = settings["inspection"]
+        if (not inspection["complete"] and inspection["attempt_seq"] > last_attempt
                 and settings["last_effective_seq"] == settings["scan_seq"] > baseline["scan_seq"]):
-            # Compatibility for a previously deployed binary without progress.
+            last_attempt = inspection["attempt_seq"]
             deadline = min(started + 270, time.monotonic() + 135)
-        last_attempt = max(last_attempt, inspection["attempt_seq"])
-        time.sleep(max(0, min(5, min(deadline, absolute_deadline) - time.monotonic())))
-    raise RuntimeError("inspection stalled or exceeded the release acceptance time limit")
+        time.sleep(max(0, min(5, deadline - time.monotonic())))
+    raise RuntimeError("no new effective recovery scan within the delayed acceptance window")
 
 
 def require_image_rollback_rehearsal(acceptance, old):
