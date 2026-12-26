@@ -45,6 +45,10 @@ func initLoginHistory(dbPath, keyPath string) error {
 }
 
 type historyLoginRequest struct {
+	SkipEmailVerification  bool   `json:"skip_email_verification,omitempty"`
+	BindGroupID            *int64 `json:"bind_group_id,omitempty"`
+	BindEgressRouteID      *int64 `json:"bind_egress_route_id,omitempty"`
+	ExpectedEgressRevision *int64 `json:"expected_egress_revision,omitempty"`
 	*store.HistoryBindingExpectation
 	ManualAttempt   bool                   `json:"manual_attempt"`
 	ManualEmailCode bool                   `json:"manual_email_code"`
@@ -325,6 +329,16 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 				respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Message: "请求只能包含一个 JSON 对象"})
 				return
 			}
+			if (req.BindEgressRouteID == nil) != (req.ExpectedEgressRevision == nil) ||
+				req.BindEgressRouteID != nil && (*req.BindEgressRouteID <= 0 || *req.ExpectedEgressRevision < 0 || !req.AutoDeliver || req.HistoryBindingExpectation == nil) {
+				respondJSONStatus(w, 400, LoginResponse{Message: "更换 IP 需要原绑定与出口版本", Code: "invalid_binding"})
+				return
+			}
+			if (req.SkipEmailVerification || req.BindGroupID != nil) && (!req.AutoDeliver || req.HistoryBindingExpectation == nil) ||
+				req.BindGroupID != nil && *req.BindGroupID <= 0 {
+				respondJSONStatus(w, 400, LoginResponse{Message: "批量跳过验证码及分组设置需要确认原 Sub2 绑定", Code: "invalid_binding"})
+				return
+			}
 			if expected := req.HistoryBindingExpectation; expected != nil {
 				if !req.AutoDeliver || expected.CredentialVersion <= 0 || expected.RemoteID <= 0 || strings.TrimSpace(expected.OperationID) == "" {
 					respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Message: "更新原绑定需要完整的绑定信息及凭据版本", Code: "invalid_binding"})
@@ -337,6 +351,7 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 				expected.Destination = sub2Importer.destinationKey
 				req.ManualAttempt = true
 			}
+
 			account, err := loginHistory.GetAccountByID(r.Context(), req.AccountID)
 			if err == nil && (account.Status == "discarded" || account.Sub2Policy == store.Sub2PolicyDiscarded) {
 				respondJSONStatus(w, http.StatusGone, LoginResponse{Message: "账号已在本地退役", Code: "account_discarded"})
@@ -401,8 +416,32 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 				}
 				loginReq.DeliveryOptions = options
 			}
+			if req.AutoDeliver && req.HistoryBindingExpectation != nil {
+				options, optionErr := sub2Importer.loadOptions(r.Context(), loginReq.DeliveryOptions)
+				if optionErr != nil {
+					respondJSONStatus(w, 400, LoginResponse{Message: "读取交付参数失败", Code: "configuration"})
+					return
+				}
+				options.BoundGroupID = 0
+				if req.BindGroupID != nil {
+					if err := sub2Importer.validateHistoryGroup(r.Context(), *req.BindGroupID); err != nil {
+						respondJSONStatus(w, 400, LoginResponse{Message: "所选 Sub2 分组不可用，请重新选择", Code: "group_unavailable"})
+						return
+					}
+					options.BoundGroupID = *req.BindGroupID
+				}
+				loginReq.DeliveryOptions = &options
+			}
 			if sub2Importer != nil {
-				loginReq.Proxy, err = sub2Importer.accountLoginProxy(r.Context(), account, loginReq.DeliveryOptions, loginReq.Proxy, service.CheckProxy)
+				if req.BindEgressRouteID != nil {
+					if sub2Importer.vm2.managed(account.ID) {
+						respondJSONStatus(w, 409, LoginResponse{Message: "此账号的出口由 VM2 管理，请在对应服务修改"})
+						return
+					}
+					loginReq.Proxy, err = sub2Importer.selectedHistoryProxy(r.Context(), *req.BindEgressRouteID, service.CheckProxy)
+				} else {
+					loginReq.Proxy, err = sub2Importer.accountLoginProxy(r.Context(), account, loginReq.DeliveryOptions, loginReq.Proxy, service.CheckProxy)
+				}
 				if err != nil {
 					failure := classifyRecoveryError(err)
 					respondJSONStatus(w, http.StatusBadRequest, LoginResponse{Message: failure.Error(), Code: failure.Code})
@@ -416,9 +455,19 @@ func handleHistoryLogin(service *login.Service) http.HandlerFunc {
 			}
 
 			logLogin := func(ctx context.Context) (*login.LoginResult, error) {
+				if req.SkipEmailVerification {
+					// This explicit batch policy overrides both saved mailbox polling
+					// and manual entry without changing the saved account credentials.
+					ctx = login.WithoutEmailVerification(ctx)
+				}
+				if req.BindEgressRouteID != nil {
+					if err := sub2Importer.changeHistoryEgress(ctx, account, req.HistoryBindingExpectation, *req.BindEgressRouteID, *req.ExpectedEgressRevision, loginReq.Proxy, service.CheckProxy); err != nil {
+						return nil, err
+					}
+				}
 				return service.LoginWithProxiesContext(ctx, loginReq.Email, loginReq.Password, loginReq.TotpSecret, loginReq.Proxy, loginReq.UpstreamProxy)
 			}
-			if req.ManualEmailCode {
+			if req.ManualEmailCode && !req.SkipEmailVerification {
 				r = r.WithContext(context.WithValue(r.Context(), manualEmailStreamKey{}, true))
 			}
 			serveLoginStream(w, r, func(ctx context.Context) (*login.LoginResult, error) {
@@ -456,6 +505,7 @@ func (s *sub2ImportService) historyDeliveryOptions(ctx context.Context, accountI
 	for _, delivery := range deliveries {
 		if delivery.AccountID == accountID && delivery.DestinationKey == s.destinationKey {
 			options := delivery.Options
+			options.BoundGroupID = 0 // A later login must explicitly select a group again.
 			return &options, nil
 		}
 	}
@@ -654,6 +704,10 @@ func finishHistoryLogin(ctx context.Context, attempt store.Attempt, autoDeliver 
 }
 
 func describeLoginError(err error) login.LoginErrorInfo {
+	var egress *recoveryOperationError
+	if errors.As(err, &egress) && (egress.Code == "egress_change_unconfirmed" || egress.Code == "egress_unavailable") {
+		return login.LoginErrorInfo{Stage: login.LoginStageProxy, Code: egress.Code, Message: egress.Error()}
+	}
 	if errors.Is(err, store.ErrHistoryBindingChanged) {
 		return login.LoginErrorInfo{Stage: login.LoginStageConfiguration, Code: "binding_changed", Message: store.ErrHistoryBindingChanged.Error()}
 	}

@@ -1392,7 +1392,6 @@
         #panel-history .history-attention {
             margin: .65rem 0 .85rem;
             border: 1px solid rgba(233, 165, 104, .24);
-            border-left: 3px solid var(--warning);
             border-radius: 7px;
             background: rgba(233, 165, 104, .045);
         }
@@ -1400,6 +1399,36 @@
         #panel-history .history-attention > summary {
             padding: .55rem .7rem;
             font-size: .8rem;
+        }
+
+        .attention-tools {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: .5rem .8rem;
+            padding: .25rem .75rem .65rem;
+            font-size: .8rem;
+        }
+        .attention-tools select { width: auto; min-height: 34px; padding: .35rem 1.75rem .35rem .6rem; }
+        .attention-tools label { display: inline-flex; align-items: center; gap: .45rem; cursor: pointer; }
+        #historyAttention input[type="checkbox"] { width: 17px; height: 17px; flex: none; accent-color: var(--accent); cursor: pointer; }
+        #attentionSelection { margin-right: auto; font-variant-numeric: tabular-nums; }
+        #attentionReport { white-space: pre-line; max-height: 16rem; overflow-y: auto; margin: 0 .75rem .65rem; font-size: .8rem; overflow-wrap: anywhere; }
+        #historyAttentionList { max-height: min(55vh, 38rem); overflow-y: auto; overscroll-behavior: contain; }
+        #historyAttentionList li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+        #historyAttentionList li:has(input:checked) { background: rgba(148, 166, 209, .07); }
+        #historyAttentionList label { display: flex; padding: .5rem .25rem; cursor: pointer; }
+        #historyAttentionList details { color: var(--text-secondary); font-size: .76rem; }
+        #historyAttentionList summary { cursor: pointer; margin-top: .25rem; }
+        #historyAttentionList summary strong { color: var(--warning); font-weight: 500; }
+        #historyAttentionList .history-attention-actions { justify-content: end; }
+        #historyAttentionList .history-group-conflict-actions { grid-column: 2 / -1; justify-content: start; }
+        @media (max-width: 720px) {
+            #historyAttentionList li { grid-template-columns: auto minmax(0, 1fr); }
+            #historyAttentionList .history-attention-actions { grid-column: 2; justify-content: start; }
+            .attention-tools { column-gap: .45rem; }
+            .attention-tools button, .attention-tools select { min-height: 40px; }
+            .attention-tools .btn-secondary { flex: 1 0 auto; padding: .4rem .45rem; font-size: .8rem; }
         }
 
         #panel-history .account-table-controls {
@@ -2641,8 +2670,23 @@
             </details>
             <details class="history-attention" id="historyAttention" hidden>
                 <summary id="historyAttentionSummary">需要处理</summary>
+                <div class="attention-tools" role="group" aria-label="待处理账号批量操作">
+                    <select id="attentionFilter" aria-label="按处理原因筛选">
+                        <option value="all">全部原因</option>
+                        <option value="verification">待验证</option>
+                        <option value="authorization">需重新授权</option>
+                        <option value="network">网络与出口</option>
+                        <option value="other">其他</option>
+                    </select>
+                    <label><input type="checkbox" id="attentionAll">全选筛选结果</label>
+                    <span id="attentionSelection" role="status"></span>
+                    <button type="button" class="btn-secondary" id="attentionClear" disabled>清空选择</button>
+                    <button type="button" class="btn-secondary" id="attentionVerify" title="刷新原账号的绑定出口与调度状态，不发起登录" disabled>批量核对 Sub2</button>
+                    <button type="button" class="btn-secondary" id="attentionReview" title="顺序重试登录并更新原 Sub2 账号，遇到邮箱验证码直接跳过" disabled>批量重试登录</button>
+                </div>
                 <ul class="history-attention-list" id="historyAttentionList"></ul>
             </details>
+            <p id="attentionReport" role="status" hidden></p>
             <div class="account-table-controls">
                 <div class="input-group">
                     <label for="historySearchInput">搜索账号</label>
@@ -2654,6 +2698,7 @@
                         <option value="common" selected>常用账号（排除官方删停及已废弃）</option>
                         <option value="all">全部状态</option>
                         <option value="attention">需处理</option>
+                        <option value="attention_selected" id="attentionSelectedOption" hidden>所选待处理账号</option>
                         <option value="schedulable">可调度</option>
                         <option value="working">处理中</option>
                         <option value="unknown">状态未知</option>
@@ -2965,7 +3010,7 @@
         <div class="action-bar" id="historyActionBar" role="group" aria-label="账号表批量操作" hidden>
             <span class="action-bar-label" id="historySelectionStatus" role="status" aria-live="polite">已选 0 个</span>
             <button class="btn-secondary" id="historyClearSelectionBtn" type="button" disabled>清空选择</button>
-            <button class="btn-secondary" id="historyBatchReloginBtn" type="button" title="复活所选的失败、中断或停用账号" disabled>批量复活</button>
+            <button class="btn-secondary" id="historyBatchReloginBtn" type="button" title="仅保存登录结果到 AUTH，不更新 Sub2" disabled>批量重登 AUTH</button>
             <button class="btn-secondary" id="historyBatchImportBtn" type="button" title="选择 Sub2 分组与交付参数后导入" disabled>导入 Sub2</button>
             <button class="btn-secondary btn-danger" id="historyBatchDeleteBtn" type="button" disabled>批量删除</button>
         </div>
@@ -2996,6 +3041,14 @@
     <dialog class="history-detail-panel action-confirm-dialog" id="actionConfirmDialog" role="dialog" aria-modal="true" aria-labelledby="actionConfirmTitle" aria-describedby="actionConfirmMessage" tabindex="-1">
         <h3 id="actionConfirmTitle">确认操作</h3>
         <p class="action-confirm-message" id="actionConfirmMessage"></p>
+        <div id="retryEgressOptions" hidden>
+            <label for="retryEgressRoute">本批登录及长期绑定 IP</label>
+            <select id="retryEgressRoute" aria-describedby="retryEgressHint"></select>
+            <p id="retryEgressHint" class="hint">默认保留各账号原绑定。选择新 IP 后，本批账号的出口池会替换为这一个 IP，原并发配置保留。先更新 Sub2 绑定再登录，登录失败也保留新绑定。直连出口无法确认与 AUTH 同 IP，暂不提供。</p>
+            <label for="retrySub2Group">本批 Sub2 分组</label>
+            <select id="retrySub2Group" aria-describedby="retrySub2GroupHint"></select>
+            <p id="retrySub2GroupHint" class="hint"></p>
+        </div>
         <div class="action-confirm-buttons">
             <button class="btn-secondary" id="actionConfirmCancel" type="button" autofocus>取消</button>
             <button class="btn-secondary" id="actionConfirmAccept" type="button">继续</button>

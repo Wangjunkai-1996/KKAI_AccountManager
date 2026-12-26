@@ -31,6 +31,12 @@ func WithManualEmailCode(ctx context.Context, read func(context.Context) (string
 	return context.WithValue(ctx, manualEmailCodeContextKey{}, read)
 }
 
+// WithoutEmailVerification makes a caller stop on the existing email-required
+// classification instead of polling a saved mailbox or waiting for user input.
+func WithoutEmailVerification(ctx context.Context) context.Context {
+	return WithManualEmailCode(WithEmailCodeURL(ctx, ""), nil)
+}
+
 // ManualEmailCodeBudget is additional time reserved for interactive entry.
 func ManualEmailCodeBudget(ctx context.Context) time.Duration {
 	if manualEmailCodeReader(ctx) != nil {

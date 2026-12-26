@@ -15,13 +15,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/tools/openai-login/internal/store"
 )
 
-// Prefer Sub2's current proxies, then IPv4 direct after connectivity failures.
-// This selects the AUTH login exit only; Sub2's egress configuration is unchanged.
-func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account store.Account, binding store.Sub2Import, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error)) (string, error) {
-	return s.boundLoginProxy(ctx, account, binding, savedProxy, check, false)
-}
-
-func (s *sub2ImportService) boundLoginProxy(ctx context.Context, account store.Account, binding store.Sub2Import, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error), allowStaleProxyAuth bool) (string, error) {
+// A bound account must never silently switch to another route or the AUTH host.
+func (s *sub2ImportService) boundAccountLoginProxy(ctx context.Context, account store.Account, binding store.Sub2Import, check func(context.Context, string) (login.ProxyCheckResult, error)) (string, error) {
 	if s.vm2.managed(account.ID) {
 		x, err := s.vm2Ready(ctx, account, binding)
 		if err != nil || !x.running() {
@@ -32,35 +27,58 @@ func (s *sub2ImportService) boundLoginProxy(ctx context.Context, account store.A
 	if binding.State != "imported" || binding.Sub2AccountID <= 0 || binding.AccountID != account.ID {
 		return "", &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
 	}
-	parent := ctx
 	ctx, cancel := context.WithTimeout(withSub2StatusFresh(ctx), 30*time.Second)
 	defer cancel()
 	var detail map[string]any
 	err := s.apiJSON(ctx, http.MethodGet, "/admin/accounts/"+strconv.FormatInt(binding.Sub2AccountID, 10), nil, &detail)
 	if err != nil {
-		if allowStaleProxyAuth && isSub2NotFound(err) {
-			return "", err
-		}
 		return "", classifyRecoveryError(err)
 	}
 	if verifySub2RecoveryIdentity(detail, binding.Sub2AccountID, account.ID, account, binding) != nil {
 		return "", &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
 	}
-	rawMode, hasMode := detail["egress_mode"]
-	mode, validMode := rawMode.(string)
-	_, hasPool := detail["egress_pool"]
-	proxyID, hasProxy := detail["proxy_id"]
-	if !hasMode && !hasPool && !hasProxy {
-		if allowStaleProxyAuth {
-			return savedLoginProxy(parent, account.ID, savedProxy, check, true)
+	primary, legacy := boundEgressIDs(detail)
+	unavailable := &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
+	if primary == 0 && legacy == 0 {
+		return "", unavailable
+	}
+	if check == nil {
+		return "", &recoveryOperationError{Code: "configuration", RequiresAction: true}
+	}
+	routes, err := s.egressRoutes(ctx)
+	if err != nil {
+		return "", err
+	}
+	var selected sub2EgressRoute
+	for _, route := range routes {
+		if (primary > 0 && route.ID == primary) || (legacy > 0 && route.ProxyID != nil && *route.ProxyID == legacy) {
+			if selected.ID != 0 || route.Kind != "proxy" {
+				return "", unavailable
+			}
+			selected = route
 		}
-		return savedProxy, nil // Older Sub2 responses did not expose an egress contract.
 	}
-	if hasMode && !validMode {
-		return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
+	route, err := s.resolveEgressRoute(ctx, selected)
+	if err != nil {
+		return "", err
 	}
-	var routeIDs []int64
-	var legacyProxyID int64
+	result, err := check(ctx, route.ProxyURL)
+	if ctx.Err() != nil {
+		return "", classifyRecoveryError(ctx.Err())
+	}
+	if err != nil || !result.Reachable || result.HTTPStatus == http.StatusProxyAuthRequired {
+		return "", unavailable
+	}
+	return route.ProxyURL, nil
+}
+
+// The two IDs belong to different namespaces. Missing or malformed metadata
+// cannot establish which exit is bound, even when AUTH has a saved proxy.
+func boundEgressIDs(detail map[string]any) (primary, legacy int64) {
+	mode, ok := detail["egress_mode"].(string)
+	if _, present := detail["egress_mode"]; present && !ok {
+		return 0, 0
+	}
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "pool":
 		var pool struct {
@@ -68,94 +86,15 @@ func (s *sub2ImportService) boundLoginProxy(ctx context.Context, account store.A
 			PrimaryRouteID int64   `json:"primary_route_id"`
 		}
 		encoded, err := json.Marshal(detail["egress_pool"])
-		if err != nil || json.Unmarshal(encoded, &pool) != nil || pool.PrimaryRouteID <= 0 || !slices.Contains(pool.RouteIDs, pool.PrimaryRouteID) {
-			return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
+		if err == nil && json.Unmarshal(encoded, &pool) == nil && pool.PrimaryRouteID > 0 && slices.Contains(pool.RouteIDs, pool.PrimaryRouteID) {
+			return pool.PrimaryRouteID, 0
 		}
-		routeIDs = append([]int64{pool.PrimaryRouteID}, pool.RouteIDs...)
 	case "", "legacy":
-		legacyProxyID = int64(toFloat(proxyID))
-		if legacyProxyID <= 0 || !hasProxy || detail["egress_pool"] != nil {
-			return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
-		}
-	default:
-		return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
-	}
-	return s.poolLoginProxy(parent, ctx, account.ID, binding.Sub2AccountID, routeIDs, legacyProxyID, check, allowStaleProxyAuth)
-}
-
-func (s *sub2ImportService) poolLoginProxy(parent, ctx context.Context, accountID, sub2ID int64, routeIDs []int64, legacyProxyID int64, check func(context.Context, string) (login.ProxyCheckResult, error), allowStaleProxyAuth bool) (string, error) {
-	routes, err := s.egressRoutes(ctx)
-	if err != nil {
-		return "", err
-	}
-	byID := make(map[int64]sub2EgressRoute, len(routes))
-	for _, route := range routes {
-		byID[route.ID] = route
-		if len(routeIDs) == 0 && legacyProxyID > 0 && route.ProxyID != nil && *route.ProxyID == legacyProxyID {
-			routeIDs = []int64{route.ID}
+		if id, valid := sub2AccountID(detail["proxy_id"]); valid && detail["egress_pool"] == nil {
+			return 0, id
 		}
 	}
-	if check == nil {
-		return "", &recoveryOperationError{Code: "configuration", RequiresAction: true}
-	}
-	seen := make(map[int64]bool, len(routeIDs))
-	var transient *recoveryOperationError
-	connectivityFailed := false
-	for _, id := range routeIDs {
-		if ctx.Err() != nil {
-			transient = classifyRecoveryError(ctx.Err())
-			break
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		route, err := s.resolveEgressRoute(ctx, byID[id])
-		if err != nil {
-			failure := classifyRecoveryError(err)
-			if failure.RequiresAction && failure.Code != "egress_unavailable" {
-				return "", failure
-			}
-			if !failure.RequiresAction && (transient == nil || failure.RetryAfterSeconds > transient.RetryAfterSeconds) {
-				transient = failure
-			}
-			continue
-		}
-		result, err := check(ctx, route.ProxyURL)
-		if err == nil && result.Reachable && result.HTTPStatus != http.StatusProxyAuthRequired && ctx.Err() == nil {
-			return route.ProxyURL, nil
-		}
-		// Proxy authentication is a configuration failure; a connection failure
-		// is temporary even when CheckProxy reports it without an error value.
-		if result.HTTPStatus == http.StatusProxyAuthRequired && !allowStaleProxyAuth {
-			continue
-		}
-		connectivityFailed = true
-		failure := classifyRecoveryError(err)
-		if transient == nil || failure.RetryAfterSeconds > transient.RetryAfterSeconds {
-			transient = failure
-		}
-	}
-	if parent.Err() != nil {
-		return "", classifyRecoveryError(parent.Err())
-	}
-	if connectivityFailed {
-		// Give the fallback its own bounded probe while retaining caller cancellation.
-		fallbackCtx, stop := context.WithTimeout(parent, 10*time.Second)
-		defer stop()
-		result, err := check(fallbackCtx, "direct")
-		if fallbackCtx.Err() != nil {
-			return "", classifyRecoveryError(fallbackCtx.Err())
-		}
-		if err == nil && result.Reachable {
-			log.Printf("AUTH 登录出口回退到本机 IPv4: account_id=%d sub2_account_id=%d", accountID, sub2ID)
-			return "direct", nil
-		}
-	}
-	if transient != nil {
-		return "", transient
-	}
-	return "", &recoveryOperationError{Code: "egress_unavailable", RequiresAction: true}
+	return 0, 0
 }
 
 func (s *sub2RecoveryService) recoveryLoginProxy(ctx context.Context, account store.Account, taskID int64, savedProxy string) (string, error) {
@@ -173,7 +112,7 @@ func (s *sub2RecoveryService) recoveryLoginProxy(ctx context.Context, account st
 	if task.AccountID != account.ID || task.Sub2AccountID != binding.Sub2AccountID || task.DestinationKey != "" && task.DestinationKey != s.sub2.destinationKey {
 		return "", &recoveryOperationError{Code: "identity_changed", RequiresAction: true}
 	}
-	return s.sub2.boundAccountLoginProxy(ctx, account, binding, savedProxy, s.checkLoginProxy)
+	return s.sub2.boundAccountLoginProxy(ctx, account, binding, s.checkLoginProxy)
 }
 
 func (s *sub2ImportService) accountLoginProxy(ctx context.Context, account store.Account, options *store.DeliveryOptions, savedProxy string, check func(context.Context, string) (login.ProxyCheckResult, error)) (string, error) {
@@ -185,7 +124,7 @@ func (s *sub2ImportService) accountLoginProxy(ctx context.Context, account store
 		return "", errVM2
 	}
 	if err == nil && binding.State == "imported" {
-		return s.boundAccountLoginProxy(ctx, account, binding, savedProxy, check)
+		return s.boundAccountLoginProxy(ctx, account, binding, check)
 	}
 	if err != nil && !errors.Is(err, store.ErrSub2ImportNotFound) {
 		return "", err

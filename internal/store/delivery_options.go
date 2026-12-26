@@ -14,6 +14,7 @@ import (
 )
 
 type DeliveryOptions struct {
+	BoundGroupID    int64   `json:"bound_group_id,omitempty"` // Explicit original-account group intent for this delivery only.
 	FingerprintMode string  `json:"fingerprint_mode"`
 	GroupIDs        []int64 `json:"group_ids"`
 	EgressRouteIDs  []int64 `json:"egress_route_ids,omitempty"`
@@ -27,6 +28,9 @@ func DefaultDeliveryOptions() DeliveryOptions {
 	return DeliveryOptions{FingerprintMode: "device", GroupIDs: []int64{}, Priority: 1, Concurrency: 3}
 }
 func (o *DeliveryOptions) Validate() error {
+	if o.BoundGroupID < 0 {
+		return errors.New("原账号分组 ID 无效")
+	}
 	if o.FingerprintMode == "" {
 		o.FingerprintMode = "device"
 	}
@@ -81,6 +85,9 @@ func (o *DeliveryOptions) Validate() error {
 // Defaults remain permissive so old persisted delivery snapshots can still be
 // read and retried without changing their durable state.
 func (o *DeliveryOptions) ValidateForImport() error {
+	if o.BoundGroupID != 0 {
+		return errors.New("原账号分组选择不能用于创建新账号")
+	}
 	if err := o.Validate(); err != nil {
 		return err
 	}

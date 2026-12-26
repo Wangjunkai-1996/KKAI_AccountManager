@@ -332,6 +332,24 @@ func TestMailboxChallengeBeforePasswordAndQueuedHTTP(t *testing.T) {
 	}
 }
 
+func TestWithoutEmailVerification(t *testing.T) {
+	ctx := WithEmailCodeURL(context.Background(), "https://api.icmail.pro/api/free/v4/getcode?id=fixture@example.test")
+	ctx = WithManualEmailCode(ctx, func(context.Context) (string, error) {
+		t.Fatal("batch must not request manual entry")
+		return "", nil
+	})
+	batch := WithoutEmailVerification(ctx)
+	page := verificationFixturePage{address: "https://auth.openai.com/email-verification", code: true}
+	mailbox := mailboxChallenge{endpoint: emailCodeURLFromContext(batch)}
+	_, err := mailbox.checkPage(batch, page)
+	if DescribeError(err).Code != LoginErrorEmailVerificationRequired || canHandleMailboxChallenge(batch, page, err) || ManualEmailCodeBudget(batch) != 0 {
+		t.Fatal("batch did not stop immediately at the email challenge")
+	}
+	if emailCodeURLFromContext(ctx) == "" || ManualEmailCodeBudget(ctx) == 0 || !canHandleMailboxChallenge(ctx, page, err) {
+		t.Fatal("batch policy changed the normal login context")
+	}
+}
+
 func TestVerificationHTTPKeepsStatusAndEvidence(t *testing.T) {
 	page := verificationFixturePage{address: "https://auth.openai.com/mfa-challenge/totp", code: true}
 	failure := &authHTTPStatusError{Status: 403, Stage: LoginStageMFA, UpstreamCode: "incorrect_code"}

@@ -716,6 +716,7 @@ func (s *sub2RecoveryService) processClaimed(ctx context.Context, task store.Acc
 		return
 	}
 	var frozenBinding, initialGroupsPending bool
+	boundGroupID := int64(0)
 	if task.Purpose == "delivery" && task.DeliveryID > 0 {
 		delivery, err := s.store.GetAccountDelivery(ctx, task.DeliveryID)
 		if err != nil {
@@ -1130,7 +1131,13 @@ func (s *sub2RecoveryService) processClaimed(ctx context.Context, task store.Acc
 			require(store.RecoveryEnablingSchedule, "identity_changed")
 			return
 		}
-		if delivery.AllowCreate || delivery.ImportCredentialVersion > 0 || initialGroupsPending {
+		boundGroupID = delivery.Options.BoundGroupID
+		if boundGroupID > 0 {
+			if err := s.sub2.applyBoundDeliveryGroup(ctx, task, latestBinding, delivery); err != nil {
+				fail(store.RecoveryEnablingSchedule, err)
+				return
+			}
+		} else if delivery.AllowCreate || delivery.ImportCredentialVersion > 0 || initialGroupsPending {
 			if err := s.sub2.applyDeliveryGroups(ctx, task, binding, beforeEnable, initialGroupsPending); err != nil {
 				fail(store.RecoveryEnablingSchedule, err)
 				return
@@ -1173,6 +1180,10 @@ func (s *sub2RecoveryService) processClaimed(ctx context.Context, task store.Acc
 		require(store.RecoveryEnablingSchedule, "initial_groups_unconfirmed")
 		return
 	}
+	if !matchesBoundDeliveryGroup(finalDetail, boundGroupID) {
+		require(store.RecoveryEnablingSchedule, "group_conflict")
+		return
+	}
 	if s.paused.Load() {
 		return
 	}
@@ -1200,6 +1211,11 @@ func (s *sub2RecoveryService) processClaimed(ctx context.Context, task store.Acc
 	if unconfirmedGroups(enabled) {
 		s.pauseRecoverySchedule(task, account, binding)
 		require(store.RecoveryEnablingSchedule, "initial_groups_unconfirmed")
+		return
+	}
+	if !matchesBoundDeliveryGroup(enabled, boundGroupID) {
+		s.pauseRecoverySchedule(task, account, binding)
+		require(store.RecoveryEnablingSchedule, "group_conflict")
 		return
 	}
 	value, ok := boolField(enabled, "schedulable")

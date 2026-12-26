@@ -142,6 +142,9 @@ func newRecoveryFixture(t *testing.T, schedulable bool, accessTokens ...string) 
 		store: history, baseURL: f.server.URL, adminAPIKey: "fixture-key", destinationKey: "fixture", client: f.server.Client(),
 	}
 	f.service = newSub2RecoveryService(history, nil, importer)
+	f.service.checkLoginProxy = func(context.Context, string) (login.ProxyCheckResult, error) {
+		return login.ProxyCheckResult{Reachable: true}, nil
+	}
 	f.service.loginWithProxies = func(_ context.Context, email, password, totp, proxy, upstream string) (*login.LoginResult, error) {
 		f.loginCalls++
 		if email != f.account.Email || password != "password" {
@@ -184,10 +187,15 @@ func (f *recoveryFixture) handleRemote(w http.ResponseWriter, r *http.Request, i
 	w.Header().Set("Content-Type", "application/json")
 	accountPath := "/admin/accounts/" + strconv.FormatInt(id, 10)
 	switch r.URL.Path {
+	case "/admin/egress-routes/assignable":
+		writeRecoveryEnvelope(w, map[string]any{"items": []any{map[string]any{"id": 1, "kind": "proxy", "protocol": "http", "state": "active", "eligible": true, "proxy_id": 1}}})
+	case "/admin/proxies/1":
+		writeRecoveryEnvelope(w, map[string]any{"protocol": "http", "host": "fixture.example", "port": 8080, "status": "active"})
 	case accountPath, "/admin/accounts":
 		detail := map[string]any{
 			"id": id, "platform": "openai", "type": "oauth", "schedulable": f.schedule,
 			"status": f.detailStatus, "error_message": f.detailError,
+			"egress_mode": "legacy", "proxy_id": 1,
 			"temp_unschedulable_until": f.tempUntil, "temp_unschedulable_reason": f.tempReason,
 			"rate_limit_reset_at": f.rateLimitResetAt, "overload_until": f.overloadUntil,
 			"expires_at": f.accountExpiry, "auto_pause_on_expired": f.autoPauseOnExpired,

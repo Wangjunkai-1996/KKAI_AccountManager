@@ -41,7 +41,7 @@ func TestHistoryLocalSnapshotAndPageRefresh(t *testing.T) {
 				w.WriteHeader(503)
 				return
 			}
-			fmt.Fprint(w, `{"code":0,"data":{"id":42,"platform":"openai","type":"oauth","name":"Fixture","status":"active","schedulable":true,"credentials":{"email":"sub2@example.com","access_token":"do-not-serialize"}}}`)
+			fmt.Fprint(w, `{"code":0,"data":{"id":42,"platform":"openai","type":"oauth","name":"Fixture","status":"active","schedulable":true,"error_message":"","auto_pause_on_expired":true,"expires_at":null,"temp_unschedulable_until":null,"temp_unschedulable_reason":null,"rate_limit_reset_at":null,"overload_until":null,"extra":{},"egress_mode":"pool","egress_pool":{"primary_route_id":12,"route_ids":[12,13]},"credentials":{"email":"sub2@example.com","access_token":"do-not-serialize"}}}`)
 		case "/admin/accounts/usage/batch":
 			usage.Add(1)
 			var req struct {
@@ -98,9 +98,16 @@ func TestHistoryLocalSnapshotAndPageRefresh(t *testing.T) {
 	if s := list().Sub2Statuses[id]; s.Name != "Fixture" || s.Stale || s.Quota == nil || usage.Load() != 1 {
 		t.Fatal("snapshot not reused")
 	}
+	if current.PrimaryRouteID != 12 || current.SchedulingVerified {
+		t.Fatal("cached history must only show the configured primary")
+	}
+	current = page("&verify_binding=1")
+	if !current.SchedulingVerified || details.Load() != 2 || usage.Load() != 1 {
+		t.Fatalf("binding verification must read fresh status without usage: %+v", current)
+	}
 	fail.Store(true)
 	sub2Importer.statusCache = nil
-	if s := page(""); !s.Stale || !s.Unknown || s.Quota == nil || !s.CheckedAt.Equal(current.CheckedAt) {
+	if s := page("&verify_binding=1"); s.SchedulingVerified || !s.Stale || !s.Unknown || s.Quota == nil || !s.CheckedAt.Equal(current.CheckedAt) {
 		t.Fatal("failure lost last known data or advanced freshness")
 	}
 	entry := sub2Importer.historyCache[id]

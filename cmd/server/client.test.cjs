@@ -16,6 +16,7 @@ class Element {
         this.classList = { add: name => classes.add(name), remove: name => classes.delete(name),
             contains: name => classes.has(name), toggle(name, force = !classes.has(name)) { if (force) classes.add(name); else classes.delete(name); } };
     }
+    reset() {}
     addEventListener(name, handler) { (this.events[name] ||= []).push(handler); }
     get disabled() { return this._disabled; }
     set disabled(value) {
@@ -935,7 +936,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     confirmResult = false;
     await run('batchReloginHistory()');
     assert.equal(run('reloginCalls.length'), 0, 'cancelled relogin must not start a login');
-    assert.equal(el('actionConfirmTitle').textContent, '批量复活账号');
+    assert.equal(el('actionConfirmTitle').textContent, '批量重登 AUTH');
     assert.match(confirmations.at(-1), /仅保存到 AUTH/);
     confirmResult = true;
     await run('batchReloginHistory()');
@@ -1645,6 +1646,12 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
         if (url === '/api/login/email-code') {
             assert.deepEqual(JSON.parse(options.body), { challenge_id: 'fixture-history-code', code: '012345' });
             return Promise.resolve({ ok: true, status: 204 });
+        }
+        if (url === '/api/history/status?account_ids=9001&verify_binding=1') {
+            return Promise.resolve(response({success:true, versions:{9001:13},
+                imports:[{account_id:9001, ...originalBinding, state:'imported', create_acknowledged:true}],
+                sub2_statuses:{9001:{sub2_account_id:82, imported:true, exists:true, association_status:'imported',
+                    status:'active', schedulable:true, effective_schedulable:true, scheduling_verified:true, checked_at:new Date().toISOString()}}}));
         }
         if (url !== '/api/history/login') return normalFetchBeforeRelogin(url, options);
         requests.push({ url, options });
@@ -2532,6 +2539,129 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     await run('loadHistory()');
     assert.deepEqual(attentionIDs(), ['9505', '9509', '9510', '9511', '9512'], 'current local manual failures and persisted missing bindings remain actionable');
     console.log('Attention checks passed: 44 waiting accounts, stale/versioned checks, superseded/passed tasks, temporary limits, expired token, source failures and current manual safeguards.');
+
+    // Attention selections cover the filter, independent of destructive table actions.
+    const beforeAttention = context.fetch;
+    rows = Array.from({length:105}, (_, i) => ({id:11000+i, email:'review'+i+'@example.test', status:'failed',
+        credential_version:22, requires_action:true, retryable:false, last_error_code:i ? 'email_verification_required' : 'network_error'}));
+    imports = rows.map(row => ({account_id:row.id, sub2_account_id:row.id+1, state:'imported', operation_id:'original', create_acknowledged:true}));
+    checks = {}; deliveries = {}; recoveries = {}; rechecks = {}; repairs = {};
+    sub2Statuses = Object.fromEntries(rows.map(row => [row.id, {sub2_account_id:row.id+1, status:'error', schedulable:false}]));
+    await run('loadHistory()');
+    await change('attentionFilter','verification');
+    await change('attentionAll',true);
+    assert.equal(el('attentionSelection').textContent, '已选 104 / 104');
+    await el('historyAttentionList').emit('change', {dataset:{attentionSelect:'11001'}, checked:false});
+    assert.equal(el('attentionAll').indeterminate,true);
+    assert.equal(el('attentionSelection').textContent, '已选 103 / 104');
+    assert.equal(selected().length,0);
+    await change('attentionFilter','all');
+    assert.equal(el('attentionSelection').textContent, '已选 0 / 105');
+    await change('attentionAll',true);
+    const reads = [];
+    context.fetch = async (url, options) => {
+        if (url === '/api/sub2/import-settings') return beforeAttention(url, options);
+        reads.push(url);
+        const query = new URL(url,'http://fixture.test').searchParams;
+        assert.equal(query.get('verify_binding'),'1');
+        assert.equal(options.method,undefined);
+        const ids = query.get('account_ids').split(',').map(Number);
+        const bindings = imports.filter(b => ids.includes(b.account_id)).map(b => b.account_id === 11002 ? {...b, operation_id:'changed'} : b);
+        return response({success:true, imports:bindings, versions:Object.fromEntries(ids.map(id=>[id,id === 11003 ? 23 : 22])),
+            sub2_statuses:Object.fromEntries(ids.map(id=>[id,{sub2_account_id:id+1, association_status:'imported',
+                imported:true, exists:true, status:'active', schedulable:true, effective_schedulable:id !== 11001,
+                scheduling_verified:id !== 11004, stale:id === 11005, checked_at:new Date().toISOString()}]))});
+    };
+    await click('attentionVerify');
+    assert.deepEqual(reads.map(url=>new URL(url,'http://fixture.test').searchParams.get('account_ids').split(',').length), [100,5]);
+    assert.match(el('attentionReport').textContent,/可调度 100 · 不可调度 1 · 待核对 4/);
+    assert.doesNotMatch(el('attentionReport').textContent,/恢复成功/);
+    context.fetch = beforeAttention;
+    await change('attentionFilter','verification');
+    await change('attentionAll',true);
+    await click('attentionReview');
+    assert.match(el('attentionReport').textContent,/当前无法批量重试/);
+    assert.equal(selected().length,0);
+    run("historyImports.get('11001').operation_id='replacement'; renderHistory()");
+    assert.equal(run("attentionSelected.has('11001')"),false);
+    await click('attentionClear');
+    await change('attentionFilter','all');
+    await change('historyStatusFilter','all');
+    console.log('Attention batch checks passed: 105 rows, filters, selection isolation, fresh status, stale and changed bindings.');
+
+    // One batch reuses login, freezes original bindings, and waits for verification.
+    context.batchOriginals = run('({performHistoryRelogin, waitForImportCompletion, verifyOriginalBindings, loadHistory})');
+    run(`historyAccounts = Array.from({length:6}, (_, i) => normalizeHistoryAccount({
+        id:12000+i, email:'batch'+i+'@example.test', status:'failed', sub2_policy:'eligible',
+        credential_version:30, requires_action:true, retryable:false, last_error_code:'email_verification_required'},
+        normalizeSub2Status({sub2_account_id:13000+i, status:'error', schedulable:false,egress_revision:7,primary_route_id:55})));
+        historyImports = new Map(historyAccounts.map(a => [a.id, {state:'imported', create_acknowledged:true,
+            operation_id:'batch-original', sub2_account_id:Number(a.id)+1000}]));
+        historyChecks.clear(); historyDeliveries.clear(); historyRecoveries.clear(); historyRepairs.clear(); historyRechecks.clear();
+        historyLoadError=''; historyDeferred=false; attentionFilter.value='all';
+        historyImports.delete('12005'); renderHistory();`);
+    await change('attentionAll',true);
+    const batchGate = gate(), batchCalls = [];
+    context.batchLogin = async (id, options) => {
+        batchCalls.push(id);
+        assert.equal(options.autoDeliver,true);
+        assert.equal(options.skipEmailVerification,true);
+        assert.equal(options.bindGroupID,7);
+        assert.equal(options.bindEgressRouteID,55);
+        assert.equal(options.expectedEgressRevision,7);
+        assert.equal(options.expectedBinding.operation_id,'batch-original');
+        assert.equal(options.expectedBinding.credential_version,30);
+        assert.equal(options.expectedBinding.sub2_account_id,Number(id)+1000);
+        if(id === '12000') await batchGate.promise;
+        if(id === '12001') return {success:false,error:'邮箱验证码等待超时'};
+        return {success:true,delivery:{id:Number(id),account_id:Number(id),credential_version:31,intent_revision:0,allow_create:id==='12004'}};
+    };
+    context.batchCheck = async targets => targets.map(t => t.id === '12003' ? '待核对' : t.version===30 ? '不可调度' : '可调度');
+    run("performHistoryRelogin=batchLogin; verifyOriginalBindings=batchCheck; loadHistory=async()=>{}; waitForImportCompletion=async targets=>({success:targets[0].account_id===12000?1:0,pending:targets[0].account_id===12002?1:0})");
+    confirmResult=false;
+    await click('attentionReview');
+    assert.equal(batchCalls.length,0);
+    importSettings.egress_routes = [{id:55,name:'Selected IP',public_ip:'192.0.2.55',kind:'proxy',protocol:'http',eligible:true}];
+    importSettings.groups = [{id:7,name:'Selected group'}];
+    importSettings.groups_available = true;
+    confirmResult=null;
+    const restoring=run('batchReloginHistory(true)');
+    await flush();
+    assert.equal(el('retryEgressOptions').hidden,false);
+    assert.match(el('retryEgressRoute').innerHTML,/192.0.2.55/);
+    el('retrySub2Group').value = '7';
+    run('historyAccounts.forEach(a => a.sub2Status.groupIDs=[7])');
+    el('retryEgressRoute').value='55';
+    await click('actionConfirmAccept');
+    confirmResult=true;
+    await flush();
+    assert.deepEqual(batchCalls,['12000'],'next account waits for current login/verification');
+    await run('batchReloginHistory(true)');
+    assert.deepEqual(batchCalls,['12000'],'double clicks do not start another batch');
+    batchGate.release();
+    await restoring;
+    assert.deepEqual(batchCalls,['12000','12001','12002','12004']);
+    assert.match(el('attentionReport').textContent,/恢复成功 1，失败 1，待核对 2，跳过 2/);
+    assert.match(el('attentionReport').textContent,/邮箱验证码等待超时/);
+    assert.equal(run('historyBatchRunning || processing'),false);
+    assert.equal(run("attentionSelected.has('12000')"),false);
+    assert.equal(run("attentionSelected.has('12001')"),true);
+    run("({performHistoryRelogin,waitForImportCompletion,verifyOriginalBindings,loadHistory}=batchOriginals)");
+    const beforeSelectedLoginFetch=context.fetch;
+    context.fetch=async(url,options)=>{
+        if(url==='/api/history/login'){
+            const body=JSON.parse(options.body);
+            assert.equal(body.bind_egress_route_id,55);
+            assert.equal(body.expected_egress_revision,7);
+            assert.equal(body.expected_remote_account_id,13001);
+            return response({message:'fixture stops before OAuth'},409);
+        }
+        return beforeSelectedLoginFetch(url,options);
+    };
+    await run("performHistoryRelogin('12001',{autoDeliver:true,expectedBinding:{operation_id:'batch-original',sub2_account_id:13001,credential_version:30},bindEgressRouteID:55,expectedEgressRevision:7})");
+    context.fetch=beforeSelectedLoginFetch;
+    await click('attentionClear');
+    console.log('Bound batch relogin passed: cancellation, single queue, original binding, manual-code failure, pending receipt, stale binding and no creation.');
 
     // Single-field reveal is isolated from polling and discarded on close/switch/hide.
     rows = [{ id: 9301, email: 'secret-a@example.test', status: 'active' }, { id: 9302, email: 'secret-b@example.test', status: 'active' }];

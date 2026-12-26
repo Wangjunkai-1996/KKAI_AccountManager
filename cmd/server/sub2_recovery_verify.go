@@ -43,6 +43,7 @@ func (e *recoveryOperationError) Error() string {
 		return "账号已在本地退役，操作已停止"
 	}
 	messages := map[string]string{
+		"egress_change_unconfirmed":  "出口变更未确认，已停止登录，请刷新核对 Sub2 当前绑定；变更可能已生效",
 		"inspection_scope_paused":    "巡检恢复范围已暂停或不包含此账号，保留检查点等待范围恢复",
 		"storage_read_deferred":      "本地状态读取暂未完成，已保留本次任务的检查点",
 		"check_queue_storage_failed": "检测任务保存失败，已暂停自动派发，请修复存储后重启服务",
@@ -51,7 +52,7 @@ func (e *recoveryOperationError) Error() string {
 		"initial_groups_unconfirmed": "首次交付的分组尚未确认，已暂停本次更新，请人工核对",
 		"group_conflict":             "Sub2 当前分组与本批目标不一致，请选择保留当前分组或按目标分组修正",
 		"egress_mismatch":            "Sub2 出口配置与本批所选 IP 不一致，请人工核对",
-		"egress_unavailable":         "账号在 Sub2 当前绑定的代理均不可用于登录，请检查代理后重试",
+		"egress_unavailable":         "无法确认或连接 Sub2 绑定的主出口，已停止登录，请在 Sub2 核对",
 		"import_unconfirmed":         "尚未核对到 Sub2 创建结果；可重新核对，避免重复创建",
 		"network_error":              "网络暂不可用，稍后自动重试", "timeout": "请求超时，稍后自动重试",
 		"interrupted": "任务被中断，稍后自动核对", "rate_limited": "请求受到限流，等待后自动重试",

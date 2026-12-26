@@ -588,6 +588,11 @@ type sub2ListResponse struct {
 // current remote account state. A failed lookup is marked stale/unknown so a
 // transient management API failure cannot be mistaken for a deleted account.
 type sub2AccountStatus struct {
+	GroupIDs                []int64               `json:"group_ids,omitempty"`
+	EgressRevision          *int64                `json:"egress_revision,omitempty"`
+	PrimaryRouteID          int64                 `json:"primary_route_id,omitempty"`
+	LegacyProxyID           int64                 `json:"legacy_proxy_id,omitempty"`
+	SchedulingVerified      bool                  `json:"scheduling_verified,omitempty"`
 	VM2Slot                 string                `json:"vm2_slot,omitempty"`
 	VM2State                string                `json:"vm2_state,omitempty"`
 	readyRecheckID          int64                 // Private evidence from a fresh, identity-checked scan only.
@@ -666,10 +671,10 @@ func (s *sub2ImportService) syncAccountStatuses(ctx context.Context) ([]store.Su
 	if err != nil {
 		return nil, nil, err
 	}
-	return s.syncHistoryAccounts(ctx, accounts, nil, true)
+	return s.syncHistoryAccounts(ctx, accounts, nil, true, false)
 }
 
-func (s *sub2ImportService) syncHistoryAccounts(ctx context.Context, accounts []store.Account, ids []int64, includeUsage bool) ([]store.Sub2Import, map[int64]sub2AccountStatus, error) {
+func (s *sub2ImportService) syncHistoryAccounts(ctx context.Context, accounts []store.Account, ids []int64, includeUsage, boundOnly bool) ([]store.Sub2Import, map[int64]sub2AccountStatus, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	allImports, err := s.store.ListSub2ImportStatuses(ctx, ids...)
@@ -713,7 +718,7 @@ func (s *sub2ImportService) syncHistoryAccounts(ctx context.Context, accounts []
 				continue
 			}
 		}
-		needsDiscovery = needsDiscovery || (!bound && account.AllowsSub2() && store.IsSub2PaidPlan(account.PlanType))
+		needsDiscovery = needsDiscovery || (!boundOnly && !bound && account.AllowsSub2() && store.IsSub2PaidPlan(account.PlanType))
 		statuses[account.ID] = sub2AccountStatus{Imported: task.State == "imported", Sub2AccountID: task.Sub2AccountID,
 			CheckedAt: checkedAt, Unknown: true, Stale: true, Error: "Sub2 状态查询未完成"}
 	}
@@ -737,6 +742,10 @@ func (s *sub2ImportService) syncHistoryAccounts(ctx context.Context, accounts []
 				mu.Unlock()
 				var snapshot sub2AccountStatus
 				mu.Lock()
+				if boundOnly && (!bound || task.State != "imported" || !task.CreateAcknowledged || task.Sub2AccountID <= 0 || account.IsTerminalUnavailable()) {
+					mu.Unlock()
+					continue
+				}
 				if statuses[account.ID].AssociationStatus == store.Sub2CleanupQuarantined {
 					mu.Unlock()
 					continue
@@ -1129,6 +1138,10 @@ func (s *sub2ImportService) readSub2AccountStatus(ctx context.Context, id int64,
 	}
 	status.Exists = true
 	if len(accounts) > 0 {
+		status.PrimaryRouteID, status.LegacyProxyID = boundEgressIDs(detail)
+		status.EgressRevision = egressRevision(detail)
+		status.GroupIDs, _ = sub2GroupIDs(detail)
+		status.SchedulingVerified = !sub2StatusCacheEnabled(ctx) && verifySub2Scheduling(detail, true) == nil
 		status.Name, _ = detail["name"].(string)
 	}
 	status.Status, _ = detail["status"].(string)
@@ -1140,7 +1153,7 @@ func (s *sub2ImportService) readSub2AccountStatus(ctx context.Context, id int64,
 	status.TempUnschedulableReason, _ = detail["temp_unschedulable_reason"].(string)
 	status.ExpiresAt = detail["expires_at"]
 	status.Quota = sub2QuotaSnapshot(detail)
-	if expected != nil && len(accounts) == 1 && !sub2StatusCacheEnabled(ctx) && verifySub2Scheduling(detail, true) == nil {
+	if expected != nil && len(accounts) == 1 && status.SchedulingVerified {
 		extra, _ := detail["extra"].(map[string]any)
 		marker, _ := extra["kkai_auth_recovery"].(map[string]any)
 		status.readyRecheckID, _ = sub2AccountID(marker["task_id"])

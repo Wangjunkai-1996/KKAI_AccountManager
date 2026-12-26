@@ -91,55 +91,51 @@ func TestBoundAccountLoginProxyUsesCurrentPrimaryAndFreshCredentials(t *testing.
 	check := func(_ context.Context, _ string) (login.ProxyCheckResult, error) {
 		return login.ProxyCheckResult{Reachable: true}, nil
 	}
-	proxy, err := f.service.boundAccountLoginProxy(ctx, f.account, f.binding, "http://old-login.example:8080", check)
+	proxy, err := f.service.boundAccountLoginProxy(ctx, f.account, f.binding, check)
 	if err != nil || proxy != "http://proxy20.example:8080" {
 		t.Fatalf("did not use the current Sub2 primary: proxy=%q err=%v", proxy, err)
 	}
 	// Sub2 can change the primary and rotate its credentials between logins.
 	f.detail["egress_pool"].(map[string]any)["primary_route_id"] = 30
 	f.proxies["300"]["username"], f.proxies["300"]["password"] = "current-user", "fresh-secret"
-	proxy, err = f.service.boundAccountLoginProxy(ctx, f.account, f.binding, proxy, check)
+	proxy, err = f.service.boundAccountLoginProxy(ctx, f.account, f.binding, check)
 	if err != nil || proxy != "http://current-user:fresh-secret@proxy30.example:8080" {
 		t.Fatal("relogin reused the old exit or stale proxy credentials")
 	}
 	f.proxies["300"]["password"] = "rotated-secret"
-	proxy, err = f.service.boundAccountLoginProxy(ctx, f.account, f.binding, proxy, check)
+	proxy, err = f.service.boundAccountLoginProxy(ctx, f.account, f.binding, check)
 	if err != nil || proxy != "http://current-user:rotated-secret@proxy30.example:8080" {
 		t.Fatal("proxy credentials were not fetched again before relogin")
 	}
 }
 
-func TestBoundAccountLoginProxyPrefersCurrentPool(t *testing.T) {
-	for _, tc := range []struct {
-		name               string
-		unavailablePrimary bool
-		wantChecks         []string
-		wantProxy          string
-	}{
-		{name: "failed primary then first configured backup", wantChecks: []string{"http://proxy20.example:8080", "http://proxy10.example:8080"}, wantProxy: "http://proxy10.example:8080"},
-		{name: "skip unavailable and failed backups", unavailablePrimary: true, wantChecks: []string{"http://proxy10.example:8080", "http://proxy30.example:8080", "http://proxy40.example:8080"}, wantProxy: "http://proxy40.example:8080"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestBoundAccountLoginProxyNeverSubstitutesAnExit(t *testing.T) {
+	for _, mode := range []string{"unreachable", "inactive", "direct", "canceled", "missing primary"} {
+		t.Run(mode, func(t *testing.T) {
 			f := newRecoveryEgressFixture(t)
-			if tc.unavailablePrimary {
-				f.routes[1]["state"], f.routes[1]["eligible"] = "inactive", false
+			switch mode {
+			case "inactive":
+				f.routes[1]["eligible"] = false
+			case "direct":
+				f.routes[1]["kind"], f.routes[1]["proxy_id"] = "direct", nil
+			case "missing primary":
+				f.detail["egress_pool"].(map[string]any)["primary_route_id"] = 99
 			}
-			var checked []string
-			check := func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
-				checked = append(checked, proxy)
-				if proxy == "http://proxy30.example:8080" {
-					return login.ProxyCheckResult{}, errors.New("connection refused")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			checks := 0
+			proxy, err := f.service.boundAccountLoginProxy(ctx, f.account, f.binding, func(_ context.Context, proxy string) (login.ProxyCheckResult, error) {
+				checks++
+				if proxy != "http://proxy20.example:8080" {
+					t.Fatal("substitute exit probed")
 				}
-				return login.ProxyCheckResult{Reachable: proxy == tc.wantProxy}, nil
-			}
-			proxy, err := f.service.boundAccountLoginProxy(context.Background(), f.account, f.binding, "http://old-login.example:8080", check)
-			if err != nil || proxy != tc.wantProxy || !reflect.DeepEqual(checked, tc.wantChecks) {
-				t.Fatalf("unexpected recovery exit: proxy=%q checks=%v err=%v", proxy, checked, err)
-			}
-			for _, request := range f.requests {
-				if request == "GET /admin/proxies/990" || tc.unavailablePrimary && request == "GET /admin/proxies/200" {
-					t.Fatalf("selected an unbound or unavailable exit: %v", f.requests)
+				if mode == "canceled" {
+					cancel()
 				}
+				return login.ProxyCheckResult{Reachable: mode == "canceled"}, nil
+			})
+			if err == nil || proxy != "" || checks > 1 || (mode == "unreachable" || mode == "canceled") != (checks == 1) {
+				t.Fatalf("expected fail closed: checks=%d err=%v", checks, err)
 			}
 		})
 	}
@@ -220,7 +216,7 @@ func TestBoundAccountLoginProxyAllUnavailableRequiresAction(t *testing.T) {
 				checks++
 				return login.ProxyCheckResult{Reachable: false, HTTPStatus: http.StatusProxyAuthRequired}, nil
 			}
-			proxy, err := f.service.boundAccountLoginProxy(context.Background(), f.account, f.binding, "http://old-login.example:8080", check)
+			proxy, err := f.service.boundAccountLoginProxy(context.Background(), f.account, f.binding, check)
 			var failure *recoveryOperationError
 			if proxy != "" || !errors.As(err, &failure) || failure.Code != "egress_unavailable" || !failure.RequiresAction {
 				t.Fatalf("unavailable exits did not stop login: proxy=%q err=%v", proxy, err)
@@ -259,7 +255,7 @@ func TestBoundAccountLoginProxyTransientFailuresPersistRetry(t *testing.T) {
 					return base.RoundTrip(r)
 				})
 				checks := 0
-				proxy, err := f.service.boundAccountLoginProxy(context.Background(), f.account, f.binding, "http://unbound.example:8080", func(context.Context, string) (login.ProxyCheckResult, error) {
+				proxy, err := f.service.boundAccountLoginProxy(context.Background(), f.account, f.binding, func(context.Context, string) (login.ProxyCheckResult, error) {
 					checks++
 					return login.ProxyCheckResult{Reachable: true}, nil
 				})
@@ -295,7 +291,7 @@ func TestBoundAccountLoginProxyLegacyAndAbsentEgress(t *testing.T) {
 		wantProxy  string
 		wantError  bool
 	}{
-		{name: "old DTO preserves saved proxy", wantProxy: "http://saved.example:8080"},
+		{name: "no binding evidence", wantError: true},
 		{name: "legacy proxy ID resolves current route", proxyID: 300, withFields: true, wantProxy: "http://proxy30.example:8080"},
 		{name: "explicit direct cannot use AUTH server IP", withFields: true, wantError: true},
 	} {
@@ -309,11 +305,11 @@ func TestBoundAccountLoginProxyLegacyAndAbsentEgress(t *testing.T) {
 			check := func(_ context.Context, _ string) (login.ProxyCheckResult, error) {
 				return login.ProxyCheckResult{Reachable: true}, nil
 			}
-			proxy, err := f.service.boundAccountLoginProxy(context.Background(), f.account, f.binding, "http://saved.example:8080", check)
+			proxy, err := f.service.boundAccountLoginProxy(context.Background(), f.account, f.binding, check)
 			if tc.wantError {
 				var failure *recoveryOperationError
 				if proxy != "" || !errors.As(err, &failure) || failure.Code != "egress_unavailable" || !failure.RequiresAction {
-					t.Fatalf("explicit direct should stop login: proxy=%q err=%v", proxy, err)
+					t.Fatalf("missing exit should stop login: proxy=%q err=%v", proxy, err)
 				}
 			} else if err != nil || proxy != tc.wantProxy {
 				t.Fatalf("legacy compatibility failed: proxy=%q err=%v", proxy, err)
@@ -328,9 +324,7 @@ func TestRecoveryLoginUsesCurrentSub2EgressAndKeepsRemoteEgressUnchanged(t *test
 		wantProxy string
 	}{
 		{name: "current primary", wantProxy: "http://primary.example:8080"},
-		{name: "reachable backup", wantProxy: "http://backup.example:8080"},
-		{name: "IPv4 fallback", wantProxy: "direct"},
-		{name: "all exits unreachable"},
+		{name: "primary unreachable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRecoveryFixture(t, true)
@@ -402,7 +396,7 @@ func TestRecoveryLoginUsesCurrentSub2EgressAndKeepsRemoteEgressUnchanged(t *test
 				t.Fatal(err)
 			}
 			if tc.wantProxy == "" {
-				if f.loginCalls != 0 || f.applyCalls != 0 || state.ErrorCode != "network_error" || state.RequiresAction || state.NextRetryAt == nil || state.RetryAction != "relogin" || credentials.Proxy != savedProxy {
+				if f.loginCalls != 0 || f.applyCalls != 0 || state.ErrorCode != "egress_unavailable" || !state.RequiresAction || state.NextRetryAt != nil || len(checked) != 1 || credentials.Proxy != savedProxy {
 					t.Fatalf("unavailable egress did not stop before login: state=%+v login=%d apply=%d", state, f.loginCalls, f.applyCalls)
 				}
 				return
@@ -411,44 +405,8 @@ func TestRecoveryLoginUsesCurrentSub2EgressAndKeepsRemoteEgressUnchanged(t *test
 				t.Fatalf("recovery failed to persist selected exit: state=%+v login=%d apply=%d writes=%d", state, f.loginCalls, f.applyCalls, writes)
 			}
 			wantChecks := []string{"http://primary.example:8080"}
-			if tc.wantProxy != wantChecks[0] {
-				wantChecks = append(wantChecks, "http://backup.example:8080")
-			}
-			if tc.wantProxy == "direct" {
-				wantChecks = append(wantChecks, "direct")
-			}
 			if !reflect.DeepEqual(checked, wantChecks) {
 				t.Fatalf("unexpected recovery exit order: %v", checked)
-			}
-		})
-	}
-}
-
-func TestBoundAccountLoginProxyDirectFallbackCancellationAndFailure(t *testing.T) {
-	for _, mode := range []string{"unreachable", "canceled", "fallback canceled"} {
-		t.Run(mode, func(t *testing.T) {
-			f := newRecoveryEgressFixture(t)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			directChecks := 0
-			proxy, err := f.service.boundAccountLoginProxy(ctx, f.account, f.binding, "", func(checkCtx context.Context, proxy string) (login.ProxyCheckResult, error) {
-				if proxy == "direct" {
-					directChecks++
-					if _, ok := checkCtx.Deadline(); !ok {
-						t.Fatal("fallback probe is unbounded")
-					}
-					if mode == "fallback canceled" {
-						cancel()
-						return login.ProxyCheckResult{Reachable: true}, nil
-					}
-				}
-				if mode == "canceled" {
-					cancel()
-				}
-				return login.ProxyCheckResult{}, nil
-			})
-			if err == nil || proxy != "" || mode == "canceled" && directChecks != 0 || mode != "canceled" && directChecks != 1 {
-				t.Fatalf("unsafe fallback: proxy=%q err=%v directChecks=%d", proxy, err, directChecks)
 			}
 		})
 	}

@@ -50,7 +50,7 @@ func (s *sub2ImportService) localHistoryStatuses(ctx context.Context, accounts [
 		}
 		status := entry.status
 		if now.Sub(status.CheckedAt) >= time.Minute {
-			status.Stale = true
+			status.Stale, status.SchedulingVerified = true, false
 		}
 		statuses[a.ID] = status
 	}
@@ -84,7 +84,13 @@ func (s *sub2ImportService) handleHistoryStatuses(w http.ResponseWriter, r *http
 		return
 	}
 	visible := r.URL.Query().Get("background") != "1"
-	imports, statuses, err := s.syncHistoryAccounts(withSub2StatusCache(r.Context()), accounts, ids, visible)
+	ctx := withSub2StatusCache(r.Context())
+	verify := r.URL.Query().Get("verify_binding") == "1"
+	if verify {
+		ctx = withSub2StatusFresh(r.Context())
+		visible = false
+	}
+	imports, statuses, err := s.syncHistoryAccounts(ctx, accounts, ids, visible, verify)
 	if err != nil {
 		respondJSONStatus(w, http.StatusServiceUnavailable, LoginResponse{Message: "读取 Sub2 状态失败"})
 		return
@@ -93,6 +99,32 @@ func (s *sub2ImportService) handleHistoryStatuses(w http.ResponseWriter, r *http
 	for _, b := range imports {
 		bindings[b.AccountID] = b
 	}
+	// Never attest to a binding or credential that changed while Sub2 was being read.
+	if verify {
+		latest, accountErr := s.store.ListAccounts(ctx, ids...)
+		current, bindingErr := s.store.ListSub2ImportStatuses(ctx, ids...)
+		if accountErr != nil || bindingErr != nil {
+			respondJSONStatus(w, http.StatusServiceUnavailable, LoginResponse{Message: "原绑定复核失败"})
+			return
+		}
+		confirmed := make(map[int64]bool, len(current))
+		for _, b := range current {
+			if b.DestinationKey == s.destinationKey && b.CreateAcknowledged && sameCleanupBinding(b, bindings[b.AccountID]) {
+				confirmed[b.AccountID] = true
+			}
+		}
+		versions := make(map[int64]int64, len(latest))
+		for _, a := range latest {
+			if confirmed[a.ID] && !a.IsTerminalUnavailable() {
+				versions[a.ID] = a.CredentialVersion
+			}
+		}
+		for _, a := range accounts {
+			if v, ok := versions[a.ID]; !ok || a.CredentialVersion != v {
+				delete(statuses, a.ID)
+			}
+		}
+	}
 	versions := make(map[int64]int64, len(accounts))
 	s.statusMu.Lock()
 	if s.historyCache == nil {
@@ -100,10 +132,16 @@ func (s *sub2ImportService) handleHistoryStatuses(w http.ResponseWriter, r *http
 	}
 	for _, a := range accounts {
 		versions[a.ID] = a.CredentialVersion
-		b, status := bindings[a.ID], statuses[a.ID]
+		status, ok := statuses[a.ID]
+		if !ok {
+			continue
+		}
+		b := bindings[a.ID]
 		prior, found := s.historyCache[a.ID]
 		if found && prior.status.CheckedAt.After(status.CheckedAt) {
-			if prior.matches(a, b) {
+			if verify {
+				delete(statuses, a.ID)
+			} else if prior.matches(a, b) {
 				statuses[a.ID] = prior.status
 			}
 			continue
@@ -115,6 +153,7 @@ func (s *sub2ImportService) handleHistoryStatuses(w http.ResponseWriter, r *http
 				message := status.Error
 				status = prior.status
 				status.Stale, status.Unknown, status.Error = true, true, message
+				status.SchedulingVerified = false
 				status.UsageStale = true
 			} else if status.Exists && (!visible || status.UsageUnknown) && prior.status.Quota != nil {
 				status.Quota = prior.status.Quota

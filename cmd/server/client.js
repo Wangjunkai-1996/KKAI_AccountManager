@@ -155,6 +155,18 @@ let inspectionRequest = 0;
 const historyAttention = document.getElementById('historyAttention');
 const historyAttentionSummary = document.getElementById('historyAttentionSummary');
 const historyAttentionList = document.getElementById('historyAttentionList');
+const attentionFilter = document.getElementById('attentionFilter');
+const attentionAll = document.getElementById('attentionAll');
+const attentionSelection = document.getElementById('attentionSelection');
+const attentionClear = document.getElementById('attentionClear');
+const attentionReview = document.getElementById('attentionReview');
+const attentionVerify = document.getElementById('attentionVerify');
+const attentionReport = document.getElementById('attentionReport');
+const attentionSelected = new Map();
+const attentionResults = new Map();
+let attentionRows = new Map();
+let attentionChecking = false;
+let attentionCatalogStale = false;
 const historySearchInput = document.getElementById('historySearchInput');
 const historyStatusFilter = document.getElementById('historyStatusFilter');
 const historyPlanFilter = document.getElementById('historyPlanFilter');
@@ -194,9 +206,26 @@ const actionConfirmCancel = document.getElementById('actionConfirmCancel');
 const actionConfirmAccept = document.getElementById('actionConfirmAccept');
 let pendingConfirmation = null;
 
-function confirmAction({ title, message, confirmLabel = '继续', danger = false }) {
+function confirmAction({ title, message, confirmLabel = '继续', danger = false, egressChoices = false }) {
     // One visible decision owns the dialog; a duplicate caller must not act on it.
     if (pendingConfirmation) return Promise.resolve(false);
+    document.getElementById('retryEgressOptions').hidden = !egressChoices;
+    const routeSelect = document.getElementById('retryEgressRoute');
+    if (egressChoices) {
+        const routes = deliverySettings?.egress_available === false ? [] : deliverySettings?.egress_routes || [];
+        routeSelect.innerHTML = '<option value="0">保留各账号当前绑定 IP</option>' + routes.filter(route => route.kind === 'proxy' && selectableDeliveryEgress(route))
+            .map(route => `<option value="${Number(route.id)}">${escapeHTML(route.name || '出口 #' + route.id)}${route.public_ip ? ' · ' + escapeHTML(route.public_ip) : ''}</option>`).join('');
+        routeSelect.value = '0';
+        const groupSelect = document.getElementById('retrySub2Group');
+        const groups = deliverySettings?.groups_available === false ? [] : deliverySettings?.groups || [];
+        groupSelect.innerHTML = '<option value="0">保留各账号当前分组</option>' + groups
+            .map(group => `<option value="${Number(group.id)}">${escapeHTML(group.name || '分组 #' + group.id)}</option>`).join('');
+        groupSelect.value = '0';
+        groupSelect.disabled = deliverySettings?.groups_available === false;
+        document.getElementById('retrySub2GroupHint').textContent = groupSelect.disabled
+            ? '分组目录读取失败，本次只能保留原分组。需要改组请取消后重试。'
+            : '选择后，本批成功登录的账号会在凭据探测通过后改为此分组，替换原分组。跳过验证码或登录失败的账号保留原分组。';
+    }
     actionConfirmTitle.textContent = title;
     actionConfirmMessage.textContent = message;
     actionConfirmAccept.textContent = confirmLabel;
@@ -233,10 +262,11 @@ actionConfirmDialog.addEventListener('close', () => {
 actionConfirmDialog.addEventListener('keydown', event => {
     if (event.key !== 'Tab') return;
     const active = document.activeElement;
+    const first = document.getElementById('retryEgressOptions').hidden ? actionConfirmCancel : document.getElementById('retryEgressRoute');
     if (!actionConfirmDialog.contains(active) || active === actionConfirmDialog ||
-        (event.shiftKey ? active === actionConfirmCancel : active === actionConfirmAccept)) {
+        (event.shiftKey ? active === first : active === actionConfirmAccept)) {
         event.preventDefault();
-        (event.shiftKey ? actionConfirmAccept : actionConfirmCancel).focus();
+        (event.shiftKey ? actionConfirmAccept : first).focus();
     }
 });
 
@@ -738,6 +768,37 @@ autoDeliverToggle?.addEventListener('change', () => {
     try { window.localStorage?.setItem(autoDeliveryPreferenceKey, String(autoDeliveryPreference)); } catch (_) { /* Keep the current-page choice. */ }
     renderAutoDeliverySetting();
 });
+function updateAttentionSelection() {
+    attentionReport.hidden = true;
+    attentionResults.clear();
+    if (historyStatusFilter.value === 'attention_selected') {
+        if (!attentionSelected.size) historyStatusFilter.value = 'attention';
+        historyPage = 1;
+        renderHistory();
+    } else renderHistoryAttention();
+}
+attentionFilter.addEventListener('change', clearAttentionSelection);
+attentionClear.addEventListener('click', clearAttentionSelection);
+function clearAttentionSelection() {
+    attentionSelected.clear();
+    historyAttentionList.scrollTop = 0;
+    updateAttentionSelection();
+}
+attentionAll.addEventListener('change', () => {
+    if (attentionChecking || historyActionsLocked()) return;
+    attentionSelected.clear();
+    if (attentionAll.checked) for (const [id, key] of attentionRows) attentionSelected.set(id, key);
+    updateAttentionSelection();
+});
+historyAttentionList.addEventListener('change', event => {
+    const id = event.target.dataset.attentionSelect;
+    if (!attentionRows.has(id) || attentionChecking || historyActionsLocked()) return;
+    if (event.target.checked) attentionSelected.set(id, attentionRows.get(id));
+    else attentionSelected.delete(id);
+    updateAttentionSelection();
+});
+attentionVerify.addEventListener('click', verifyAttentionSelection);
+attentionReview.addEventListener('click', () => batchReloginHistory(true));
 historyAttentionList?.addEventListener('click', event => {
     const groupAction = event.target.closest('[data-attention-group-action]');
     if (groupAction && !groupAction.disabled) {
@@ -1303,6 +1364,7 @@ async function readHistoryStatuses(rows, visible) {
             continue;
         }
         if (binding) historyImports.set(id, binding);
+        if (historyTimeValue(row.sub2Status.checkedAt) > historyTimeValue(status.checked_at)) continue;
         row.sub2Status = normalizeSub2Status(status);
         sync.failed = row.sub2Status.stale || (visible && row.sub2Status.usageUnknown);
     }
@@ -1685,6 +1747,8 @@ async function loadDeliverySettings(initializeBatch = true) {
             const payload = await response.json().catch(() => ({}));
             if (!response.ok || !payload.defaults) throw new Error(payload.message || `交付参数读取失败（HTTP ${response.status}）`);
             deliverySettings = payload;
+            attentionCatalogStale = false;
+            if (historyAttention.open) renderHistoryAttention();
             if (initializeBatch && !deliveryBatchOptions) {
                 deliveryBatchOptions = copyDeliveryOptions(payload.defaults);
             }
@@ -1984,6 +2048,10 @@ function normalizeSub2Status(value) {
         configured: source.configured !== false,
         imported: source.imported !== false,
         exists: source.exists !== false,
+        egressRevision: source.egress_revision,
+        primaryRouteID: source.primary_route_id,
+        legacyProxyID: source.legacy_proxy_id,
+        groupIDs: Array.isArray(source.group_ids) ? source.group_ids : [],
         vm2Slot: String(source.vm2_slot || ''),
         vm2State: String(source.vm2_state || ''),
         sub2AccountID: String(source.sub2_account_id ?? source.sub2AccountId ?? source.id ?? ''),
@@ -2943,20 +3011,150 @@ function historyAttentionReasons(account) {
     return [...new Set(reasons)];
 }
 
+function attentionKind(account) {
+    const tasks = Object.values(historyAccountTasks(account)).filter(historyTaskNeedsAction);
+    const codes = [account.lastErrorCode, account.manualReason, ...tasks.map(task => task.error_code || task.manual_reason)];
+    if (codes.some(code => /^(email_|phone_|totp_|verification_code_)/.test(code))) return 'verification';
+    if (codes.some(code => /^(egress_|network_|proxy_|timeout$)/.test(code))) return 'network';
+    if (historyCheckAction(account)?.allowsBoundRelogin || codes.some(code => ['login_required', 'credential_revoked', 'unauthorized'].includes(code)) ||
+        /token revoked|invalidated oauth token/i.test(account.sub2Status.errorMessage)) return 'authorization';
+    return 'other';
+}
+
+function attentionExit(account) {
+    const state = account.sub2Status;
+    const binding = historyImports.get(account.id);
+    if (binding?.state !== 'imported' || !binding.sub2_account_id) return '原绑定待核对';
+    const label = 'Sub2 #' + binding.sub2_account_id;
+    if (historyLoadError || historyPoolState(account).kind !== 'present' || String(binding.sub2_account_id) !== state.sub2AccountID) return label + ' · 出口待核对';
+    const routes = attentionCatalogStale ? [] : deliverySettings?.egress_routes || [];
+    const matches = routes.filter(item => state.primaryRouteID ? item.id === state.primaryRouteID :
+        state.legacyProxyID && item.proxy_id === state.legacyProxyID);
+    const route = matches.length === 1 ? matches[0] : null;
+    const exit = route?.public_ip ? '绑定 IP ' + route.public_ip : state.primaryRouteID ? '主出口 #' + state.primaryRouteID : '出口待核对';
+    return [label, exit, route && (route.kind !== 'proxy' || !selectableDeliveryEgress(route)) ? '请在 Sub2 核对出口' : ''].filter(Boolean).join(' · ');
+}
+
+function attentionKey(account) {
+    const binding = historyImports.get(account.id);
+    return JSON.stringify([account.credentialVersion, binding?.state, binding?.operation_id, binding?.sub2_account_id]);
+}
+
 function renderHistoryAttention() {
     if (!historyAttention) return;
-    const notices = historyAccounts.map(account => {
+    const notices = [];
+    let count = 0;
+    for (const account of historyAccounts) {
         const reasons = historyAttentionReasons(account);
-        const groupTask = groupConflictTaskForAccount(account);
-        return { account, reasons, groupTask, stopped: automationStopped(account) };
-    }).filter(item => item.reasons.length);
-    const focusedID = document.activeElement?.dataset?.attentionAccount;
-    const focusedEditID = document.activeElement?.dataset?.attentionEdit;
-    historyAttention.hidden = notices.length === 0;
-    historyAttentionSummary.textContent = historyLoadError ? `上次待处理记录 ${notices.length} 个账号（待刷新确认）` : `需要处理 ${notices.length} 个账号`;
-    historyAttentionList.innerHTML = notices.map(({ account, reasons, groupTask, stopped }) => `<li><div><strong>${escapeHTML(historyAccountName(account))}</strong><p>${reasons.map(escapeHTML).join('；')}</p></div><div class="history-attention-actions">${stopped ? '' : `<button class="btn-secondary" type="button" data-attention-edit="${escapeHTML(account.id)}" ${historyActionsLocked() ? 'disabled' : ''}>更新资料</button>`}<button class="btn-secondary" type="button" data-attention-account="${escapeHTML(account.id)}">查看账号</button></div>${stopped ? '' : renderGroupConflictActions(account, groupTask)}</li>`).join('');
-    if (focusedEditID) historyAttentionList.querySelector(`[data-attention-edit="${CSS.escape(focusedEditID)}"]`)?.focus({ preventScroll: true });
-    if (focusedID) historyAttentionList.querySelector(`[data-attention-account="${CSS.escape(focusedID)}"]`)?.focus({ preventScroll: true });
+        if (!reasons.length) continue;
+        count++;
+        const kind = attentionKind(account);
+        if (!attentionFilter.value || attentionFilter.value === 'all' || attentionFilter.value === kind) notices.push({account, reasons, kind});
+    }
+    attentionRows = new Map(notices.map(({account}) => [account.id, attentionKey(account)]));
+    for (const [id, key] of attentionSelected) {
+        if (attentionRows.get(id) !== key) attentionSelected.delete(id);
+    }
+    const locked = historyActionsLocked() || attentionChecking;
+    const total = attentionSelected.size;
+    attentionFilter.disabled = locked;
+    attentionAll.disabled = locked || !notices.length;
+    attentionAll.checked = total > 0 && total === notices.length;
+    attentionAll.indeterminate = total > 0 && !attentionAll.checked;
+    attentionSelection.textContent = `已选 ${total} / ${notices.length}`;
+    attentionClear.disabled = attentionReview.disabled = locked || !total;
+    attentionVerify.disabled = locked || !total || !historySub2Configured || !historyImportsAvailable;
+    document.getElementById('attentionSelectedOption').hidden = !total && historyStatusFilter.value !== 'attention_selected';
+    const focused = document.activeElement?.dataset;
+    const opened = new Set(Array.from(historyAttentionList.querySelectorAll('details[open]'), el => el.dataset.attentionDetails));
+    historyAttention.hidden = count === 0 && !attentionChecking;
+    historyAttentionSummary.textContent = historyLoadError ? `上次待处理记录 ${count} 个账号（待刷新确认）` : `需要处理 ${count} 个账号`;
+    historyAttentionList.innerHTML = notices.map(({account, reasons, kind}) => {
+        const id = escapeHTML(account.id), name = escapeHTML(historyAccountName(account));
+        const stopped = automationStopped(account);
+        const title = kind === 'verification' && reasons.some(reason => reason.includes('邮箱')) ? '需要邮箱验证'
+            : {verification: '待验证', authorization: '需重新授权', network: '网络与出口'}[kind] || '待核对';
+        const result = attentionResults.get(account.id);
+        const label = !historyLoadError && result?.key === attentionRows.get(account.id) && result.checkedAt === account.sub2Status.checkedAt ? ' · ' + result.label : '';
+        return `<li>
+            <label><input type="checkbox" data-attention-select="${id}" aria-label="选择 ${name}" ${attentionSelected.has(account.id) ? 'checked' : ''} ${locked ? 'disabled' : ''}></label>
+            <div><strong>${name}</strong>
+                <details data-attention-details="${id}" ${opened.has(account.id) ? 'open' : ''}>
+                    <summary data-attention-reason="${id}"><strong>${title}</strong> · ${escapeHTML(attentionExit(account) + label)}</summary>
+                    <p>${reasons.map(escapeHTML).join('；')}</p>
+                </details>
+            </div>
+            <div class="history-attention-actions">${stopped ? '' : `<button class="btn-secondary" type="button" data-attention-edit="${id}" ${locked ? 'disabled' : ''}>更新资料</button>`}<button class="btn-secondary" type="button" data-attention-account="${id}">查看账号</button></div>
+            ${stopped ? '' : renderGroupConflictActions(account, groupConflictTaskForAccount(account))}
+        </li>`;
+    }).join('') || '<li>当前分类没有待处理账号</li>';
+    for (const key of ['Select', 'Reason', 'Edit', 'Account']) {
+        const id = focused?.['attention' + key];
+        if (id) historyAttentionList.querySelector(`[data-attention-${key.toLowerCase()}="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+    }
+}
+
+// A completed delivery is only a receipt. Re-read the same remote account and
+// reject changes to its binding or local credential version during the read.
+async function verifyOriginalBindings(targets) {
+    const ids = targets.map(item => item.id).join(',');
+    let data;
+    try {
+        const response = await adminFetch('/api/history/status?account_ids=' + ids + '&verify_binding=1', {
+            headers: { Accept: 'application/json' }, cache: 'no-store', signal: AbortSignal.timeout(12000)
+        });
+        if (response.ok) data = await response.json();
+    } catch (_) { /* Missing evidence must never count as a recovery. */ }
+    const imports = new Map((Array.isArray(data?.imports) ? data.imports : []).map(item => [String(item.account_id), item]));
+    const accountsByID = new Map(historyAccounts.map(row => [row.id, row]));
+    return targets.map(({id, binding, version}) => {
+        const current = accountsByID.get(id);
+        const remote = data?.sub2_statuses?.[id];
+        if (data?.success !== true || historyLoadError || adminSessionExpired || !current || terminalHistoryAccount(current) ||
+            !Number.isSafeInteger(version) || version <= 0 || current.credentialVersion !== version || data.versions?.[id] !== version ||
+            !binding?.operation_id || !Number.isSafeInteger(binding.sub2_account_id) || binding.sub2_account_id <= 0 ||
+            ![historyImports.get(id), imports.get(id)].every(item => item?.state === 'imported' && item.create_acknowledged === true &&
+                item.operation_id === binding.operation_id && item.sub2_account_id === binding.sub2_account_id) ||
+            !historyTimeValue(remote?.checked_at) || remote.sub2_account_id !== binding.sub2_account_id || remote.imported !== true || remote.exists !== true ||
+            remote.stale || remote.unknown || remote.error || !['linked','imported'].includes(remote.association_status)) return '待核对';
+        if (historyTimeValue(current.sub2Status.checkedAt) > historyTimeValue(remote.checked_at)) return '待核对';
+        current.sub2Status = normalizeSub2Status(remote);
+        if (!remote.status || remote.status === 'unknown') return '待核对';
+        if (remote.status !== 'active' || remote.schedulable === false || remote.effective_schedulable === false || remote.error_message) return '不可调度';
+        return remote.scheduling_verified === true && remote.schedulable === true && remote.effective_schedulable === true ? '可调度' : '待核对';
+    });
+}
+
+async function verifyAttentionSelection() {
+    if (attentionChecking || historyActionsLocked() || !attentionSelected.size || !historySub2Configured || !historyImportsAvailable) return;
+    const targets = historyAccounts.filter(row => attentionSelected.has(row.id) && attentionSelected.get(row.id) === attentionKey(row) &&
+        historyImports.get(row.id)?.state === 'imported' && !historyAccountMatches(row, 'working'))
+        .map(row => ({id: row.id, version: row.credentialVersion, binding: historyImports.get(row.id), key: attentionKey(row)}));
+    const skipped = attentionSelected.size - targets.length;
+    attentionChecking = true;
+    attentionResults.clear();
+    attentionReport.hidden = false;
+    attentionReport.textContent = `正在核对原 Sub2 账号 0 / ${targets.length}…`;
+    renderHistoryAttention();
+    try {
+        const counts = { 可调度: 0, 不可调度: 0, 待核对: 0 };
+        if (targets.length) attentionCatalogStale = !await loadDeliverySettings(false);
+        for (let start = 0; start < targets.length && !adminSessionExpired; start += 100) {
+            const batch = targets.slice(start, start + 100);
+            const results = await verifyOriginalBindings(batch);
+            const checkedAt = new Map(historyAccounts.map(row => [row.id, row.sub2Status.checkedAt]));
+            results.forEach((label, index) => {
+                counts[label]++;
+                attentionResults.set(batch[index].id, {key: batch[index].key, label, checkedAt: checkedAt.get(batch[index].id)});
+            });
+            attentionReport.textContent = `正在核对原 Sub2 账号 ${start + batch.length} / ${targets.length}…`;
+        }
+        attentionReport.textContent = adminSessionExpired ? '管理会话已过期，核对已中止' :
+            `本次核对 · 可调度 ${counts.可调度} · 不可调度 ${counts.不可调度} · 待核对 ${counts.待核对} · 跳过 ${skipped}${skipped ? '（未绑定或处理中）' : ''}。未发起登录。${attentionCatalogStale ? '出口目录读取失败，请重新核对。' : ''}`;
+    } finally {
+        attentionChecking = false;
+        renderHistory();
+    }
 }
 
 function renderHistoryAutomation(account) {
@@ -3151,6 +3349,7 @@ function getFilteredHistoryAccounts() {
         const searchable = `${historyAccountName(account)} ${account.email} ${account.id}`.toLowerCase();
         if (!searchable.includes(query)) return false;
         if (planFilter !== 'all' && (String(account.planType || '').toLowerCase() || 'unknown') !== planFilter) return false;
+        if (filter === 'attention_selected') return attentionSelected.has(account.id);
         if (filter === 'common') return commonHistoryAccount(account);
         if (filter === 'all') return true;
         if (filter === 'deactivated' && account.sub2Policy === 'official_unavailable') return true;
@@ -3274,8 +3473,15 @@ function canReloginAndDeliver(account) {
 function historyBindingForUpdate(account) {
     const stopped = automationStopped(account);
     const loginStateConflict = account.lastErrorCode === 'invalid_state' && account.lastHTTPStatus === 409;
-    const manualEmailRetry = ['email_verification_required', 'email_code_wait_timeout', 'email_manual_entry_timeout', 'email_challenge_expired'].includes(account.lastErrorCode);
-    if (!canReloginHistory(account) || (stopped && !(stopped.code === 'login' && (loginStateConflict || manualEmailRetry))) || account.sub2Policy !== 'eligible' ||
+    const retryCodes = new Set(['email_verification_required', 'email_code_wait_timeout', 'email_manual_entry_timeout',
+        'email_challenge_expired', 'egress_unavailable', 'egress_change_unconfirmed', 'network_error', 'timeout']);
+    const blockers = [account, ...Object.values(historyAccountTasks(account))].filter(item => item && deterministicStopReason(item) &&
+        (item === account || !['completed', 'success', 'passed', 'canceled', 'superseded'].includes(item.state)));
+    const manualLoginRetry = blockers.length > 0 && blockers.every(item =>
+        retryCodes.has(item.lastErrorCode || item.error_code || item.manual_reason) ||
+        historyDeliveries.get(account.id)?.delivery_options?.bound_group_id > 0 && ['group_conflict', 'group_unavailable'].includes(item.error_code) ||
+        item === account && loginStateConflict);
+    if (!canReloginHistory(account) || (stopped && !(stopped.code === 'login' && (loginStateConflict || manualLoginRetry))) || account.sub2Policy !== 'eligible' ||
         !Number.isSafeInteger(account.credentialVersion) || account.credentialVersion <= 0 ||
         !historySub2Configured || !historyImportsAvailable || historyPoolState(account).kind !== 'present') return null;
     const binding = historyImports.get(account.id), state = account.sub2Status;
@@ -3378,7 +3584,7 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
     historySelectAll.disabled = locked || pageAccounts.length === 0;
     historyClearSelectionBtn.disabled = locked || selected.length === 0;
     historyBatchReloginBtn.disabled = locked || reloginCount === 0;
-    historyBatchReloginBtn.textContent = `批量复活${reloginCount ? ` (${reloginCount})` : ''}`;
+    historyBatchReloginBtn.textContent = `批量重登 AUTH${reloginCount ? ` (${reloginCount})` : ''}`;
     historyBatchImportBtn.disabled = locked || importCount === 0;
     historyBatchImportBtn.textContent = `导入 Sub2${importCount ? ` (${importCount})` : ''}`;
     historyBatchImportBtn.title = !historySub2Configured ? 'Sub2 未配置' : !historyImportsAvailable
@@ -3414,10 +3620,11 @@ function updateHistoryControls(visibleAccounts, pageAccounts) {
     window.ImageBatchLogin?.render();
     if (historyBatchRunning && historyBatchStats) {
         const stats = historyBatchStats;
-        historyBatchStatus.textContent = `${stats.action}：${stats.done} / ${stats.total}，成功 ${stats.success}，失败 ${stats.failed}${stats.skipped ? `，跳过 ${stats.skipped}` : ''}`;
+        historyBatchStatus.textContent = `${stats.action}：${stats.done} / ${stats.total}，成功 ${stats.success}，失败 ${stats.failed}${stats.pending ? `，待核对 ${stats.pending}` : ''}${stats.skipped ? `，跳过 ${stats.skipped}` : ''}`;
     } else {
         const accountID = historyBatchSummary?.accountID;
-        if (accountID && !pageAccounts.some(account => account.id === accountID)) historyBatchSummary = '';
+        if (accountID && !pageAccounts.some(account => account.id === accountID) &&
+            !(['attention', 'attention_selected'].includes(historyStatusFilter.value) && !historySearchInput.value)) historyBatchSummary = '';
         const summary = historyBatchSummary?.accountID ? `AUTH #${accountID} · ${historyBatchSummary.message}` : historyBatchSummary;
         historyBatchStatus.textContent = summary || (!historyImportsAvailable ? '导入状态读取失败，请刷新后重试。' : '');
     }
@@ -3981,7 +4188,7 @@ function renderHistoryDetail(account, attempts, recoveryFailures = [], recoveryF
     plusActivation.paintRows();
 }
 
-async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions, expectedBinding } = {}) {
+async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions, expectedBinding, bindEgressRouteID = 0, expectedEgressRevision, skipEmailVerification = false, bindGroupID = 0 } = {}) {
     const account = historyAccounts.find(item => item.id === id);
     if (!account) return { success: false, error: '账号不存在' };
     if (!canReloginHistory(account)) return { success: false, error: '账号正在登录或官方已删除，请查看详情' };
@@ -4011,7 +4218,10 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
             form.querySelector('[role="status"]').textContent = '';
         }
         renderHistory();
-        if (showInput && historyDetail.hidden) historyEmailCodeInput.focus();
+        if (showInput && historyDetail.hidden) {
+            historyEmailCodeForm.scrollIntoView?.({block: 'center'});
+            historyEmailCodeInput.focus();
+        }
     };
     renderHistory();
     form.onsubmit = event => {
@@ -4024,10 +4234,13 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
         const response = await adminFetch('/api/history/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-            body: JSON.stringify({ account_id: Number(id), auto_deliver: autoDeliver, manual_attempt: true, manual_email_code: true,
+            body: JSON.stringify({ account_id: Number(id), auto_deliver: autoDeliver, manual_attempt: true, manual_email_code: !skipEmailVerification,
+                ...(skipEmailVerification ? {skip_email_verification:true} : {}),
+                ...(bindGroupID ? {bind_group_id:bindGroupID} : {}),
                 ...(expectedBinding ? { expected_binding_operation_id: expectedBinding.operation_id, expected_remote_account_id: expectedBinding.sub2_account_id,
                     expected_credential_version: expectedBinding.credential_version } : {}),
-                ...(deliveryOptions ? { delivery_options: deliveryOptions } : {}) }),
+                ...(deliveryOptions ? { delivery_options: deliveryOptions } : {}),
+                ...(bindEgressRouteID ? {bind_egress_route_id:bindEgressRouteID, expected_egress_revision:expectedEgressRevision} : {}) }),
             signal: controller.signal
         });
         const contentType = response.headers.get('content-type') || '';
@@ -4035,10 +4248,15 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
             const payload = contentType.includes('json') ? await response.json().catch(() => ({})) : {};
             throw new Error(payload.message || `重新登录失败（HTTP ${response.status}）`);
         }
-        const finalData = await consumeLoginStream(response, progress, renderProgress);
+        const finalData = await consumeLoginStream(response, progress, renderProgress).catch(error => {
+            error.pending = true; // No final receipt: even a clean EOF leaves the result unknown.
+            throw error;
+        });
         const latest = historyAccounts.find(item => item.id === id);
         if (!latest || terminalHistoryAccount(latest)) return { success: false, error: '账号已移除或已停止使用' };
         if (!finalData.success) {
+            if (skipEmailVerification && finalData.error?.code === 'email_verification_required')
+                return {success:false, skipped:true, error:'已跳过：需要邮箱验证码，可单独重新登录填写'};
             throw new Error(formatLoginError(finalData, { stage: '' }));
         }
         const result = finalData.Data || finalData.data || {};
@@ -4051,14 +4269,38 @@ async function performHistoryRelogin(id, { autoDeliver = false, deliveryOptions,
     } catch (error) {
         account.reloginMessage = error.name === 'AbortError' ? '重新登录超时，请刷新后核对结果' : (error.message || '重新登录失败');
         renderHistory();
-        return { success: false, error: account.reloginMessage };
+        return { success: false, pending: error.pending === true || ['AbortError', 'TimeoutError', 'TypeError'].includes(error.name), error: account.reloginMessage };
     } finally {
         clearTimeout(timeout);
         form.onsubmit = null;
+        form.hidden = true;
+        form.reset();
+        form.querySelector('button').disabled = false;
+        form.querySelector('[role="status"]').textContent = '';
         historyReloginProgress = null;
         historyBusyID = '';
         renderHistory();
     }
+}
+
+async function finishBoundRelogin(id, expectedBinding, ticket, bindEgressRouteID = 0, bindGroupID = 0) {
+    if (!hasDeliveryTicket(ticket) || ticket.account_id !== Number(id) || ticket.allow_create !== false ||
+        !Number.isSafeInteger(deliveryVersion(ticket)) || deliveryVersion(ticket) <= expectedBinding.credential_version) {
+        return { state: 'pending', message: 'AUTH 已授权，原 Sub2 更新回执待核对' };
+    }
+    const outcome = await waitForImportCompletion([ticket], 90000, { showProgress: false });
+    if (outcome.success) {
+        const [availability] = await verifyOriginalBindings([{ id: String(id), binding: expectedBinding, version: deliveryVersion(ticket) }]);
+        if (bindEgressRouteID && historyAccounts.find(row => row.id === String(id))?.sub2Status.primaryRouteID !== bindEgressRouteID)
+            return {state:'pending', message:'Sub2 出口与本批选择不一致，请核对'};
+        const groups = historyAccounts.find(row => row.id === String(id))?.sub2Status.groupIDs || [];
+        if (bindGroupID && (groups.length !== 1 || groups[0] !== bindGroupID))
+            return {state:'pending', message:'Sub2 分组与本批选择不一致，请核对'};
+        if (availability === '可调度') return { state: 'success', message: 'Sub2 核验通过，恢复成功。' };
+        return { state: availability === '不可调度' ? 'failed' : 'pending',
+            message: availability === '不可调度' ? '交付已完成，原 Sub2 账号仍不可调度。' : '交付已完成，原 Sub2 账号可用性待核对。' };
+    }
+    return { state: outcome.pending ? 'pending' : 'failed', message: outcome.pending ? 'AUTH 已授权，Sub2 仍待核验。' : 'AUTH 已授权，Sub2 交付未完成，请查看任务状态。' };
 }
 
 async function reloginHistory(id, autoDeliver = false, expectedBinding) {
@@ -4075,13 +4317,9 @@ async function reloginHistory(id, autoDeliver = false, expectedBinding) {
         const result = await performHistoryRelogin(id, { autoDeliver, expectedBinding });
         historyBatchSummary = result.message || result.error;
         const ticket = result.delivery;
-        if (autoDeliver && expectedBinding && result.success && hasDeliveryTicket(ticket) &&
-            ticket.account_id === Number(id) && ticket.allow_create === false &&
-            deliveryVersion(ticket) > expectedBinding.credential_version) {
-            const outcome = await waitForImportCompletion([ticket], 90000, { showProgress: false });
-            historyBatchSummary = outcome.success ? { accountID: String(id), message: 'Sub2 核验通过，恢复成功。' }
-                : outcome.pending ? 'AUTH 已授权，Sub2 仍待核验。'
-                : 'AUTH 已授权，Sub2 交付未完成，请查看任务状态。';
+        if (autoDeliver && expectedBinding && result.success) {
+            const outcome = await finishBoundRelogin(id, expectedBinding, ticket);
+            historyBatchSummary = outcome.state === 'success' ? { accountID: String(id), message: outcome.message } : outcome.message;
         } else {
             await loadHistory();
         }
@@ -4171,48 +4409,134 @@ async function reimportRemoteMissingHistory(id) {
     }
 }
 
-async function batchReloginHistory() {
+async function batchReloginHistory(restoreSub2 = false) {
     if (historyActionsLocked()) return;
-    const ids = [...historySelectedIDs].filter(id => {
+    if (restoreSub2 && attentionChecking) return;
+    const selected = restoreSub2 ? [...attentionSelected.keys()] : [...historySelectedIDs];
+    const targets = selected.map(id => {
         const account = historyAccounts.find(item => item.id === id);
-        return account && canBatchRelogin(account);
+        const binding = account && restoreSub2 && historyBindingForUpdate(account);
+        const eligible = restoreSub2 ? binding && canReloginAndDeliver(account) &&
+            attentionSelected.get(id) === attentionKey(account) && !historyAccountMatches(account, 'working')
+            : account && canBatchRelogin(account);
+        return { id, name: account ? historyAccountName(account) : id, eligible,
+            expectedBinding: binding ? { operation_id: binding.operation_id, sub2_account_id: binding.sub2_account_id,
+                credential_version: account.credentialVersion } : null };
     });
-    if (!ids.length) return;
-    const skipped = historySelectedIDs.size - ids.length;
-    const proxyLabel = '优先使用各账号在 Sub2 的当前代理，不可达时尝试其备用节点；未交付账号沿用已有线路';
-    const estimate = `默认最长约 ${ids.length * 3} 分钟`;
-    const summary = `将按顺序复活 ${ids.length} 个账号，登录结果仅保存到 AUTH。${proxyLabel}，${estimate}（按单账号 3 分钟估算）。如需手填邮箱验证码，当前账号最多等待 5 分钟。${skipped > 0 ? `另有 ${skipped} 个选中账号当前不可复活，将跳过。` : ''}\n\n是否继续？`;
-    if (!await confirmAction({ title: '批量复活账号', message: summary, confirmLabel: '开始复活' }) || historyActionsLocked()) return;
-
+    const ids = targets.filter(item => item.eligible).map(item => item.id);
+    if (!selected.length) return;
+    const skipped = selected.length - ids.length;
+    const action = restoreSub2 ? '批量重试登录并恢复 Sub2' : '批量重登 AUTH';
+    const summary = restoreSub2
+        ? `将顺序重试 ${ids.length} 个账号，登录成功后更新各自的原 Sub2 账号并核验可用性。可选择 IP 和 Sub2 分组；遇到邮箱验证码直接跳过并继续下一账号，不等待自动取码或手填。另有 ${skipped} 个账号因状态或绑定不符合条件而跳过。请保持本页打开。`
+        : `将按顺序重登 ${ids.length} 个账号，登录结果仅保存到 AUTH。已绑定账号仅使用 Sub2 当前主代理，无法确认或连接时停止；未交付账号沿用已有线路。如需手填邮箱验证码，当前账号最多等待 5 分钟。另有 ${skipped} 个选中账号当前不可重登，将跳过。`;
+    if (!ids.length) {
+        attentionReport.hidden = false;
+        attentionReport.textContent = '所选账号当前无法批量重试，请核对原绑定、处理中状态或人工暂停。';
+        return;
+    }
+    if (restoreSub2) {
+        attentionChecking = true;
+        renderHistoryAttention();
+        try {
+            if (!await loadDeliverySettings(false)) {
+                attentionReport.hidden = false;
+                attentionReport.textContent = '出口目录读取失败，请重试。';
+                return;
+            }
+        } finally {
+            attentionChecking = false;
+            renderHistoryAttention();
+        }
+    }
+    if (!await confirmAction({ title: action, message: summary, confirmLabel: '开始重登', egressChoices: restoreSub2 }) || historyActionsLocked()) return;
+    const bindEgressRouteID = restoreSub2 ? Number(document.getElementById('retryEgressRoute').value) : 0;
+    const bindGroupID = restoreSub2 ? Number(document.getElementById('retrySub2Group').value) : 0;
+    if (bindGroupID && (!Number.isSafeInteger(bindGroupID) || deliverySettings?.groups_available === false ||
+        !deliverySettings?.groups?.some(group => group.id === bindGroupID))) {
+        attentionReport.hidden = false;
+        attentionReport.textContent = '所选 Sub2 分组已不可用，请重新选择。';
+        return;
+    }
+    if (bindEgressRouteID && (!Number.isSafeInteger(bindEgressRouteID) || deliveryEgressSelectionInvalid([bindEgressRouteID]))) {
+        attentionReport.hidden = false;
+        attentionReport.textContent = '所选出口已不可用，请重新选择。';
+        return;
+    }
+    const details = targets.filter(item => !item.eligible).map(item => item.name + ' · 已跳过，状态或绑定不符合条件');
+    if (restoreSub2) {
+        historyAttention.open = false;
+        attentionReport.hidden = false;
+        attentionReport.textContent = '批量重试已开始，遇到邮箱验证码会直接跳过并继续。';
+        historyBatchStatus.scrollIntoView?.({block:'center'});
+    }
     historyBatchRunning = true;
     historyBatchSummary = '';
-    historyBatchStats = { action: '批量复活', total: ids.length, done: 0, success: 0, failed: 0, skipped };
+    historyBatchStats = { action, total: selected.length, done: skipped, success: 0, failed: 0, pending: 0, skipped };
     processing = true;
     startBtn.disabled = true;
-    startBtn.innerHTML = '<span class="spinner"></span><span>批量复活中</span>';
+    startBtn.innerHTML = '<span class="spinner"></span><span>批量重登中</span>';
     exportBtn.disabled = true;
     refreshHistoryBtn.disabled = true;
     historySearchInput.disabled = true;
     document.body.classList.add('processing');
     renderHistory();
     try {
-        for (const id of ids) {
-            if (!historyAccounts.some(account => account.id === id && canBatchRelogin(account))) {
-                historyBatchStats.done += 1;
-                historyBatchStats.skipped += 1;
-                renderHistory();
-                continue;
+        for (const target of targets.filter(item => item.eligible)) {
+            const {id, expectedBinding} = target;
+            let label = '';
+            try {
+                let account = historyAccounts.find(item => item.id === id);
+                if (adminSessionExpired || historyLoadError) {
+                    label = '已跳过，会话或历史状态不可用';
+                    historyBatchStats.skipped++;
+                } else if (restoreSub2) {
+                    const [state] = await verifyOriginalBindings([{id, binding:expectedBinding, version:expectedBinding.credential_version}]);
+                    account = historyAccounts.find(item => item.id === id);
+                    const binding = account && historyBindingForUpdate(account);
+                    if (state === '待核对' || !binding || !canReloginAndDeliver(account) || historyAccountMatches(account, 'working') ||
+                        (bindEgressRouteID && (!Number.isSafeInteger(account.sub2Status.egressRevision) || account.sub2Status.egressRevision < 0 || account.sub2Status.vm2Slot)) ||
+                        account.credentialVersion !== expectedBinding.credential_version ||
+                        binding.operation_id !== expectedBinding.operation_id || binding.sub2_account_id !== expectedBinding.sub2_account_id) {
+                        label = '已跳过，原绑定或状态变化，请核对';
+                        historyBatchStats.skipped++;
+                    }
+                } else if (!account || !canBatchRelogin(account)) {
+                    label = '已跳过，账号状态变化';
+                    historyBatchStats.skipped++;
+                }
+                if (!label) {
+                    const result = await performHistoryRelogin(id, { autoDeliver: restoreSub2, expectedBinding: expectedBinding || undefined,
+                        bindEgressRouteID, expectedEgressRevision: account.sub2Status.egressRevision,
+                        skipEmailVerification:restoreSub2, bindGroupID });
+                    if (!result.success) {
+                        historyBatchStats[result.skipped ? 'skipped' : result.pending ? 'pending' : 'failed']++;
+                        label = result.error || '登录失败';
+                    } else if (restoreSub2) {
+                        const outcome = await finishBoundRelogin(id, expectedBinding, result.delivery, bindEgressRouteID, bindGroupID);
+                        historyBatchStats[outcome.state]++;
+                        label = outcome.message;
+                        if (outcome.state === 'success') attentionSelected.delete(id);
+                    } else {
+                        historyBatchStats.success++;
+                        historySelectedIDs.delete(id);
+                        label = 'AUTH 登录成功';
+                    }
+                }
+            } catch (_) {
+                historyBatchStats.pending++;
+                label = '结果待核对，请刷新后查看，未重复提交';
             }
-            const result = await performHistoryRelogin(id);
-            historyBatchStats.done += 1;
-            if (result.success) {
-                historyBatchStats.success += 1;
-                historySelectedIDs.delete(id);
-            }
-            else historyBatchStats.failed += 1;
+            historyBatchStats.done++;
+            details.push(target.name + ' · ' + label);
+            if (restoreSub2) attentionReport.textContent = details.join('；');
             renderHistory();
         }
-        historyBatchSummary = `AUTH 批量重登完成，本次未发起 Sub2 交付。成功 ${historyBatchStats.success}，失败 ${historyBatchStats.failed}${historyBatchStats.skipped ? `，跳过 ${historyBatchStats.skipped}` : ''}`;
+        const stats = historyBatchStats;
+        historyBatchSummary = restoreSub2
+            ? `批量重试结束，原 Sub2 恢复成功 ${stats.success}，失败 ${stats.failed}，待核对 ${stats.pending}，跳过 ${stats.skipped}。`
+            : `AUTH 批量重登完成，本次未发起 Sub2 交付。成功 ${stats.success}，失败 ${stats.failed}${stats.pending ? `，待核对 ${stats.pending}` : ''}${stats.skipped ? `，跳过 ${stats.skipped}` : ''}`;
+        if (restoreSub2) attentionReport.textContent = historyBatchSummary + '\n' + details.join('\n');
         await loadHistory();
     } finally {
         processing = false;

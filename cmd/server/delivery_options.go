@@ -92,7 +92,7 @@ func (s *sub2ImportService) handleImportSettings(w http.ResponseWriter, r *http.
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		var req *store.DeliveryOptions
 		dec := json.NewDecoder(r.Body)
-		if dec.Decode(&req) != nil || req == nil || dec.Decode(new(any)) != io.EOF {
+		if dec.Decode(&req) != nil || req == nil || req.BoundGroupID != 0 || dec.Decode(new(any)) != io.EOF {
 			respondJSONStatus(w, 400, LoginResponse{Message: "参数格式无效"})
 			return
 		}

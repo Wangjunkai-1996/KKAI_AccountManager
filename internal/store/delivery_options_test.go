@@ -39,6 +39,15 @@ func TestDeliveryOptionsValidateForImportRequiresNameFields(t *testing.T) {
 	if err := base.ValidateForImport(); err != nil {
 		t.Fatal(err)
 	}
+	bound := base
+	bound.BoundGroupID = 7
+	if bound.Validate() != nil || bound.ValidateForImport() == nil {
+		t.Fatal("original-account group intent must never authorize creation")
+	}
+	bound.BoundGroupID = -1
+	if bound.Validate() == nil {
+		t.Fatal("negative group accepted")
+	}
 	for _, tc := range []struct {
 		name     string
 		merchant string
