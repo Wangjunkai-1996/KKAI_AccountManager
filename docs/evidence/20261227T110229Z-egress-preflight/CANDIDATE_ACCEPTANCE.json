@@ -1,0 +1,60 @@
+{
+  "release_id": "20261227T110229Z-egress-preflight",
+  "rollback_release": "/opt/openai-login/releases/20261227T102635Z-batch-reconcile",
+  "binary_sha256": "695d833dcd185ba10539bcefb10cfb8be141e106882d6f89116a88737cdf8287",
+  "ready": {
+    "database_ready": true,
+    "status": "ready",
+    "sub2_configured": false
+  },
+  "health": {
+    "max_concurrent": 1,
+    "status": "ok",
+    "sub2_configured": false,
+    "time": "2026-12-27T11:04:13Z"
+  },
+  "candidate_database_integrity": "ok",
+  "candidate_runtime": {
+    "release": "/opt/openai-login/releases/20261227T110229Z-egress-preflight",
+    "smoke": "/opt/openai-login/releases/20261227T110229Z-egress-preflight/kkai-auth-login-smoke",
+    "output_file": "/opt/openai-login/releases/20261227T110229Z-egress-preflight/CANDIDATE_RUNTIME.txt",
+    "returncode": 0
+  },
+  "rollback_runtime": {
+    "release": "/opt/openai-login/releases/20261227T102635Z-batch-reconcile",
+    "smoke": "/opt/openai-login/releases/20261227T102635Z-batch-reconcile/kkai-auth-login-smoke",
+    "output_file": "/opt/openai-login/releases/20261227T110229Z-egress-preflight/ROLLBACK_RUNTIME.txt",
+    "returncode": 0
+  },
+  "workspace_migration": {
+    "migration_id": "workspace-reclassification-v1",
+    "preview_sha256": "95f31c51062be755d0e5a67c65c5d8600c433694835daa0e92e0619eb3982e26",
+    "backup_sha256": "7551d61f4bb6c7090bf7a42f2583532274d1477897437e3e8c361b6df0258578",
+    "counts": {
+      "correct": 19,
+      "locked": 316,
+      "isolate_bindings": 0
+    },
+    "mode": "already_applied",
+    "script_sha256": "357091c073300d57c12725acf9f0bd78863bfd3a9318c72996a502370cef27ac"
+  },
+  "static_sha256": {
+    "/": {
+      "status": 200,
+      "sha256": "01464ad03b51b2cb6b08068f7fd7b2381874cd9aad9681d7aec74809c7d9ab35"
+    },
+    "/api/client.js": {
+      "status": 200,
+      "sha256": "d1dc34a6310881b0d0386a1fe9b95882da9e63c24d9164c05f57b8b6ff184faf"
+    },
+    "/api/image-batch-login.js": {
+      "status": 200,
+      "sha256": "038b06e551cac613aefe8e35ad3237c69ec2c9c6907ad20cfa10b32a66caf541"
+    },
+    "/api/relogin-batches.js": {
+      "status": 200,
+      "sha256": "7aeee788f9385f7a971655e44e498fc99ce94c26e5dfde206acf64fcbe37be8c"
+    }
+  },
+  "batch_worker_disabled": true
+}
