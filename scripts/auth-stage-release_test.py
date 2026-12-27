@@ -114,7 +114,7 @@ with sqlite3.connect(":memory:") as db:
         CREATE TABLE relogin_batches(id INTEGER PRIMARY KEY,state TEXT,message TEXT);
         INSERT INTO relogin_batches VALUES(1,'running',''),(2,'paused','');
         CREATE TABLE relogin_batch_items(id INTEGER PRIMARY KEY,state TEXT);
-        INSERT INTO relogin_batch_items VALUES(1,'queued'),(2,'running'),(3,'delivering'),(4,'review'),(5,'success');
+        INSERT INTO relogin_batch_items VALUES(1,'queued'),(2,'running'),(3,'delivering'),(4,'review'),(5,'success'),(6,'waiting');
         CREATE TABLE image_bindings(id INTEGER PRIMARY KEY);
         CREATE TABLE image_tasks(id INTEGER PRIMARY KEY,state TEXT,sent INTEGER,payload_cipher BLOB,next_retry_at INTEGER,updated_at INTEGER);
         INSERT INTO image_tasks VALUES (1,'queued',0,x'01',NULL,0),
@@ -126,7 +126,7 @@ with sqlite3.connect(":memory:") as db:
     """)
     stage.isolate_candidate_work(db, 1000)
     assert db.execute("SELECT state FROM relogin_batches").fetchall() == [('canceled',),('canceled',)]
-    assert db.execute("SELECT state FROM relogin_batch_items").fetchall() == [('canceled',)]*4+[('success',)]
+    assert db.execute("SELECT state FROM relogin_batch_items").fetchall() == [('canceled',)]*4+[('success',),('canceled',)]
     assert db.execute("SELECT enabled FROM plus_activation_settings").fetchall() == [(0,), (0,)]
     assert db.execute("SELECT state,sent,payload_cipher,next_retry_at FROM image_tasks ORDER BY id").fetchall() == [
         ('canceled', 0, None, None), ('canceled', 0, None, None), ('canceled', 1, None, None),

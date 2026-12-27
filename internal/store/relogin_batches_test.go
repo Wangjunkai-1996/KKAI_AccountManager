@@ -23,8 +23,9 @@ func TestReloginBatchDurabilityControlsAndDedupe(t *testing.T) {
 		t.Fatal("changed request accepted")
 	}
 	input.RequestKey = "second"
-	if _, err = s.CreateReloginBatch(ctx, input, []byte("two")); !errors.Is(err, ErrBatchConflict) {
-		t.Fatal("overlapping accounts accepted", err)
+	waiting, err := s.CreateReloginBatch(ctx, input, []byte("two"))
+	if err != nil || waiting.Counts["waiting"] != 2 {
+		t.Fatal("overlapping accounts not held", err, waiting.Counts)
 	}
 	i, ok, err := s.NextReloginBatchItem(ctx)
 	if err != nil || !ok || i.State != "queued" {
@@ -109,8 +110,8 @@ func TestReloginBatchReviewDoesNotReplayLogin(t *testing.T) {
 	if err = s.ReconcileReloginBatch(ctx, b.ID); err != nil {
 		t.Fatal(err)
 	}
-	i, ok, err := s.NextReloginBatchItem(ctx)
-	if err != nil || !ok || i.State != "delivering" || i.DeliveryID != 99 {
+	i, ok, err := s.NextReloginReview(ctx)
+	if err != nil || !ok || i.State != "review" || i.DeliveryID != 99 {
 		t.Fatal(i, err)
 	}
 }

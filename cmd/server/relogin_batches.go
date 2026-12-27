@@ -79,6 +79,9 @@ func (s *reloginBatchService) save(i *store.ReloginBatchItem) error {
 }
 func (s *reloginBatchService) finish(i *store.ReloginBatchItem, state, message string) error {
 	i.State = state
+	if state == "review" {
+		i.ReviewAfter = time.Now().Add(time.Minute).UnixMilli()
+	}
 	i.Event(state, message)
 	return s.save(i)
 }
@@ -86,6 +89,12 @@ func batchDestination() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(sub2Importer.destinationKey)))
 }
 func (s *reloginBatchService) step() error {
+	if err := s.reviewDue(); err != nil {
+		return err
+	}
+	if err := s.store.AdvanceWaitingReloginItems(s.ctx); err != nil {
+		return err
+	}
 	if err := s.store.SettleReloginBatches(s.ctx); err != nil {
 		return err
 	}
@@ -253,7 +262,11 @@ func (s *reloginBatchService) reconcile(b store.ReloginBatch, i *store.ReloginBa
 		if i.AttemptID == 0 {
 			return s.finish(i, "failed", "服务在登录前中断，未开始登录；可新建批次重试")
 		}
+		i.Binding.Destination = sub2Importer.destinationKey
 		state, code, did, err := s.store.ReloginAttemptEvidence(s.ctx, *i)
+		if errors.Is(err, store.ErrReloginReceiptMismatch) {
+			return s.finish(i, "review", "交付回执属于其他目标，后台稍后自动重查")
+		}
 		if err != nil {
 			return err
 		}
@@ -310,7 +323,7 @@ func (s *reloginBatchService) verify(i *store.ReloginBatchItem, b store.ReloginB
 		return err
 	}
 	if binding.OperationID != i.Binding.OperationID || binding.Sub2AccountID != i.Binding.RemoteID || a.CredentialVersion != i.AttemptID {
-		return s.finish(i, "review", "原账号绑定或授权版本已变化，需要核对")
+		return s.finish(i, "failed", "原交付已完成，但绑定或授权版本已变化，本批未确认恢复")
 	}
 	status := sub2Importer.readSub2AccountStatus(withSub2StatusFresh(ctx), binding.Sub2AccountID, time.Now(), &binding, a)
 	i.BoundRouteID = status.PrimaryRouteID
@@ -320,7 +333,7 @@ func (s *reloginBatchService) verify(i *store.ReloginBatchItem, b store.ReloginB
 	}
 	routes, err := sub2Importer.egressRoutes(ctx)
 	if err != nil {
-		return err
+		return s.finish(i, "review", "出口目录暂不可用，后台稍后自动重查")
 	}
 	routeMatches := false
 	for _, r := range routes {
@@ -330,10 +343,10 @@ func (s *reloginBatchService) verify(i *store.ReloginBatchItem, b store.ReloginB
 		}
 	}
 	if !routeMatches {
-		return s.finish(i, "review", "原 Sub2 出口与本次实测登录 IP 不一致，请核对")
+		return s.finish(i, "failed", "原交付已完成，但当前出口与本次登录 IP 不一致，本批未恢复")
 	}
 	if b.GroupID > 0 && (len(status.GroupIDs) != 1 || status.GroupIDs[0] != b.GroupID) {
-		return s.finish(i, "review", "原账号分组与本批选择不一致，请核对")
+		return s.finish(i, "failed", "原交付已完成，但当前分组与本批选择不一致，本批未恢复")
 	}
 	if !status.SchedulingVerified || status.EffectiveSchedulable == nil || !*status.EffectiveSchedulable {
 		return s.finish(i, "failed", "原 Sub2 已更新，但仍不可调度，请查看账号状态")
@@ -378,7 +391,11 @@ func (s *reloginBatchService) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		payload, _ := json.Marshal(req)
 		if b, found, err := s.store.FindReloginBatch(ctx, req.RequestKey, payload); err != nil {
-			fail(409, "请求标识已用于其他内容，请核对原批次")
+			if errors.Is(err, store.ErrBatchConflict) {
+				fail(409, "请求标识已用于其他内容，请核对原批次")
+			} else {
+				fail(503, "暂时无法读取原请求，请沿用本次请求重试")
+			}
 			return
 		} else if found {
 			respondJSON(w, map[string]any{"success": true, "batch": b})
@@ -437,7 +454,10 @@ func (s *reloginBatchService) handle(w http.ResponseWriter, r *http.Request) {
 				fail(503, "批次保存结果待核对，请沿用本次请求重试")
 				return
 			}
-			fail(409, "账号已在其他批次中或有待核对结果，请先查看批次记录")
+			respondJSONStatus(w, http.StatusConflict, LoginResponse{
+				Code:    "batch_account_conflict",
+				Message: "批次未创建。所选账号中有正在处理或结果未确认的记录。系统不会自动重新提交。",
+			})
 			return
 		}
 		respondJSONStatus(w, 201, map[string]any{"success": true, "batch": b})
@@ -459,7 +479,7 @@ func (s *reloginBatchService) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 1 && r.Method == http.MethodGet {
-		respondJSON(w, map[string]any{"success": true, "batch": b})
+		respondJSON(w, map[string]any{"success": true, "batch": b, "automatic_review": true})
 		return
 	}
 	if len(parts) != 2 || r.Method != http.MethodPost {

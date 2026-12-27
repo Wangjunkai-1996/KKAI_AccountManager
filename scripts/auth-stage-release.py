@@ -280,7 +280,7 @@ def isolate_candidate_work(db, now):
     db.execute("""INSERT INTO recovery_settings(id,enabled) VALUES(1,0)
                   ON CONFLICT(id) DO UPDATE SET enabled=0""")
     stop("relogin_batches", "state='canceled',message='candidate_stage'", "state IN ('running','pausing','paused','canceling')")
-    stop("relogin_batch_items", "state='canceled'", "state IN ('queued','running','delivering','review')")
+    stop("relogin_batch_items", "state='canceled'", "state IN ('queued','running','delivering','review','waiting')")
     stop_candidate_plan_confirmations(db, now)
     stop("plus_activation_settings", "enabled=0", "enabled<>0")
     stop("login_attempts", "status='interrupted',finished_at=?", "status='running'", (now // 1000,))
@@ -379,7 +379,7 @@ def stage(args):
         status, batch_state = get_json("/api/relogin-batches", 28082)
         if status != 200 or batch_state.get("worker_running") is not False or any(
                 count for batch in batch_state.get("batches", []) for state, count in batch.get("counts", {}).items()
-                if state in ("queued", "running", "delivering", "review")):
+                if state in ("queued", "running", "delivering", "review", "waiting")):
             raise RuntimeError("candidate original-account batches must be disabled and inert")
         pid, env = process_for_release(release)
         candidate_runtime = runtime_check(release, release / "kkai-auth-login-smoke", env, release / "CANDIDATE_RUNTIME.txt")

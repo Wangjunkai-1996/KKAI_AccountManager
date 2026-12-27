@@ -416,8 +416,8 @@ with tempfile.TemporaryDirectory() as directory:
         db.executescript("""CREATE TABLE relogin_batches(id INTEGER PRIMARY KEY,state TEXT);
         CREATE TABLE relogin_batch_items(batch_id INTEGER,state TEXT);
         INSERT INTO relogin_batches VALUES(1,'running'),(2,'paused'),(3,'canceling');
-        INSERT INTO relogin_batch_items VALUES(1,'queued'),(2,'queued'),(3,'delivering');""")
-    assert deploy.counts(path)["relogin_batches_active"] == 2
+        INSERT INTO relogin_batch_items VALUES(1,'queued'),(2,'queued'),(3,'delivering'),(1,'waiting');""")
+    assert deploy.counts(path)["relogin_batches_active"] == 3
     with sqlite3.connect(path) as db:
         db.execute("UPDATE relogin_batches SET state='paused'")
         db.execute("UPDATE relogin_batch_items SET state='review' WHERE state='delivering'")

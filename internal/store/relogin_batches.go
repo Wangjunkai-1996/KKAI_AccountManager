@@ -7,10 +7,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/google/uuid"
 	"strings"
 	"time"
 )
+
+var ErrReloginReceiptMismatch = errors.New("登录回执属于其他交付目标")
 
 var ErrBatchConflict = errors.New("批次已存在、账号正在其他批次中，或批次状态已变化")
 
@@ -43,6 +46,10 @@ type BatchEvent struct {
 }
 
 type ReloginBatchItem struct {
+	WaitingFor             int64                     `json:"waiting_for,omitempty"`
+	RelatedBatchID         int64                     `json:"related_batch_id,omitempty"`
+	ReviewAfter            int64                     `json:"review_after,omitempty"`
+	ReviewedAt             int64                     `json:"reviewed_at,omitempty"`
 	LoginRevision          int64                     `json:"login_revision"`
 	DestinationFingerprint string                    `json:"destination_fingerprint"`
 	ID                     int64                     `json:"id"`
@@ -88,7 +95,8 @@ func (s *Store) migrateReloginBatches() error {
  account_id INTEGER NOT NULL,state TEXT NOT NULL,data TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS relogin_batch_items_batch ON relogin_batch_items(batch_id,id);
  CREATE UNIQUE INDEX IF NOT EXISTS relogin_batch_active_account ON relogin_batch_items(account_id)
- WHERE state IN ('queued','running','delivering','review');`)
+ WHERE state IN ('queued','running','delivering','review');
+ CREATE UNIQUE INDEX IF NOT EXISTS relogin_batch_waiting_account ON relogin_batch_items(account_id) WHERE state='waiting';`)
 	return err
 }
 
@@ -138,8 +146,30 @@ func (s *Store) CreateReloginBatch(ctx context.Context, b ReloginBatch, payload 
 	}
 	for _, i := range b.Items {
 		i.BatchID = b.ID
+		if i.State == "queued" {
+			var owner, ownerBatch int64
+			var ownerState string
+			e := tx.QueryRowContext(ctx, `SELECT id,batch_id,state FROM relogin_batch_items
+ WHERE account_id=? AND state IN ('queued','running','delivering','review','waiting')
+ ORDER BY CASE WHEN state='waiting' THEN 0 ELSE 1 END,id LIMIT 1`, i.AccountID).Scan(&owner, &ownerBatch, &ownerState)
+			if e != nil && !errors.Is(e, sql.ErrNoRows) {
+				return b, e
+			}
+			if e == nil {
+				i.WaitingFor, i.RelatedBatchID = owner, ownerBatch
+				i.State = "waiting"
+				if ownerState == "waiting" {
+					i.State = "blocked"
+					i.Code = "already_waiting"
+				}
+			}
+		}
 		i.Event("queued", "等待后台处理")
-		if i.State == "blocked" {
+		if i.State == "waiting" {
+			i.Event("waiting", fmt.Sprintf("等待批次 #%d 的原任务自动核对，结束后继续", i.RelatedBatchID))
+		} else if i.Code == "already_waiting" {
+			i.Event("blocked", fmt.Sprintf("批次 #%d 已有相同账号等待执行，本批不重复排队", i.RelatedBatchID))
+		} else if i.State == "blocked" {
 			i.Event("blocked", "没有已确认的原 Sub2 绑定，未执行")
 		}
 		data, e := json.Marshal(i)
@@ -258,7 +288,7 @@ func (s *Store) ControlReloginBatch(ctx context.Context, id int64, action, messa
 		return ErrBatchConflict
 	}
 	if next == "canceling" {
-		if _, err = tx.ExecContext(ctx, `UPDATE relogin_batch_items SET state='canceled',data=json_insert(json_set(data,'$.stage','canceled','$.message','已取消，未开始处理'),'$.events[#]',json_object('at',unixepoch()*1000,'stage','canceled','message','已取消，未开始处理')) WHERE batch_id=? AND state='queued'`, id); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE relogin_batch_items SET state='canceled',data=json_insert(json_set(data,'$.stage','canceled','$.message','已取消，未开始处理'),'$.events[#]',json_object('at',unixepoch()*1000,'stage','canceled','message','已取消，未开始处理')) WHERE batch_id=? AND state IN ('queued','waiting')`, id); err != nil {
 			return err
 		}
 	}
@@ -302,10 +332,10 @@ func (s *Store) NextReloginBatchItem(ctx context.Context) (ReloginBatchItem, boo
 func (s *Store) SettleReloginBatches(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE relogin_batches SET state=CASE
  WHEN state='canceling' THEN 'canceled'
- WHEN EXISTS(SELECT 1 FROM relogin_batch_items i WHERE i.batch_id=relogin_batches.id AND i.state='queued') THEN 'paused'
+ WHEN EXISTS(SELECT 1 FROM relogin_batch_items i WHERE i.batch_id=relogin_batches.id AND i.state IN ('queued','waiting')) THEN 'paused'
  ELSE 'completed' END,updated_at=?
  WHERE state IN ('running','pausing','canceling') AND NOT EXISTS(SELECT 1 FROM relogin_batch_items i WHERE i.batch_id=relogin_batches.id AND i.state IN ('running','delivering'))
- AND (state<>'running' OR NOT EXISTS(SELECT 1 FROM relogin_batch_items i WHERE i.batch_id=relogin_batches.id AND i.state='queued'))`, time.Now().UnixMilli())
+ AND (state<>'running' OR NOT EXISTS(SELECT 1 FROM relogin_batch_items i WHERE i.batch_id=relogin_batches.id AND i.state IN ('queued','waiting')))`, time.Now().UnixMilli())
 	return err
 }
 
@@ -319,27 +349,21 @@ func (s *Store) ReloginAttemptEvidence(ctx context.Context, i ReloginBatchItem) 
 	if err != nil {
 		return "", "", 0, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT id FROM account_deliveries WHERE account_id=? AND credential_version=? ORDER BY id DESC LIMIT 1`, i.AccountID, i.AttemptID).Scan(&deliveryID)
+	err = s.db.QueryRowContext(ctx, `SELECT id FROM account_deliveries WHERE account_id=? AND credential_version=? AND destination_key=? ORDER BY id DESC LIMIT 1`, i.AccountID, i.AttemptID, i.Binding.Destination).Scan(&deliveryID)
 	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
+		var other bool
+		err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_deliveries WHERE account_id=? AND credential_version=?)`, i.AccountID, i.AttemptID).Scan(&other)
+		if err == nil && other {
+			err = ErrReloginReceiptMismatch
+		}
 	}
 	return state, code, deliveryID, err
 }
 
-// Review is read-only reconciliation of the already persisted delivery.
+// Compatibility endpoint schedules readback without starting another login.
 func (s *Store) ReconcileReloginBatch(ctx context.Context, id int64) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE relogin_batch_items SET state=CASE WHEN CAST(json_extract(data,'$.delivery_id') AS INTEGER)>0 THEN 'delivering' ELSE 'running' END WHERE batch_id=? AND state='review'`, id); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE relogin_batches SET state='pausing' WHERE id=? AND state IN ('completed','canceled','paused')`, id); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := s.db.ExecContext(ctx, `UPDATE relogin_batch_items SET data=json_set(data,'$.review_after',0) WHERE batch_id=? AND state='review'`, id)
+	return err
 }
 
 func (s *Store) LoginCredentialsRevision(ctx context.Context, id int64) (int64, error) {

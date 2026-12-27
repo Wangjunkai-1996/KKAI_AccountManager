@@ -93,7 +93,7 @@ def counts(path: Path):
         db.execute("BEGIN")
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relogin_batch_items'").fetchone():
             queries["relogin_batches_active"] = """SELECT count(*) FROM relogin_batch_items i JOIN relogin_batches b ON b.id=i.batch_id
-                WHERE i.state IN ('running','delivering') OR (i.state='queued' AND b.state='running')"""
+                WHERE i.state IN ('running','delivering') OR (i.state IN ('queued','waiting') AND b.state='running')"""
         else:
             out["relogin_batches_active"] = 0
         inspection_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sub2_inspection_findings'").fetchone()
