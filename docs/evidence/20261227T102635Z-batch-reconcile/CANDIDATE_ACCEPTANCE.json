@@ -1,0 +1,147 @@
+{
+  "release_id": "20261227T102635Z-batch-reconcile",
+  "rollback_release": "/opt/openai-login/releases/20261226T105452Z-durable-batches",
+  "binary_sha256": "c63eb99881a0bd350b81032efb0e41ac23958d80d95bc13d7a531f483c91349e",
+  "admin_guard": {
+    "/": 303,
+    "/login": 200,
+    "/api/history": 401,
+    "/api/login/stream": 401
+  },
+  "ready": {
+    "database_ready": true,
+    "status": "ready",
+    "sub2_configured": false
+  },
+  "health": {
+    "max_concurrent": 1,
+    "status": "ok",
+    "sub2_configured": false,
+    "time": "2026-12-27T10:28:06Z"
+  },
+  "recovery_settings": {
+    "success": true,
+    "enabled": false,
+    "auto_recovery_enabled": false,
+    "running": false,
+    "blocked_reason": "Sub2 恢复服务未配置",
+    "interval_seconds": 60,
+    "recheck_overdue_seconds": null,
+    "inspection": {
+      "destination": "",
+      "attempt_seq": 0,
+      "complete_seq": 0,
+      "complete": false,
+      "unresolved_writes": null,
+      "last_complete_at": null,
+      "counts": null,
+      "alerts": [
+        "巡检未配置"
+      ],
+      "scope": {
+        "mode": "observe",
+        "category": "",
+        "remote_id": 0
+      }
+    },
+    "monitor_instance": "GJQP2KTNFRYJIN6O64JZ3QKJDS",
+    "scan_seq": 0,
+    "last_scan": null,
+    "last_effective_seq": 0,
+    "last_effective_at": null,
+    "last_scan_at": null,
+    "next_scan_at": null,
+    "scanning": false,
+    "last_error": "",
+    "auto_check_batch_id": "",
+    "summary": ""
+  },
+  "candidate_database_integrity": "ok",
+  "candidate_runtime": {
+    "release": "/opt/openai-login/releases/20261227T102635Z-batch-reconcile",
+    "smoke": "/opt/openai-login/releases/20261227T102635Z-batch-reconcile/kkai-auth-login-smoke",
+    "output_file": "/opt/openai-login/releases/20261227T102635Z-batch-reconcile/CANDIDATE_RUNTIME.txt",
+    "returncode": 0
+  },
+  "rollback_runtime": {
+    "release": "/opt/openai-login/releases/20261226T105452Z-durable-batches",
+    "smoke": "/opt/openai-login/releases/20261226T105452Z-durable-batches/kkai-auth-login-smoke",
+    "output_file": "/opt/openai-login/releases/20261227T102635Z-batch-reconcile/ROLLBACK_RUNTIME.txt",
+    "returncode": 0
+  },
+  "workspace_migration": {
+    "migration_id": "workspace-reclassification-v1",
+    "preview_sha256": "95f31c51062be755d0e5a67c65c5d8600c433694835daa0e92e0619eb3982e26",
+    "backup_sha256": "7551d61f4bb6c7090bf7a42f2583532274d1477897437e3e8c361b6df0258578",
+    "counts": {
+      "correct": 19,
+      "locked": 316,
+      "isolate_bindings": 0
+    },
+    "mode": "already_applied",
+    "script_sha256": "357091c073300d57c12725acf9f0bd78863bfd3a9318c72996a502370cef27ac"
+  },
+  "rollback_compatibility": {
+    "ready": {
+      "database_ready": true,
+      "status": "ready",
+      "sub2_configured": false
+    },
+    "health": {
+      "max_concurrent": 1,
+      "status": "ok",
+      "sub2_configured": false,
+      "time": "2026-12-27T10:28:39Z"
+    },
+    "process": {
+      "pid": 696216,
+      "image_integration_disabled": true,
+      "sub2_integration_disabled": true
+    },
+    "behavior": {
+      "mode": "image_disabled_direct_accounts_read_only",
+      "binary_sha256": "899e9de492e318c16f41418576eb37fe9d1f7dec1d547d767338b842c9055bdb",
+      "protected_sha256": "6b33af23ba42d1f21e308575e37ed62558b8697b7e90e04e9f66cf497c23ca8c",
+      "protected_counts": {
+        "account_credential_repairs": 0,
+        "accounts": 985,
+        "image_bindings": 986,
+        "image_tasks": 3416,
+        "login_attempts": 14
+      },
+      "direct_credential_http": [
+        500,
+        500,
+        500
+      ],
+      "ordinary_credential_http": 200,
+      "ordinary_credential_revision": 1,
+      "protected_state_unchanged": true
+    },
+    "upgrade_after_explicit_release": {
+      "database_ready": true,
+      "status": "ready",
+      "sub2_configured": false
+    }
+  },
+  "static_sha256": {
+    "/": {
+      "status": 200,
+      "sha256": "01464ad03b51b2cb6b08068f7fd7b2381874cd9aad9681d7aec74809c7d9ab35"
+    },
+    "/api/client.js": {
+      "status": 200,
+      "sha256": "d1dc34a6310881b0d0386a1fe9b95882da9e63c24d9164c05f57b8b6ff184faf"
+    },
+    "/api/image-batch-login.js": {
+      "status": 200,
+      "sha256": "038b06e551cac613aefe8e35ad3237c69ec2c9c6907ad20cfa10b32a66caf541"
+    },
+    "/api/relogin-batches.js": {
+      "status": 200,
+      "sha256": "e0b150d8b017bd366ba606bbb70dfef381b0d07b113be8f7b4a20f0af60d4890"
+    }
+  },
+  "candidate_pid": 691923,
+  "batch_worker_disabled": true
+}
