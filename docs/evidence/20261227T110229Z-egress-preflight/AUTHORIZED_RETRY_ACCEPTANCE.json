@@ -1,0 +1,83 @@
+{
+  "checked_at": "2026-12-27T11:51:29.288527+00:00",
+  "release_id": "20261227T110229Z-egress-preflight",
+  "batch_id": 8,
+  "parent_id": 7,
+  "state": "completed",
+  "counts": {
+    "success": 3
+  },
+  "items": [
+    {
+      "account_id": 3928,
+      "remote_id": 18100,
+      "state": "success",
+      "attempt_id": 7058,
+      "delivery_id": 1809,
+      "attempt_state": "success",
+      "attempt_error_code": null,
+      "recovery_id": 5188,
+      "recovery_state": "completed",
+      "recovery_error_code": "",
+      "remote_status": "active",
+      "schedulable": true,
+      "egress_revision": 8,
+      "route_ids": [
+        198
+      ],
+      "primary_route_id": 198,
+      "group_ids": [
+        13
+      ],
+      "observed_ip": "104.223.77.152"
+    },
+    {
+      "account_id": 3911,
+      "remote_id": 18081,
+      "state": "success",
+      "attempt_id": 7059,
+      "delivery_id": 1810,
+      "attempt_state": "success",
+      "attempt_error_code": null,
+      "recovery_id": 5189,
+      "recovery_state": "completed",
+      "recovery_error_code": "",
+      "remote_status": "active",
+      "schedulable": true,
+      "egress_revision": 8,
+      "route_ids": [
+        198
+      ],
+      "primary_route_id": 198,
+      "group_ids": [
+        13
+      ],
+      "observed_ip": "104.223.77.152"
+    },
+    {
+      "account_id": 3909,
+      "remote_id": 18083,
+      "state": "success",
+      "attempt_id": 7060,
+      "delivery_id": 1811,
+      "attempt_state": "success",
+      "attempt_error_code": null,
+      "recovery_id": 5190,
+      "recovery_state": "completed",
+      "recovery_error_code": "",
+      "remote_status": "active",
+      "schedulable": true,
+      "egress_revision": 8,
+      "route_ids": [
+        198
+      ],
+      "primary_route_id": 198,
+      "group_ids": [
+        13
+      ],
+      "observed_ip": "104.223.77.152"
+    }
+  ],
+  "authorized_retries_per_account": 1,
+  "historical_preflight_trigger_reproduced": false
+}
