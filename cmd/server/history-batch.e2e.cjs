@@ -75,6 +75,13 @@ const http=require('node:http'),fs=require('node:fs'),path=require('node:path'),
   await new Promise(resolve=>setTimeout(resolve,3400));assert.equal(await page.locator('[data-expand="2"]').evaluate(el=>el===document.activeElement),true);
   assert.equal(await page.locator('#batchResultFilter').inputValue(),'success');assert.equal(await page.locator('[data-expanded="2"]').isVisible(),true);
   await page.locator('#batchResultFilter').selectOption('all');
+  batch.items[2].state='failed';batch.items[2].message='自动核对完成，当前绑定为其他出口；上次登录失败，等待项可继续';
+  batch.items[2].events.push({at:Date.now(),stage:'failed',message:batch.items[2].message});
+  await page.locator('#batchRefresh').click();
+  await page.locator('[data-item="3"] [data-message]').filter({hasText:'本次登录失败并已结束'}).waitFor();
+  await page.locator('[data-expand="3"]').click();
+  assert.doesNotMatch(await page.locator('[data-expanded="3"]').innerText(),/等待项可继续/);
+  await page.locator('[data-expand="3"]').click();
   batch.items[2].state='waiting';batch.items[2].related_batch_id=1;batch.items[2].message='等待原任务自动核对';
   await page.waitForResponse(r=>r.url()===origin+'/api/relogin-batches/1');
   await page.locator('[data-item="3"] [data-status]').filter({hasText:'等待原任务'}).waitFor();

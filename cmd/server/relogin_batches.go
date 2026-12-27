@@ -234,6 +234,10 @@ func (s *reloginBatchService) execute(b store.ReloginBatch, i *store.ReloginBatc
 }
 func (s *reloginBatchService) loginFailure(b store.ReloginBatch, i *store.ReloginBatchItem, code, message string) error {
 	i.Code = code
+	_, preflight := historyEgressPreflightReasons[code]
+	if preflight {
+		message = (&historyEgressPreflightError{Code: code}).Error()
+	}
 	state := "failed"
 	if code == "email_verification_required" {
 		state = "email_skipped"
@@ -246,11 +250,11 @@ func (s *reloginBatchService) loginFailure(b store.ReloginBatch, i *store.Relogi
 	if err != nil {
 		return err
 	}
-	if current.State == "canceling" && state != "email_skipped" {
+	if current.State == "canceling" && state != "email_skipped" && !preflight {
 		state = "review"
 		message = "已停止本次登录；已改绑的 IP 保留，请核对账号状态"
 	}
-	if code == "egress_unavailable" && b.RouteID > 0 && current.State == "running" {
+	if (code == "egress_unavailable" || code == "egress_proxy_unavailable") && b.RouteID > 0 && current.State == "running" {
 		if err = s.store.ControlReloginBatch(s.ctx, b.ID, "pause", "所选出口连接或公网 IP 核验失败，已暂停后续账号；修复后继续"); err != nil {
 			return err
 		}

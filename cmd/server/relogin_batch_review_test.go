@@ -66,7 +66,10 @@ func TestReloginBatchAutomaticReviewAndResume(t *testing.T) {
 			if old.Items[0].State != "failed" || old.Items[0].ReviewedAt == 0 || *calls != 0 || f.applyCalls != 0 {
 				t.Fatal("review did not settle read-only", old.Items[0].Message, *calls)
 			}
-			if outcome == "egress_change_unconfirmed" && !strings.Contains(old.Items[0].Message, "绑定已生效") {
+			if strings.Contains(old.Items[0].Message, "等待项可继续") {
+				t.Fatal("review must not imply that the failed item will run again")
+			}
+			if outcome == "egress_change_unconfirmed" && !strings.Contains(old.Items[0].Message, "当前绑定与所选出口一致") {
 				t.Fatal(old.Items[0].Message)
 			}
 			if err = s.step(); err != nil {

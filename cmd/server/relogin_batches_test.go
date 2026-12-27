@@ -295,3 +295,36 @@ func TestReloginBatchChangedLoginCredentialsBlocked(t *testing.T) {
 		t.Fatal("stale credentials used or overwritten", *calls, b.Items[0].Code, err)
 	}
 }
+
+// A known rejection before the PUT has no uncertain remote operation to review.
+// Its fixed reason must survive persistence and restart reconciliation.
+func TestReloginBatchEgressPreflightFailure(t *testing.T) {
+	f, s, calls := batchFixture(t)
+	ctx := context.Background()
+	b := createBatchHTTP(t, s, f.account.ID)
+	f.mu.Lock()
+	f.detailStatus, f.schedule = "active", false
+	f.mu.Unlock()
+	if err := s.step(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.store.GetReloginBatch(ctx, b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := b.Items[0]
+	if *calls != 0 || i.State != "failed" || i.Code != "egress_account_paused" || i.ReviewAfter != 0 || !strings.Contains(i.Message, "未发送出口变更，未开始登录") {
+		t.Fatalf("preflight rejection was not settled: state=%s code=%s calls=%d message=%s", i.State, i.Code, *calls, i.Message)
+	}
+	state, code, delivery, err := f.store.ReloginAttemptEvidence(ctx, i)
+	if err != nil || state != "failed" || code != i.Code || delivery != 0 {
+		t.Fatalf("incorrect persisted receipt: %s %s %d %v", state, code, delivery, err)
+	}
+	i.State = "running"
+	if err := s.reconcile(b, &i); err != nil {
+		t.Fatal(err)
+	}
+	if i.State != "failed" || i.Code != code || !strings.Contains(i.Message, "未发送出口变更，未开始登录") {
+		t.Fatal("restart lost preflight evidence", i.State, i.Code, i.Message)
+	}
+}

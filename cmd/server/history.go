@@ -720,6 +720,10 @@ func finishHistoryLogin(ctx context.Context, attempt store.Attempt, autoDeliver 
 }
 
 func describeLoginError(err error) login.LoginErrorInfo {
+	var preflight *historyEgressPreflightError
+	if errors.As(err, &preflight) {
+		return login.LoginErrorInfo{Stage: login.LoginStageProxy, Code: preflight.Code, Message: preflight.Error()}
+	}
 	var egress *recoveryOperationError
 	if errors.As(err, &egress) && (egress.Code == "egress_change_unconfirmed" || egress.Code == "egress_unavailable") {
 		return login.LoginErrorInfo{Stage: login.LoginStageProxy, Code: egress.Code, Message: egress.Error()}

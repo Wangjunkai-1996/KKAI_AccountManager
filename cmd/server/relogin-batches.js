@@ -72,6 +72,14 @@
     }
     function routeName(id) {const r=deliverySettings?.egress_routes?.find(r=>Number(r.id)===id);return r ? `${r.name}${r.public_ip?' · '+r.public_ip:''}` : id ? `出口 #${id}` : '保留各账号原 IP';}
     function groupName(id) {return deliverySettings?.groups?.find(g=>Number(g.id)===id)?.name || (id ? '分组 #'+id : '保留各账号原分组');}
+    // Older releases stored a promise about waiting work even when none existed.
+    function itemMessage(message) {
+        return ({
+            '自动核对完成，当前绑定为其他出口；上次登录失败，等待项可继续':'自动核对完成，当前绑定为其他出口，本次登录失败并已结束',
+            '自动核对完成，所选出口绑定已生效；上次登录失败，等待项可继续':'自动核对完成，当前绑定与所选出口一致，本次登录失败并已结束',
+            '自动核对完成，上次登录失败，等待项可继续':'自动核对完成，本次登录失败并已结束'
+        })[message] || message;
+    }
     function renderDetail() {
         const b = batch;
         text('batchTitle',`批次 #${b.id}`);text('batchState',((b.state==='completed' && b.counts.review) ? '后台核对中' : labels[b.state] || b.state));
@@ -94,8 +102,8 @@
             row.querySelector('[data-ids]').textContent=`AUTH #${i.account_id} · 原 Sub2 #${i.binding.expected_remote_account_id||'未确认'}`;
             const status=row.querySelector('[data-status]');status.textContent=labels[i.state]||i.state;status.dataset.state=i.state;
             const review = i.state === 'review';
-            const finding = (i.message || '等待后台自动核对') + (i.reviewed_at ? `（上次核对 ${time(i.reviewed_at)}）` : '');
-            row.querySelector('[data-message]').textContent=review ? finding : i.state==='canceled'?'已取消，未开始处理':i.message || stageLabels[i.stage] || i.stage;
+            const finding = (itemMessage(i.message) || '等待后台自动核对') + (i.reviewed_at ? `（上次核对 ${time(i.reviewed_at)}）` : '');
+            row.querySelector('[data-message]').textContent=review ? finding : i.state==='canceled'?'已取消，未开始处理':itemMessage(i.message) || stageLabels[i.stage] || i.stage;
             row.querySelector('[data-ip]').textContent=i.observed_ip?`登录实测 ${i.observed_ip}`:i.expected_ip?`目标 ${i.expected_ip} · 尚未实测`:'IP 待核验';
             row.querySelector('[data-group]').textContent=`绑定出口 ${i.bound_route_id?'#'+i.bound_route_id:'待核对'} · ${i.group_ids?.length?i.group_ids.map(groupName).join('、'):'原分组待核对'}`;
             row.querySelector('[data-expand]').setAttribute('aria-expanded',String(expanded.has(i.id)));
@@ -103,7 +111,7 @@
             if(expanded.has(i.id)){
                 if(!detail){detail=document.createElement('tr');detail.className='batch-expanded';detail.dataset.expanded=i.id;row.after(detail);}
                 detail.hidden=row.hidden;
-                const html=`<td colspan="5"><dl><dt>账号</dt><dd>${esc(i.email)}</dd><dt>阶段</dt><dd>${esc(labels[i.stage]||stageLabels[i.stage]||i.stage)}</dd><dt>IP 核验</dt><dd>目标：${esc(i.expected_ip||'未知')}；登录实测：${esc(i.observed_ip||'未核验')}；回读绑定出口：${i.bound_route_id?'#'+i.bound_route_id:'未核验'}${i.state==='success'?' · 一致':''}</dd><dt>分组</dt><dd>${esc(i.group_ids?.map(groupName).join('、')||'待核对')}</dd>${i.related_batch_id?`<dt>原任务</dt><dd><button type="button" class="btn-secondary" data-related-batch="${i.related_batch_id}">查看批次 #${i.related_batch_id}</button></dd>`:''}<dt>回执</dt><dd>登录 #${i.attempt_id||'未开始'} · ${i.delivery_id?'交付 #'+i.delivery_id:'批次未记录交付编号'}</dd>${review?`<dt>自动核对</dt><dd>${esc(finding)}</dd>`:''}</dl><ol>${(i.events||[]).map(e=>`<li><time>${esc(time(e.at))}</time>${esc(e.message)}</li>`).join('')}</ol><div class="batch-inline"><button type="button" class="btn-secondary" data-account="${i.account_id}">${i.state==='email_skipped'?'去账号表填写验证码':'查看账号'}</button></div></td>`;
+                const html=`<td colspan="5"><dl><dt>账号</dt><dd>${esc(i.email)}</dd><dt>阶段</dt><dd>${esc(labels[i.stage]||stageLabels[i.stage]||i.stage)}</dd><dt>IP 核验</dt><dd>目标：${esc(i.expected_ip||'未知')}；登录实测：${esc(i.observed_ip||'未核验')}；回读绑定出口：${i.bound_route_id?'#'+i.bound_route_id:'未核验'}${i.state==='success'?' · 一致':''}</dd><dt>分组</dt><dd>${esc(i.group_ids?.map(groupName).join('、')||'待核对')}</dd>${i.related_batch_id?`<dt>原任务</dt><dd><button type="button" class="btn-secondary" data-related-batch="${i.related_batch_id}">查看批次 #${i.related_batch_id}</button></dd>`:''}<dt>回执</dt><dd>登录 #${i.attempt_id||'未开始'} · ${i.delivery_id?'交付 #'+i.delivery_id:'批次未记录交付编号'}</dd>${review?`<dt>自动核对</dt><dd>${esc(finding)}</dd>`:''}</dl><ol>${(i.events||[]).map(e=>`<li><time>${esc(time(e.at))}</time>${esc(itemMessage(e.message))}</li>`).join('')}</ol><div class="batch-inline"><button type="button" class="btn-secondary" data-account="${i.account_id}">${i.state==='email_skipped'?'去账号表填写验证码':'查看账号'}</button></div></td>`;
                 if(detail._content!==html){
                     const focused=detail.contains(document.activeElement)?document.activeElement.dataset:null;
                     detail.innerHTML=html;detail._content=html;

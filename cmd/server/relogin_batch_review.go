@@ -105,13 +105,13 @@ func (s *reloginBatchService) reviewDue() error {
 			if status.PrimaryRouteID == 0 && status.LegacyProxyID == 0 {
 				return s.finish(&i, "review", "出口信息暂时不完整，后台稍后自动重查")
 			}
-			message := "自动核对完成，当前绑定为其他出口；上次登录失败，等待项可继续"
+			message := "自动核对完成，当前绑定为其他出口，本次登录失败并已结束"
 			if status.PrimaryRouteID == i.RouteID {
-				message = "自动核对完成，所选出口绑定已生效；上次登录失败，等待项可继续"
+				message = "自动核对完成，当前绑定与所选出口一致，本次登录失败并已结束"
 			}
 			return s.finish(&i, "failed", message)
 		}
-		return s.finish(&i, "failed", "自动核对完成，上次登录失败，等待项可继续")
+		return s.finish(&i, "failed", "自动核对完成，本次登录失败并已结束")
 	}
 	return s.finish(&i, "review", "登录结果尚未确定，后台稍后自动重查")
 }

@@ -16,7 +16,7 @@ import (
 )
 
 func TestHistorySelectedEgress(t *testing.T) {
-	for _, mode := range []string{"success", "same route", "revision changed", "write conflict", "readback mismatch", "revision unchanged", "concurrency changed", "proxy changed", "proxy unavailable", "direct"} {
+	for _, mode := range []string{"success", "error paused", "active paused", "disabled", "schedule unknown", "identity changed", "revision missing", "revision changed", "detail unavailable", "concurrency invalid", "same route", "write conflict", "readback mismatch", "revision unchanged", "concurrency changed", "proxy changed", "proxy unavailable", "direct"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newRecoveryFixture(t, true)
 			ctx := context.Background()
@@ -41,6 +41,10 @@ func TestHistorySelectedEgress(t *testing.T) {
 						return
 					}
 					reads++
+					if mode == "detail unavailable" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					rec := httptest.NewRecorder()
 					f.handle(rec, r)
 					var envelope struct{ Data map[string]any }
@@ -49,6 +53,20 @@ func TestHistorySelectedEgress(t *testing.T) {
 					}
 					d := envelope.Data
 					d["egress_revision"] = 7
+					switch mode {
+					case "error paused":
+						d["status"], d["schedulable"] = "error", false
+					case "active paused":
+						d["status"], d["schedulable"] = "active", false
+					case "disabled":
+						d["status"] = "disabled"
+					case "schedule unknown":
+						delete(d, "schedulable")
+					case "identity changed":
+						d["credentials"].(map[string]any)["email"] = "different@example.test"
+					case "revision missing":
+						delete(d, "egress_revision")
+					}
 					if writes > 0 && mode != "revision unchanged" {
 						d["egress_revision"] = 8
 					}
@@ -61,6 +79,9 @@ func TestHistorySelectedEgress(t *testing.T) {
 					}
 					d["egress_mode"] = "pool"
 					concurrency := 4
+					if mode == "concurrency invalid" {
+						concurrency = 0
+					}
 					if writes > 0 && mode == "concurrency changed" {
 						concurrency = 5
 					}
@@ -95,7 +116,7 @@ func TestHistorySelectedEgress(t *testing.T) {
 				return login.ProxyCheckResult{Reachable: mode != "proxy unavailable"}, nil
 			}
 			err := f.service.sub2.changeHistoryEgress(ctx, f.account, expected, 2, 7, "http://selected.example:8080", check)
-			if mode == "success" {
+			if mode == "success" || mode == "error paused" {
 				if err != nil || writes != 1 || reads != 2 {
 					t.Fatalf("write/readback failed: %v %d %d", err, writes, reads)
 				}
@@ -108,10 +129,21 @@ func TestHistorySelectedEgress(t *testing.T) {
 					t.Fatal("unsafe change accepted")
 				}
 				info := describeLoginError(err)
-				if info.Code != "egress_change_unconfirmed" || info.Stage != login.LoginStageProxy || info.Retryable {
+				preflightCodes := map[string]string{
+					"active paused": "egress_account_paused", "disabled": "egress_account_disabled",
+					"schedule unknown": "egress_schedule_unknown", "identity changed": "egress_identity_changed",
+					"revision missing": "egress_revision_unavailable", "revision changed": "egress_revision_changed",
+					"detail unavailable": "egress_status_unavailable", "concurrency invalid": "egress_concurrency_invalid",
+					"proxy unavailable": "egress_proxy_unavailable", "direct": "egress_proxy_unavailable",
+				}
+				wantCode := preflightCodes[mode]
+				if wantCode == "" {
+					wantCode = "egress_change_unconfirmed"
+				}
+				if info.Code != wantCode || info.Stage != login.LoginStageProxy || info.Retryable {
 					t.Fatalf("egress failure lost its manual retry classification: %+v", info)
 				}
-				if (mode == "revision changed" || mode == "proxy unavailable" || mode == "direct") && writes != 0 {
+				if preflightCodes[mode] != "" && writes != 0 {
 					t.Fatal("unexpected mutation")
 				}
 			}
