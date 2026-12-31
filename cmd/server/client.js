@@ -276,6 +276,9 @@ let historyAccounts = [];
 let processing = false;
 let loginBatchController = null;
 let startBatchInFlight = false;
+const loginReceiptStorageKey = 'auth-login-pending-v1';
+const loginRequestPattern = /^login-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+let loginReceiptQuery = null;
 let historyLoading = false;
 let historyLoadPromise = null;
 let historyRefreshRequested = null;
@@ -1088,7 +1091,8 @@ startBtn.addEventListener('click', async () => {
             alert(`输入检查未通过：${report.errors.length} 行格式错误，${report.duplicates.length} 行重复。请修正后再开始。`);
             return;
         }
-        const unresolvedEmails = new Set(accounts.filter(account => account.status === 'checking')
+        await reconcileStoppedAccounts();
+        const unresolvedEmails = new Set(accounts.filter(account => account.status === 'checking' && !account.retrySameRequest)
             .map(account => account.email.toLowerCase()));
         if (report.accounts.some(account => unresolvedEmails.has(account.email.toLowerCase()))) {
             alert('有账号的上次登录结果尚未核对，请先点击“核对结果”并查看账号历史。');
@@ -1105,7 +1109,8 @@ startBtn.addEventListener('click', async () => {
         }
         if (processing || historyBatchRunning) return;
 
-        accounts = report.accounts.map((account, index) => ({
+        const pending = accounts.filter(account => account.status === 'checking' || account.retrySameRequest);
+        const targets = report.accounts.map((account, index) => ({
             id: index,
             email: account.email,
             password: account.password,
@@ -1116,11 +1121,15 @@ startBtn.addEventListener('click', async () => {
             result: null,
             plusBatch,
             autoDeliver,
-            deliveryOptions: autoDeliver ? copyDeliveryOptions(autoDeliveryOptions) : null
+            deliveryOptions: autoDeliver ? copyDeliveryOptions(autoDeliveryOptions) : null,
+            ...resumeLoginRequest(pending.find(item => item.retrySameRequest && item.email.toLowerCase() === account.email.toLowerCase()))
         }));
+        const remaining = pending.filter(item => !targets.some(target => target.requestKey === item.requestKey));
+        accounts = remaining.length ? [...targets, ...remaining] : targets;
+        accounts.forEach((account, index) => { account.id = index; });
 
         results = [];
-        await runAccounts(accounts);
+        await runAccounts(targets);
     } finally {
         startBatchInFlight = false;
         window.ImageBatchLogin?.render();
@@ -1144,7 +1153,7 @@ stopBtn.addEventListener('click', () => {
 
 window.recheckStoppedAccount = async function(id) {
     if (processing || historyBatchRunning || !accounts.some(account => account.id === id && account.status === 'checking')) return;
-    await loadHistory();
+    await reconcileStoppedAccounts();
 };
 
 retryFailedBtn.addEventListener('click', () => {
@@ -1160,7 +1169,8 @@ window.retryAccount = function(id) {
 };
 
 function canRetryLogin(account) {
-    return ['error', 'stopped'].includes(account.status) && !deterministicStopReason(account);
+    return ['error', 'stopped'].includes(account.status) && Boolean(account.password) &&
+        !account.loginReceipt?.saved_attempt_id && !deterministicStopReason(account);
 }
 
 async function loadHistory({ background = false, full = false, force = false } = {}) {
@@ -1260,7 +1270,7 @@ async function loadHistorySnapshot(full, force) {
             if (terminalHistoryAccount(account)) historyRefreshTokens.delete(account.id);
             account.refreshToken = historyRefreshTokens.get(account.id) || '';
         }
-        reconcileStoppedAccounts();
+        await reconcileStoppedAccounts();
         const availableIDs = new Set(historyAccounts.map(account => account.id));
         historySelectedIDs.forEach(id => {
             if (!availableIDs.has(id)) historySelectedIDs.delete(id);
@@ -1403,6 +1413,7 @@ function historyRefreshDelay() {
 }
 
 async function pollHistory() {
+    if (!processing && !document.hidden && !adminSessionExpired) await reconcileStoppedAccounts();
     if (viewingFreeAccounts() || document.hidden || historyLoading || historyRefreshPolling || (processing && !accounts.some(account => account.status === 'success' && account.autoDeliver)) || historyBatchRunning || Date.now() < historyRefreshAt) return;
     historyRefreshPolling = true;
     try {
@@ -1496,6 +1507,11 @@ function renderInspectionSummary() {
         }
     } else {
         parts.push('本轮远端账号数及异常数未知');
+    }
+    const progress = report?.progress;
+    if (progress && ['completed_pages', 'total_pages', 'completed_rows', 'total_rows'].every(key => Number.isSafeInteger(progress[key]) && progress[key] >= 0)) {
+        parts.push(`盘点已读 ${progress.completed_rows} / ${progress.total_rows} 个账号，已完成 ${progress.completed_pages} / ${progress.total_pages} 页`);
+        if (progress.last_progress_at) parts.push('最近推进 ' + formatHistoryTime(progress.last_progress_at));
     }
     const writes = report?.unresolved_writes;
     parts.push('写回未确认 ' + (Number.isSafeInteger(writes) && writes >= 0 ? writes : '未知'));
@@ -1721,17 +1737,27 @@ function renderDeliveryOptionsSummary() {
 function renderDeliveryEgressHint() {
     const first = selectedEgressRouteIDs[0];
     const route = deliverySettings?.egress_routes?.find(item => Number(item.id) === first);
-    deliveryEgressHint.textContent = first && deliverySettings?.egress_available === false
-        ? '暂时无法读取 Sub2 出口；已有选择恢复后才能提交。'
+    deliveryEgressHint.textContent = deliverySettings?.egress_available === false
+        ? '出口目录读取失败；关闭后重新打开可重试，已有出口选择暂不能提交。'
         : first ? `${route?.name || `出口 #${first}`} 用于登录；其余出口由 Sub2 调度。`
             : '不选时登录使用服务器默认网络；Sub2 使用其默认出口。';
+    if (deliverySettings?.egress_available !== false && deliverySettings?.egress_checked_at) {
+        deliveryEgressHint.textContent += ' 目录读取于 ' + formatHistoryTime(deliverySettings.egress_checked_at) + '；提交时会重新核对。';
+    }
     deliveryEgressRoutes.querySelectorAll('[data-egress-primary]').forEach(marker => {
         marker.hidden = Number(marker.dataset.egressPrimary) !== first;
     });
 }
 
 function selectableDeliveryEgress(route) {
-    return route?.eligible === true && route.kind !== 'direct' && (!route.protocol || String(route.protocol).toLowerCase() === 'http');
+    if (typeof route?.selectable === 'boolean') return route.selectable;
+    return route?.eligible === true && (route.kind === 'direct' || (!route.protocol || String(route.protocol).toLowerCase() === 'http'));
+}
+
+function deliveryEgressReason(route) {
+    if (deliverySettings?.egress_available === false) return '出口目录读取失败，请重新打开重试';
+    if (selectableDeliveryEgress(route)) return '';
+    return route?.unavailable_reason || '出口状态无法确认，请重新读取或选择其他出口';
 }
 
 function deliveryEgressSelectionInvalid(ids) {
@@ -1829,7 +1855,7 @@ function chooseDeliveryOptions(message = '为接下来的登录批次设置交�
         selectedEgressRouteIDs = [...(options.egress_route_ids || [])];
         const routes = [...(deliverySettings.egress_routes || [])];
         for (const id of selectedEgressRouteIDs) if (!routes.some(route => Number(route.id) === id)) routes.push({ id, name: `出口 #${id}`, eligible: false });
-        deliveryEgressRoutes.innerHTML = routes.map(route => `<label class="delivery-group-option"><input type="checkbox" data-delivery-route="${Number(route.id)}" ${selectedEgressRouteIDs.includes(Number(route.id)) ? 'checked' : ''} ${selectableDeliveryEgress(route) && deliverySettings.egress_available !== false || selectedEgressRouteIDs.includes(Number(route.id)) ? '' : 'disabled'}><span>${escapeHTML(route.name || `出口 #${route.id}`)}${route.public_ip ? ` · ${escapeHTML(route.public_ip)}` : ''}${selectableDeliveryEgress(route) ? '' : ' · 不可用'}</span><strong class="delivery-primary-badge" data-egress-primary="${Number(route.id)}" ${selectedEgressRouteIDs[0] === Number(route.id) ? '' : 'hidden'}>登录使用</strong></label>`).join('');
+        deliveryEgressRoutes.innerHTML = routes.map(route => `<label class="delivery-group-option"><input type="checkbox" data-delivery-route="${Number(route.id)}" ${selectedEgressRouteIDs.includes(Number(route.id)) ? 'checked' : ''} ${selectableDeliveryEgress(route) && deliverySettings.egress_available !== false || selectedEgressRouteIDs.includes(Number(route.id)) ? '' : 'disabled'}><span>${escapeHTML(route.name || `出口 #${route.id}`)}${route.public_ip ? ` · ${escapeHTML(route.public_ip)}` : ''}${deliveryEgressReason(route) ? ' · ' + escapeHTML(deliveryEgressReason(route)) : ''}</span><strong class="delivery-primary-badge" data-egress-primary="${Number(route.id)}" ${selectedEgressRouteIDs[0] === Number(route.id) ? '' : 'hidden'}>登录使用</strong></label>`).join('');
         renderDeliveryEgressHint();
         deliveryFingerprintMode.value = options.fingerprint_mode;
         deliveryPriority.value = String(options.priority);
@@ -2288,7 +2314,12 @@ function loginBlockLabel(code) {
         email_verification_required: '需要邮箱验证码 · 已停止自动重试',
         phone_verification_required: '需要手机/短信验证 · 已停止自动重试',
         password_rejected: '密码错误 · 已停止自动重试',
-        totp_rejected: 'TOTP 验证码被拒绝 · 已停止自动重试',
+        totp_rejected: 'TOTP 验证失败，请更新账号资料后重新登录',
+        invalid_totp: 'TOTP 验证失败，请更新账号资料后重新登录',
+        incorrect_totp: 'TOTP 验证失败，请更新账号资料后重新登录',
+        account_deactivated: '账号已被官方停用，请通过官方渠道核实',
+        account_deleted: '账号已被官方删除',
+        account_discarded: '账号已在本系统退役，请核对退役原因',
         verification_code_rejected: '验证码被拒绝，验证类型待确认 · 已停止自动重试',
         credentials_rejected: '登录凭据被拒绝 · 已停止自动重试',
         auth_page_timeout_exhausted: '认证页面等待超时 · 已停止自动重试'
@@ -2941,27 +2972,128 @@ async function syncLoginDeliveries() {
     renderStatus();
 }
 
-function reconcileStoppedAccounts() {
-    for (const account of accounts.filter(item => item.status === 'checking')) {
-        const row = historyAccounts.find(item => item.email.toLowerCase() === account.email.toLowerCase());
-        if (!row || !['active', 'failed', 'error', 'interrupted'].includes(row.status)) continue;
-        // History timestamps have one-second precision; the attempt count also
-        // guards against mistaking a pre-existing row for this canceled login.
-        const startedAt = Math.floor(account.startTime / 1000) * 1000;
-        const lastAttemptAt = Date.parse(row.lastAttemptAt);
-        if (!Number.isFinite(lastAttemptAt) || lastAttemptAt < startedAt ||
-            row.attemptCount <= (account.historyAttemptCount ?? -1)) continue;
-        if (row.status === 'active' && Date.parse(row.lastSuccessAt) >= startedAt) {
-            account.status = 'success';
-            account.historyID = row.id;
-            account.message = '登录结果已保存，请在账号历史查看；令牌未返回本页';
-        } else if (row.status !== 'active') {
-            account.status = 'stopped';
-            account.message = '登录已结束，历史中没有本次成功结果，可重试';
+function newLoginRequestKey() {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = bytes[6] & 15 | 64;
+    bytes[8] = bytes[8] & 63 | 128;
+    const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    return `login-${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+}
+
+function resumeLoginRequest(account) {
+    if (!account) return {};
+    return { requestKey: account.requestKey, requestOptions: account.requestOptions, retrySameRequest: true,
+        autoDeliver: account.requestOptions?.auto_deliver === true,
+        plusBatch: account.requestOptions?.plus_batch || null,
+        deliveryOptions: account.requestOptions?.delivery_options || null };
+}
+
+// Persist only the request identity and non-secret choices. Passwords, mailbox
+// URLs, proxy URLs and tokens remain in memory; reload only queries receipts.
+function persistLoginRequests() {
+    const pending = accounts.filter(account => account.requestKey && (account.requestMayHaveStarted || account.retrySameRequest))
+        .map(account => ({ request_key: account.requestKey, email: account.email, options: account.requestOptions }));
+    try {
+        if (pending.length) window.sessionStorage.setItem(loginReceiptStorageKey, JSON.stringify(pending));
+        else window.sessionStorage.removeItem(loginReceiptStorageKey);
+        return true;
+    } catch (_) { return false; }
+}
+
+function restoreLoginRequests() {
+    try {
+        const pending = JSON.parse(window.sessionStorage.getItem(loginReceiptStorageKey) || '[]');
+        if (!Array.isArray(pending)) return;
+        const seen = new Set();
+        for (const item of pending) {
+            if (!loginRequestPattern.test(item?.request_key) || typeof item.email !== 'string' ||
+                !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(item.email) || seen.has(item.request_key)) continue;
+            seen.add(item.request_key);
+            const options = item.options || {};
+            accounts.push({ id: accounts.length, email: item.email, requestKey: item.request_key,
+                requestOptions: { auto_deliver: options.auto_deliver === true,
+                    ...(options.plus_batch ? {plus_batch: options.plus_batch} : {}),
+                    ...(options.delivery_options ? {delivery_options: options.delivery_options} : {}) },
+                status: 'checking', requestMayHaveStarted: true, message: '已恢复请求编号，正在核对登录结果' });
         }
+    } catch (_) { /* No login is submitted by restoration. */ }
+}
+
+function applyLoginReceipt(account, receipt) {
+    if (!receipt || receipt.request_key !== account.requestKey ||
+        !['running', 'succeeded', 'failed', 'interrupted'].includes(receipt.state) ||
+        !['account_id', 'attempt_id', 'saved_attempt_id'].every(key => Number.isSafeInteger(receipt[key]) && receipt[key] >= 0) ||
+        receipt.state === 'succeeded' && (!receipt.saved_attempt_id || receipt.attempt_status !== 'success')) return false;
+    account.loginReceipt = receipt;
+    account.retrySameRequest = false;
+    account.historyID = receipt.account_id ? String(receipt.account_id) : '';
+    account.lastErrorCode = receipt.error_code || '';
+    account.requestMayHaveStarted = receipt.state === 'running';
+    if (receipt.state === 'running') {
+        account.status = 'checking';
+        account.message = '本次请求仍在处理，请稍后核对；不会重复提交';
+    } else if (receipt.state === 'succeeded') {
+        account.manualReason = '';
+        account.requiresAction = false;
+        account.retryable = null;
+        account.status = 'success';
+        account.message = '本次登录结果已保存，请在账号历史查看；令牌未返回本页';
+    } else {
+        account.status = 'stopped';
+        account.message = receipt.saved_attempt_id
+            ? '本次流程已结束，期间曾保存登录结果；请在账号历史核对后续状态'
+            : receipt.state === 'interrupted' ? '本次请求已中断，未保存成功结果，可重新登录' : '本次请求已结束，未保存成功结果，可重新登录';
     }
-    renderStatus();
-    updateStats();
+    if (receipt.state === 'failed') {
+        const code = /^[a-z][a-z0-9_]{0,79}$/.test(receipt.error_code || '') ? receipt.error_code : '';
+        const reason = loginBlockLabel(code) || '登录失败，请核对账号资料或查看登录记录';
+        account.status = 'error';
+        account.message = reason + (code ? '（错误码 ' + code + '）' : '') +
+            (receipt.saved_attempt_id ? '；期间曾保存登录结果，请在账号历史核对后续状态' : '');
+    }
+    if (account.requestConflict) account.message = '请求内容与原提交不同；以下为原请求结果。' + account.message;
+    persistLoginRequests();
+    return true;
+}
+
+async function reconcileStoppedAccounts() {
+    if (loginReceiptQuery) return loginReceiptQuery;
+    const pending = accounts.filter(account => account.status === 'checking' && account.requestKey);
+    if (!pending.length) return;
+    loginReceiptQuery = (async () => {
+        for (let offset = 0; offset < pending.length; offset += 100) {
+            const group = pending.slice(offset, offset + 100);
+            try {
+                const response = await adminFetch('/api/login/requests/query', { method: 'POST',
+                    headers: {'Content-Type': 'application/json'}, cache: 'no-store',
+                    body: JSON.stringify({request_keys: group.map(account => account.requestKey)}), signal: AbortSignal.timeout(15000) });
+                const data = await response.json();
+                if (!response.ok || data.success !== true || !Array.isArray(data.items)) throw new Error();
+                for (const account of group) {
+                    const matches = data.items.filter(item => item.request_key === account.requestKey);
+                    const item = matches.length === 1 ? matches[0] : null;
+                    if (item?.found === true && applyLoginReceipt(account, item.receipt)) continue;
+                    if (item?.found === false && !account.loginReceipt) {
+                        // A late original POST can still arrive. Any explicit
+                        // retry must keep its key and frozen payload.
+                        account.retrySameRequest = true;
+                        account.requestMayHaveStarted = false;
+                        account.status = account.password ? 'stopped' : 'checking';
+                        account.message = account.password ? '暂未查到受理记录，可沿原请求编号重试'
+                            : '暂未查到受理记录；重新输入本批账号后，将沿原请求编号提交';
+                    } else {
+                        account.message = '本次请求回执尚未确认，请稍后再次核对';
+                    }
+                }
+            } catch (_) {
+                for (const account of group) account.message = '回执查询失败，请稍后点击“核对结果”；不会重复提交';
+            }
+        }
+        persistLoginRequests();
+        renderStatus();
+        updateStats();
+    })();
+    try { await loginReceiptQuery; } finally { loginReceiptQuery = null; }
 }
 
 function loginManualAction(account) {
@@ -4745,6 +4877,13 @@ async function runAccounts(targetAccounts) {
         // Retrying a login preserves the delivery choice frozen for that account's batch.
         if (typeof account.autoDeliver !== 'boolean') account.autoDeliver = autoDeliver;
         if (!account.deliveryOptions && frozenOptions) account.deliveryOptions = copyDeliveryOptions(frozenOptions);
+        if (!account.retrySameRequest) {
+            delete account.requestKey;
+            delete account.requestPayload;
+            delete account.requestOptions;
+            delete account.loginReceipt;
+            delete account.requestConflict;
+        }
         account.status = 'pending';
         account.message = '等待处理';
         account.duration = '';
@@ -4777,6 +4916,7 @@ async function runAccounts(targetAccounts) {
         exportBtn.disabled = results.length === 0;
         refreshHistoryBtn.disabled = false;
         window.PlusCost?.finish(accounts);
+        await reconcileStoppedAccounts();
         await loadHistory();
         importSub2Btn.disabled = results.length === 0;
         renderStatus();
@@ -4814,7 +4954,6 @@ async function processAccount(account, proxy, signal) {
     account.status = 'processing';
     account.message = '正在登录...';
     account.startTime = Date.now();
-    account.historyAttemptCount = historyAccounts.find(item => item.email.toLowerCase() === account.email.toLowerCase())?.attemptCount;
     account.requestMayHaveStarted = false;
     renderStatus();
     updateStats();
@@ -4823,7 +4962,11 @@ async function processAccount(account, proxy, signal) {
         const data = await loginAccount(account, proxy, signal);
         account.timings = data.timings || {};
 
-        if (data.success) {
+        if (data.receipt) {
+            if (!applyLoginReceipt(account, data.receipt)) throw new Error('登录回执不匹配，请核对原请求');
+        } else if (data.success) {
+            account.requestMayHaveStarted = false;
+            account.retrySameRequest = false;
             account.manualReason = '';
             account.requiresAction = false;
             account.retryable = null;
@@ -4847,11 +4990,12 @@ async function processAccount(account, proxy, signal) {
             throw new Error(formatLoginError(data, account));
         }
     } catch (error) {
-        account.status = signal.aborted ? (account.requestMayHaveStarted ? 'checking' : 'stopped') : 'error';
-        account.message = signal.aborted ? (account.requestMayHaveStarted
-            ? '登录结果待核对，刷新账号历史后才能重试'
-            : '未开始登录，已停止，可重试') : error.message;
+        account.status = account.requestMayHaveStarted ? 'checking' : signal.aborted ? 'stopped' : 'error';
+        account.message = account.requestMayHaveStarted ? '连接已结束，正在按请求编号核对登录结果'
+            : signal.aborted ? '未开始登录，已停止，可重试' : error.message;
     }
+
+    persistLoginRequests();
 
     account.endTime = Date.now();
     account.duration = ((account.endTime - account.startTime) / 1000).toFixed(1) + 's';
@@ -4869,6 +5013,13 @@ function waitForLoginRetry(delay, signal) {
 }
 
 async function loginAccount(account, proxy, signal) {
+    account.requestKey ||= newLoginRequestKey();
+    account.requestOptions ||= { auto_deliver: account.autoDeliver === true,
+        ...(account.plusBatch ? { plus_batch: account.plusBatch } : {}),
+        ...(account.deliveryOptions ? { delivery_options: account.deliveryOptions } : {}) };
+    account.requestPayload ||= JSON.stringify({ request_key: account.requestKey,
+        email: account.email, password: account.password, totp_secret: account.totp_secret,
+        email_code_url: account.email_code_url, manual_email_code: true, proxy, ...account.requestOptions });
     let response;
     for (let attempt = 0; attempt < 4; attempt++) {
         if (signal.aborted) throw signal.reason;
@@ -4879,34 +5030,30 @@ async function loginAccount(account, proxy, signal) {
         const requestSignal = AbortSignal.any([signal, controller.signal]);
         try {
             account.requestMayHaveStarted = true;
+            if (!persistLoginRequests()) {
+                account.requestMayHaveStarted = false;
+                throw new Error('无法保存请求编号，请允许本页使用会话存储后重试');
+            }
             response = await adminFetch('/api/login/stream', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    email: account.email,
-                    password: account.password,
-                    totp_secret: account.totp_secret,
-                    email_code_url: account.email_code_url,
-                    manual_email_code: true,
-                    proxy,
-                    auto_deliver: account.autoDeliver === true,
-                    ...(account.plusBatch ? { plus_batch: account.plusBatch } : {}),
-                    ...(account.deliveryOptions ? { delivery_options: account.deliveryOptions } : {})
-                }),
+                body: account.requestPayload,
                 signal: requestSignal
             });
         } catch (error) {
             if (signal.aborted) throw signal.reason;
-            if (controller.signal.aborted) throw new Error('登录连接超时，请刷新历史核对结果后再重试');
+            if (controller.signal.aborted) throw new Error('登录连接超时，请按请求编号核对结果');
             throw error;
         } finally {
             clearTimeout(timeout);
         }
         const contentType = response.headers.get('content-type') || '';
         if (response.ok && contentType.includes('text/event-stream')) break;
-        account.requestMayHaveStarted = false;
         const data = contentType.includes('json') ? await response.json() : {};
+        if (data.receipt) return data;
+        if (data.code === 'request_key_conflict') account.requestConflict = true;
         if (response.status === 429 && data.code === 'platform_busy' && attempt < 3) {
+            account.requestMayHaveStarted = false;
             const delay = Number(data.retry_after || response.headers.get('retry-after'));
             if (Number.isFinite(delay) && delay > 0 && delay <= 600) {
                 account.stage = 'queued';
@@ -4915,6 +5062,10 @@ async function loginAccount(account, proxy, signal) {
                 await waitForLoginRetry(delay * 1000, signal);
                 continue;
             }
+        }
+        if (response.status < 500 && contentType.includes('json') && data.code !== 'request_key_conflict') {
+            account.requestMayHaveStarted = false;
+            account.retrySameRequest = true;
         }
         throw new Error(data.message || '登录请求失败（HTTP ' + response.status + '）');
     }
@@ -5405,6 +5556,9 @@ exportBtn.addEventListener('click', () => {
 });
 
 // The image batch keeps its own receipts; switching targets restores the normal login view.
+restoreLoginRequests();
+if (accounts.length) reconcileStoppedAccounts();
+
 window.imageBatchHost = {
     analyze: () => renderAccountPreflight(),
     busy: () => processing || historyBatchRunning || startBatchInFlight,

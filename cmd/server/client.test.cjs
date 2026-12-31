@@ -123,10 +123,16 @@ const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, s
 const location = { hash: '' };
 const window = new Element();
 const browserPreferences = new Map();
+const receiptStorage = new Map(), loginReceipts = new Map();
+const receiptFixture = (key, state = 'running', id = 0) => ({ request_key: key, state,
+    account_id: id, attempt_id: id, saved_attempt_id: state === 'succeeded' ? id : 0,
+    attempt_status: state === 'succeeded' ? 'success' : state === 'running' ? 'running' : 'failed', error_code: '' });
 Object.assign(window, { alert: () => {},
+    sessionStorage: { getItem: key => receiptStorage.get(key) ?? null, setItem: (key, value) => receiptStorage.set(key, value), removeItem: key => receiptStorage.delete(key) },
     localStorage: { getItem: key => browserPreferences.get(key) ?? null, setItem: (key, value) => browserPreferences.set(key, value) },
     history: { state: null, pushState(_state, _title, hash) { location.hash = hash; } } });
 const context = vm.createContext({ document, window, location, console, Event, CustomEvent, AbortController, AbortSignal, TextDecoder, setTimeout, clearTimeout, clearInterval() {},
+    crypto: require('node:crypto').webcrypto,
     navigator: { clipboard: { writeText: async value => { credentialCopies.push(value); } } },
     setInterval: (callback, delay) => { intervals.push({ callback, delay }); return intervals.length; }, CSS: { escape: String },
     fetch: async (url, options = {}) => {
@@ -151,11 +157,15 @@ const context = vm.createContext({ document, window, location, console, Event, C
             return reply;
         }
         if (url === '/health') return response({ max_concurrent: 10, sub2_configured: sub2Configured });
+        if (url === '/api/login/requests/query') return response({ success: true, items: JSON.parse(options.body).request_keys.map(key =>
+            loginReceipts.get(key) === null ? {request_key: key, found: false} :
+                {request_key: key, found: true, receipt: loginReceipts.get(key) || receiptFixture(key)}) });
         if (url === '/api/login/stream') {
             if (loginStreamGate) { const pending = loginStreamGate; loginStreamGate = null; await pending.promise; }
             const input = JSON.parse(options.body);
             const succeeded = loginFailures-- <= 0;
             const id = input.email.includes('second') ? 9002 : 9001;
+            loginReceipts.set(input.request_key, receiptFixture(input.request_key, succeeded ? 'succeeded' : 'failed', id));
             const deliveryID = id === 9002 ? 92 : 91;
             const payload = { type: 'result', success: succeeded, message: succeeded ? '登录成功' : 'temporary login failure', data: succeeded ? { Email: input.email, account_id: id, delivery: input.auto_deliver ? { id: deliveryID, account_id: id, state: 'queued' } : null } : null };
             return { ok: true, headers: new Map([['content-type', 'text/event-stream']]), body: new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`)); controller.close(); } }) };
@@ -677,6 +687,10 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     assert.equal((cleanupReviewRow.match(/等待核对删除结果/g) || []).length, 1);
     assert.equal(run("inspectionLabel('inspection_confirmation_deferred')"), '等待巡检条件恢复');
     assert.match(el('inspectionSummary').textContent, /本轮远端账号数及异常数未知.*写回未确认 1/);
+    recoverySettings.inspection.progress = {completed_pages: 4, total_pages: 5, completed_rows: 400, total_rows: 428, last_progress_at: '2026-12-24T08:00:00Z'};
+    await run('loadRecoverySettings()');
+    assert.match(el('inspectionSummary').textContent, /已读 400 \/ 428 个账号，已完成 4 \/ 5 页.*最近推进/);
+    delete recoverySettings.inspection.progress;
     recoverySettings.inspection = { ...recoverySettings.inspection, complete: true,
         counts: { total: 60, errors: 27, classified: 23, unverified: 4, interaction: 1, blocked: 0, verified: 0, cleaning: 24, cleaned: 3, image_supplied: 15, image_attention: 1 }, scope: { mode: 'auto' } };
     await run('loadRecoverySettings()');
@@ -1546,7 +1560,13 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
         { id: 67, kind: 'proxy', name: '<img unsafe>RN-67', public_ip: '67.x.x.1', eligible: true },
         { id: 1, kind: 'direct', name: '本机直连', eligible: false }
     ];
+    assert.equal(run("selectableDeliveryEgress({kind:'direct',eligible:true})"), true);
+    assert.equal(run("selectableDeliveryEgress({kind:'direct',eligible:false})"), false);
+    assert.equal(run("selectableDeliveryEgress({kind:'direct',eligible:true,selectable:false})"), false);
+    assert.equal(run("deliveryEgressReason({selectable:false,unavailable_reason:'出口已停用'})"), '出口已停用');
+    importSettings.egress_checked_at = '2026-12-24T08:00:00Z';
     const routeDialog = run('chooseDeliveryOptions()'); await flush();
+    assert.match(el('deliveryEgressHint').textContent, /目录读取于.*提交时会重新核对/);
     assert.match(el('deliveryEgressRoutes').innerHTML, /&lt;img unsafe&gt;RN-67/);
     assert.doesNotMatch(el('deliveryEgressRoutes').innerHTML, /<img unsafe>/);
     assert.match(el('deliveryEgressRoutes').innerHTML, /data-delivery-route="1"[^>]*disabled/);
@@ -1850,7 +1870,7 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
         const connectionTimer = [...connectionTimers.values()][0];
         assert.equal(connectionTimer.delay, 15000);
         connectionTimer.callback();
-        await assert.rejects(stalled, /登录连接超时.*刷新历史/);
+        await assert.rejects(stalled, /登录连接超时.*请求编号/);
         assert.equal(connectionRequests, 1, 'timeout must not automatically replay an uncertain login POST');
         assert.equal(connectionTimers.size, 0, 'timeout cleanup releases its timer');
 
@@ -1937,6 +1957,10 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
             last_attempt_at: new Date(run('accounts[1].startTime')).toISOString(),
             last_success_at: new Date().toISOString() });
         await window.recheckStoppedAccount(1);
+        assert.equal(run('accounts[1].status'), 'checking', 'matching email and time cannot resolve a different request');
+        const stoppedKey = run('accounts[1].requestKey');
+        loginReceipts.set(stoppedKey, receiptFixture(stoppedKey, 'succeeded', 9002));
+        await window.recheckStoppedAccount(1);
         assert.deepEqual(Array.from(run('accounts.map(account => account.status)')), ['success', 'success', 'stopped']);
         assert.match(run('accounts[1].message'), /登录结果已保存/);
         assert.equal(Boolean(run('accounts[1].result')), false, 'history reconciliation does not invent a returned token');
@@ -1945,6 +1969,53 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
     } finally {
         context.fetch = savedFetch;
     }
+    // Disconnect receipts are exact, survive refresh without secrets, and a
+    // not-yet-admitted request can only be resubmitted under its original key.
+    run("accounts = [{id:0,email:'lost@example.test',password:'private-password',totp_secret:'private-totp',email_code_url:'https://example.test/private-mail'}]; results=[]");
+    let lostPostCount = 0, lostBody, lostQueryUnavailable = true;
+    context.fetch = async (url, options = {}) => {
+        if (url === '/api/login/requests/query' && lostQueryUnavailable) return response({},503);
+        if (url !== '/api/login/stream') return savedFetch(url, options);
+        requests.push({url, options}); lostPostCount++; lostBody = options.body;
+        throw new TypeError('fixture response lost');
+    };
+    try {
+        await run('runAccounts(accounts)');
+        assert.equal(run('accounts[0].status'), 'checking');
+        assert.equal(run('canRetryLogin(accounts[0])'), false);
+        assert.equal(lostPostCount, 1);
+        const key = run('accounts[0].requestKey');
+        const saved = receiptStorage.get('auth-login-pending-v1');
+        assert.match(saved, new RegExp(key));
+        assert.doesNotMatch(saved, /private-password|private-totp|private-mail|requestPayload/);
+        lostQueryUnavailable = false;
+        loginReceipts.set(key, null);
+        await window.recheckStoppedAccount(0);
+        assert.equal(run('accounts[0].retrySameRequest'), true);
+        assert.equal(run('canRetryLogin(accounts[0])'), true);
+        context.fetch = async (url, options = {}) => {
+            if (url !== '/api/login/stream') return savedFetch(url, options);
+            requests.push({url, options}); lostPostCount++;
+            assert.equal(options.body, lostBody, 'late arrival and explicit retry share the exact key and payload');
+            return {...response({success:true, receipt:receiptFixture(key, 'succeeded', 9922)}), headers:new Map([['content-type','application/json']])};
+        };
+        await window.retryAccount(0);
+        assert.equal(lostPostCount, 2);
+        assert.equal(run('accounts[0].status'), 'success');
+        assert.equal(run('results.length'), 0, 'receipt-only replay never invents tokens or export results');
+        assert.equal(receiptStorage.has('auth-login-pending-v1'), false);
+        receiptStorage.set('auth-login-pending-v1', saved);
+        run('accounts=[]; restoreLoginRequests()');
+        assert.equal(run('accounts[0].requestKey'), key);
+        assert.equal(run('accounts[0].password'), undefined);
+        assert.equal(run('accounts[0].status'), 'checking');
+        loginReceipts.set(key, {...receiptFixture(key, 'interrupted', 9922), saved_attempt_id:9921, attempt_status:'failed'});
+        await window.recheckStoppedAccount(0);
+        assert.equal(run('accounts[0].status'), 'stopped');
+        assert.match(run('accounts[0].message'), /期间曾保存登录结果/);
+        assert.equal(run('canRetryLogin(accounts[0])'), false, 'saved result requires history review before another login');
+        assert.equal(lostPostCount, 2, 'restoration and queries never initiate login');
+    } finally { context.fetch = savedFetch; }
     // The server-busy retry delay must also yield to Stop without another POST.
     run("accounts = [{id:0,email:'busy@example.test',password:'synthetic-only',totp_secret:'fixture'}]; results = []");
     const busyStarted = gate();
@@ -1986,9 +2057,20 @@ const deletes = () => requests.filter(item => item.options.method === 'DELETE');
         assert.equal(run('accounts[0].status'), 'checking');
         rows.push({ id: 9011, email: 'failed-stop@example.test', status: 'failed', attempt_count: 1,
             last_attempt_at: new Date(run('accounts[0].startTime')).toISOString() });
+        const failedKey = run('accounts[0].requestKey');
+        loginReceipts.set(failedKey, receiptFixture(failedKey, 'failed', 9011));
         await window.recheckStoppedAccount(0);
-        assert.equal(run('accounts[0].status'), 'stopped');
+        assert.equal(run('accounts[0].status'), 'error');
         assert.equal(el('retryFailedBtn').disabled, false);
+        for (const [code, expected] of [['account_deactivated','官方停用'],['totp_rejected','更新账号资料'],['account_discarded','本系统退役'],['unknown_failure','登录失败']]) {
+            const receipt = {...receiptFixture(failedKey, 'failed', 9011), error_code:code};
+            context.errorReceipt = receipt;
+            assert.equal(run('applyLoginReceipt(accounts[0], errorReceipt)'), true);
+            assert.match(run('accounts[0].message'), new RegExp(expected));
+            assert.match(run('accounts[0].message'), new RegExp(code));
+            assert.doesNotMatch(run('accounts[0].message'), /可重新登录/);
+            if (code === 'account_deactivated') assert.equal(run('canRetryLogin(accounts[0])'), false);
+        }
     } finally {
         context.fetch = savedFetch;
     }
