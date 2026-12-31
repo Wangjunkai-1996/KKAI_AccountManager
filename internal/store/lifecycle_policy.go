@@ -97,7 +97,6 @@ func isDiscardedLoginCode(code string) bool {
 		"credentials_rejected", "invalid_credentials", "incorrect_credentials", "invalid_username_or_password",
 		"email_verification_required", "email_verification_needed",
 		"phone_number_required", "phone_verification_required", "phone_verification_needed", "sms_verification_required",
-		"totp_rejected", "invalid_totp", "incorrect_totp",
 		"verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
 		return true
 	}
@@ -128,9 +127,9 @@ func isDiscardedLoginFailure(code, stage string, httpStatus int) bool {
 	case "phone_number_required", "phone_verification_required", "phone_verification_needed", "sms_verification_required":
 		return stage == "phone"
 	case "totp_rejected", "invalid_totp", "incorrect_totp":
-		return stage == "mfa"
+		return false
 	case "verification_code_rejected", "incorrect_code", "invalid_code", "invalid_otp", "invalid_mfa":
-		return stage == "mfa" || stage == "phone"
+		return stage == "phone"
 	case "credentials_rejected", "invalid_credentials", "incorrect_credentials", "invalid_username_or_password":
 		return stage == "password" || stage == "email"
 	default:

@@ -13,8 +13,8 @@ func TestDiscardedHistory(t *testing.T) {
 	}{
 		{"confirmed original binding", "invalid_username_or_password", "", true, true},
 		{"email verification", "email_verification_required", "", false, false},
-		{"TOTP rejection", "totp_rejected", "", true, true},
-		{"verification rejection", "verification_code_rejected", "", true, true},
+		{"TOTP rejection", "totp_rejected", "", false, false},
+		{"verification rejection", "verification_code_rejected", "", false, false},
 		{"phone verification", "phone_verification_required", "", true, true},
 		{"add phone", "phone_number_required", "", true, true},
 		{"add phone with transient response", "phone_number_required", "overload", false, false},

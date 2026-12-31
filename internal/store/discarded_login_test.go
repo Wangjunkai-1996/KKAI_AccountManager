@@ -115,11 +115,11 @@ func TestDiscardedLoginRevokesAccess(t *testing.T) {
 		{"password_rejected", "proxy", false},
 		{"email_verification_required", "token", false},
 		{"unauthorized", "password", false},
-		{"totp_rejected", "mfa", true},
-		{"invalid_totp", "mfa", true},
-		{"verification_code_rejected", "mfa", true},
+		{"totp_rejected", "mfa", false},
+		{"invalid_totp", "mfa", false},
+		{"verification_code_rejected", "mfa", false},
 		{"verification_code_rejected", "email", false},
-		{"invalid_otp", "mfa", true},
+		{"invalid_otp", "mfa", false},
 		{"phone_verification_required", "phone", true},
 		{"phone_number_required", "phone", true},
 		{"phone_number_required", "email", false},
@@ -152,6 +152,13 @@ func TestDiscardedLoginRevokesAccess(t *testing.T) {
 				t.Fatalf("unexpected account state %s/%s", account.Status, account.Sub2Policy)
 			}
 			if !scenario.wantDiscarded {
+				if scenario.stage == "mfa" {
+					_, retry, err := s.BeginAttempt(ctx, Credentials{Email: email, Password: "updated-password", TOTPSecret: "JBSWY3DPEHPK3PXP"})
+					if err != nil {
+						t.Fatal(err)
+					}
+					retry.Release()
+				}
 				assertLifecycleBinding(t, s, binding.ID, "imported", binding.CredentialVersion)
 				if _, err := s.GetCredentialsByID(ctx, account.ID); err != nil {
 					t.Fatal(err)

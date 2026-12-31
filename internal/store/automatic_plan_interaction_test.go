@@ -78,6 +78,16 @@ func TestAutomaticPlanRejectionRetiresAcrossRestart(t *testing.T) {
 				t.Fatalf("confirmation: %+v %v", item, err)
 			}
 			account, err := s.GetAccountByID(ctx, work.AccountID)
+			repairable := (tc.stage == "mfa" && !official) || tc.code == "email_verification_required"
+			if repairable {
+				if err != nil || account.IsTerminalUnavailable() || (item.Items[0].State != PlanRequiresAction && !(tc.source == "image" && item.Items[0].State == PlanFailed)) || item.Items[0].NextRetryAt != nil {
+					t.Fatalf("MFA must await updated credentials: account=%+v item=%+v err=%v", account.Status, item.Items[0], err)
+				}
+				if _, err := s.GetCredentialsByID(ctx, work.AccountID); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			if err != nil || !account.IsTerminalUnavailable() || account.IsOfficialUnavailable() != official {
 				t.Fatalf("account status=%s policy=%s err=%v", account.Status, account.Sub2Policy, err)
 			}
@@ -103,7 +113,7 @@ func TestAutomaticPlanRejectionRetiresAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestAutomaticPlanLegacyTOTPRejectionIsRetired(t *testing.T) {
+func TestAutomaticPlanLegacyTOTPRejectionRemainsRepairable(t *testing.T) {
 	s, f := inspectionPlanFixture(t)
 	ctx := context.Background()
 	if _, err := s.CreateInspectionPlanConfirmation(ctx, f); err != nil {
@@ -139,11 +149,11 @@ func TestAutomaticPlanLegacyTOTPRejectionIsRetired(t *testing.T) {
 		}
 	}
 	a, err := s.GetAccountByID(ctx, f.AccountID)
-	if err != nil || a.Sub2Policy != Sub2PolicyDiscarded || a.IsOfficialUnavailable() {
+	if err != nil || a.IsTerminalUnavailable() || a.IsOfficialUnavailable() {
 		t.Fatalf("legacy failure retained: %s %v", a.Sub2Policy, err)
 	}
 	var events int
-	if err = s.db.QueryRow(`SELECT COUNT(*) FROM account_lifecycle_events WHERE account_id=? AND source='login_discarded' AND code='totp_rejected'`, a.ID).Scan(&events); err != nil || events != 1 {
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM account_lifecycle_events WHERE account_id=? AND source='login_discarded' AND code='totp_rejected'`, a.ID).Scan(&events); err != nil || events != 0 {
 		t.Fatalf("non-idempotent evidence: %d %v", events, err)
 	}
 	// The independently managed binding remains for the inspection cleanup owner.
